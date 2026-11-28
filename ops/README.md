@@ -178,7 +178,8 @@ A missing role is never substituted: `worker-run.sh` leaves one note in the
 Oracle's inbox and exits 4; `drift-check.sh` falls back to its deterministic
 part; `cross-review.sh` falls back to the same family, marks the result
 `same-family`, and `status.sh` warns. Other fallbacks, such as same-family
-review for releases, are explicit profile choices.
+review runs, are explicit profile choices; same-family evidence is labelled
+and never clears shipping ([K-21](../kit/KIT.md)).
 
 ## Clients
 

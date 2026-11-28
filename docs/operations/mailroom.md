@@ -17,9 +17,15 @@ keeps both bridges armed.**
 | Same app (Claude to Claude, Codex to Codex) | Direct, in real time, with the app's own tool (Claude Code `SendMessage`; Codex `send_message_to_thread`). No file, no bridge |
 | Different apps, or a script, hook or timer as the sender | A note in the recipient's inbox (`inbox-put.sh`), then the relay, a ring, and the receiving app's bridge |
 
-Messages are pointers only: the relay's fixed-shape message names the
-archived note files and a relay id, never the note text
+Ordinary relayed messages remain pointers only by default: `relay.sh` writes
+a fixed-shape pointer naming the archived note files and a relay id, never
+the note text, and does not automatically inject approval text
 ([K-01](../../kit/KIT.md); [relay trust boundary](../../ops/README.md#clients)).
+For one-off approvals, an owner-authorized Oracle may separately pass the
+human's exact words with labelled context over an existing supported
+transport; receiving client policy still decides acceptance and no signed
+message store is implemented
+([grants](grants.md#standing-release-authority-and-one-off-approvals)).
 A Codex ring is `steer` when a note's file name says `urgent` or `steer`,
 otherwise `queue`. Operators are never pre-woken: a message is an operator's
 first wake. Only the two bridges, both titled **Mailroom**, are kept warm.
@@ -230,7 +236,11 @@ supervisor, the fingerprint, the canaries and both tier-1 watchers run no
 model. With tier 1 working, the Claude Mailroom takes a turn only for cold
 targets and misses; the Codex Mailroom only to re-arm. A headless model run
 happens only at tier 3. The largest cost left is the recipients' own turns:
-every note wakes a full session, so batch routine script notes.
+every note wakes a full session, so follow the decision-only inbox
+convention ([K-09](../../kit/KIT.md), [conventions](conventions.md#messages))—batch
+routine script alerts and keep routine plans, progress, ACKs and readbacks
+in operator notes or task records while preserving explicit delivery
+promises and urgent safety events.
 
 ## Set it up
 

@@ -344,11 +344,15 @@ review/return condition after the usage reset. No paid API fallback (K-26).
 
 ## 9. Review, release and acceptance
 
-Use the independent-review contract (K-19–K-22). Give a
-reviewer goal, exact base/head, raw diff, acceptance and scope; settle every
-finding. Same-family review is labelled, and cross-family review is sought where
-available. Weekly other-family audits cover source, notes, mandates and leftover
-work. Repeated findings improve one owning rule rather than multiply checklists.
+Follow the independent-review contract ([K-19](../../kit/KIT.md)–[K-22](../../kit/KIT.md))
+and [review and release](review-and-release.md#review). Give a reviewer a
+neutral packet (goal, exact base/head, raw diff, acceptance and scope) and
+settle every finding within the round cap. Shipping requires independent
+cross-family review at the exact head; labelled same-family or single-model
+review may be used for preparation but does not clear shipping
+([K-19](../../kit/KIT.md), [K-21](../../kit/KIT.md)). Weekly other-family
+audits cover source, notes, mandates and leftover work. Repeated findings
+improve one owning rule rather than multiply checklists.
 
 Before publishing, run the full [contribution gates](contributing.md), the local
 privacy denylist scan and a separate privacy-only review with no private source

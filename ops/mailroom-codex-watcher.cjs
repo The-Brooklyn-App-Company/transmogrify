@@ -31,7 +31,7 @@
 // Per-recipient queued-handoff fence (.watcher/fence/<target>.json via
 // lib/mailroom-fence.py, shared with tier-3 direct fallback):
 //   - Before any target dispatch, route/ownership and holds are freshly
-//     checked via `mailroom.sh route-check codex <ring>`.
+//     checked via `mailroom.sh route-check <ring>`.
 //   - Before a queued send, the exact target is reserved atomically with ring,
 //     source digest, target, transport and attempt identity.
 //   - Transport acceptance is NOT recipient input receipt: the fence stays
@@ -138,32 +138,23 @@ function runFence(subcmd, extraArgs) {
   return { status: res.status === null ? 1 : res.status, stdout: res.stdout || '', stderr: res.stderr || '' };
 }
 
-function appendResolveRow(ring, tier, status, step) {
-  fs.mkdirSync(DELIVERED, { recursive: true });
-  const now = new Date();
-  fs.appendFileSync(path.join(DELIVERED, 'log.tsv'),
-    `${now.toISOString()}\t${Math.floor(now.getTime() / 1000)}\t${ring}\t${tier}\tresolve\t${status}\t-\t${step}\n`);
-}
-
 function handleFenceReleases(stdout) {
   for (const line of stdout.split('\n')) {
     if (!line.startsWith('RELEASED\t')) continue;
     const parts = line.split('\t');
-    const target = parts[1], oldState = parts[2], transport = parts[3], ring = parts[4], aid = parts[5];
+    const target = parts[1], oldState = parts[2], ring = parts[4], aid = parts[5];
     try { fs.unlinkSync(path.join(UNKNOWN, ring)); } catch (_) { /* none */ }
     if (oldState === 'unknown') {
-      const tier = (transport === 't1-native' || transport === 't2-bridge' || transport === 't3-cli-queue') ? transport : 'none';
-      appendResolveRow(ring, tier, 'ok', 'late-receipt');
       log(`fence late-receipt resolved ${ring} target=${target} attempt=${aid}`);
     } else {
       log(`fence receipt released ${ring} target=${target} attempt=${aid}`);
     }
-    dropFenceWatch(target);
+    if (aid !== 'per-ring' && !fs.existsSync(path.join(STATE, 'fence', `${target}.json`))) dropFenceWatch(target);
   }
 }
 
 function routeCheck(name) {
-  const res = spawnSync('/bin/sh', [MAILROOM_SH, 'route-check', 'codex', name], {
+  const res = spawnSync('/bin/sh', [MAILROOM_SH, 'route-check', name], {
     encoding: 'utf8',
     env: process.env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -283,6 +274,7 @@ function fileRing(name, tier, mode, status, step = '-', from = DIR) {
     try { fs.mkdirSync(UNKNOWN, { recursive: true }); fs.writeFileSync(path.join(UNKNOWN, name), ''); } catch (_) { /* best effort */ }
   }
   log(`filed ${name} tier=${tier} mode=${mode} status=${status} step=${step}`);
+  if (app) kick();
   return true;
 }
 
@@ -309,6 +301,7 @@ function watchFence(thread) {
   const close = () => { try { if (fw) fw.close(); } catch (_) { /* closed */ } };
   try {
     fw = fs.watch(file, () => kick());
+    fw.once('close', () => log(`closed queued rollout watch for ${thread}`));
     fw.on('error', () => { dropFenceWatch(thread); kick(); });
     fenceWatching.set(thread, { file, close });
   } catch (_) {
@@ -518,15 +511,6 @@ async function handle(name, heldTargets, fencedTargets) {
   const tier = caughtUp ? 't2-bridge' : 't1-native';
   const step = caughtUp ? 'watcher-down' : '-';
 
-  // Re-check route/ownership/holds right before atomic target reservation.
-  const rc1 = routeCheck(name);
-  if (!rc1.ok) {
-    if (rc1.kind === 'rerouted') dropHold(name);
-    returnClaimed(claimed, file);
-    log(`blocked ${name} before reserve: ${rc1.detail}`);
-    return true;
-  }
-
   // Atomically reserve the exact target fence before sending.
   let attemptId = '';
   if (mode === 'queue') {
@@ -535,7 +519,6 @@ async function handle(name, heldTargets, fencedTargets) {
       '--ring', name,
       '--ring-file', claimed,
       '--transport', tier,
-      '--mode', mode,
     ]);
     handleFenceReleases(rsv.stdout);
     if (rsv.status !== 0) {
@@ -573,7 +556,7 @@ async function handle(name, heldTargets, fencedTargets) {
     // A timeout, a protocol error or a closed pipe may come after the app
     // took the message: record unknown on this exact attempt, keep fenced,
     // never re-send automatically (K-28).
-    if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', e.message.slice(0, 200)]);
+    if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown']);
     if (attemptId) { fencedTargets.add(thread); watchFence(thread); }
     log(`send outcome unknown for ${name}: ${e.message}`);
     fileRing(name, tier, mode, 'unknown', step, SENDING);
@@ -584,7 +567,7 @@ async function handle(name, heldTargets, fencedTargets) {
   if (res && typeof res === 'object' && !res.isError) {
     // Transport acceptance is NOT recipient input receipt: store accepted on
     // this exact attempt and keep the target fenced until the matching input turn completes or aborts.
-    if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'accepted', '--transport', tier]);
+    if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'accepted']);
     if (attemptId) { fencedTargets.add(thread); watchFence(thread); }
     fileRing(name, tier, mode, 'ok', step, SENDING);
     return false;
@@ -592,7 +575,7 @@ async function handle(name, heldTargets, fencedTargets) {
 
   // Uncertain tool error or malformed response: keep fenced, never replay.
   const detail = JSON.stringify(res && res.content || res || 'malformed-response').slice(0, 200);
-  if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', detail]);
+  if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown']);
   if (attemptId) { fencedTargets.add(thread); watchFence(thread); }
   log(`send outcome uncertain for ${name}: ${detail}`);
   fileRing(name, tier, mode, 'unknown', step, SENDING);
@@ -606,6 +589,16 @@ async function drain() {
   try {
     do {
       again = false;
+      for (const thread of [...fenceWatching.keys()]) {
+        if (!fs.existsSync(path.join(STATE, 'fence', `${thread}.json`))) {
+          dropFenceWatch(thread);
+          continue;
+        }
+        const result = runFence('reconcile', ['--target', thread]);
+        handleFenceReleases(result.stdout);
+        if (result.status === 0) dropFenceWatch(thread);
+        else watchFence(thread);
+      }
       const heldTargets = new Set();
       const fencedTargets = new Set();
       for (const name of waitingRings()) {
@@ -651,9 +644,13 @@ async function main() {
     const mi = f.endsWith('--queue.md') ? runFence('mark-interrupted', [
       '--target', thread, '--ring', f,
       '--ring-file', path.join(SENDING, f), '--transport', 't1-native',
-    ]) : { stdout: 'INTERRUPTED\tunknown' };
-    const st = (mi.stdout.trim().split('\t')[1] || 'unknown');
-    fileRing(f, 't1-native', 'interrupted', st === 'accepted' ? 'ok' : 'unknown', 'interrupted', SENDING);
+    ]) : { status: 0, stdout: `INTERRUPTED\t${f}\tunknown\tt1-native` };
+    if (mi.status !== 0) { log(`interrupted custody retained for ${f}`); continue; }
+    const parts = mi.stdout.trim().split('\t');
+    const exact = parts[0] === 'INTERRUPTED' && parts[1] === f;
+    const st = exact ? parts[2] : 'unknown';
+    const tier = exact && ['t1-native', 't2-bridge'].includes(parts[3]) ? parts[3] : 't1-native';
+    fileRing(f, tier, 'interrupted', st === 'accepted' ? 'ok' : 'unknown', 'interrupted', SENDING);
   }
   process.on('SIGTERM', () => shutdown(0, 'SIGTERM'));
   process.on('SIGINT', () => shutdown(0, 'SIGINT'));
@@ -680,6 +677,9 @@ async function main() {
   }
   heartbeat();
   setInterval(heartbeat, HEARTBEAT_MS);
+  fs.mkdirSync(path.join(STATE, 'fence'), { recursive: true });
+  const fenceStateWatch = fs.watch(path.join(STATE, 'fence'), () => kick());
+  fenceStateWatch.on('error', (e) => shutdown(1, `fence watch failed: ${e.message}`));
   const w = fs.watch(DIR, () => kick());
   w.on('error', (e) => shutdown(1, `watch failed: ${e.message}`));
   log(`armed pid=${process.pid} dir=${DIR}`);

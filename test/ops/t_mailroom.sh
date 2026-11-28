@@ -1656,4 +1656,251 @@ PYTEST
   assert_eq "$?" 0 "unstable FD/path evidence rejected"
 }
 
+# R1 regressions exercise the real helper/commands with provider fakes.
+queue_attempt() {
+  _qa=$(/usr/bin/python3 -I "$SCRIPTS/lib/mailroom-fence.py" reserve --dir "$MR/codex" \
+    --target "$1" --ring "$2" --ring-file "$3" --transport t1-native --codex-home "$CODEX_HOME")
+  QA_ID=$(printf '%s\n' "$_qa" | awk -F '\t' '$1 == "RESERVED" {print $2}')
+  [ -n "$QA_ID" ] || _fail "fixture reservation failed: $_qa"
+}
+queue_accepted() {
+  /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-fence.py" record-outcome --dir "$MR/codex" \
+    --target "$1" --attempt "$QA_ID" --outcome accepted >/dev/null
+}
+
+test_r1_native_steer_late_receipts_resolve_before_thread_health() {
+  mr_setup
+  rollout thread-gamma
+  RG=$ROLLOUT
+  r1=thread-gamma--gamma-20261128T120001-000001--steer.md
+  r2=thread-gamma--gamma-20261128T120002-000002--steer.md
+  unknown_ring "$r1"
+  unknown_ring "$r2"
+  receipt_input "$RG" "$r1" "$(cat "$MR/codex/delivered/$r1")"
+  receipt_input "$RG" "$r2" "$(cat "$MR/codex/delivered/$r2")"
+  # Another thread's successful delivery makes false sick-thread accounting visible.
+  printf 'x\t%s\tthread-other--other-20261128T120003-000003--queue.md\tt1-native\tqueue\tok\t1\t-\n' "$(date +%s)" >>"$MR/codex/delivered/log.tsv"
+  later 400
+  run mailroom.sh supervise
+  assert_has "$MR/codex/delivered/log.tsv" "$r1${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_has "$MR/codex/delivered/log.tsv" "$r2${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 0 "proved urgent input does not alarm"
+  assert_no_file "$T/state/mailroom/unhealthy/thread-gamma"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_lacks "$T/state/mailroom.tsv" thread-unhealthy
+  assert_no_file "$FAKE_LOG"
+}
+
+test_r1_interrupted_claim_does_not_borrow_another_rings_acceptance() {
+  has_node || return 0
+  mr_setup
+  mkdir -p "$MR/codex/.watcher/sending"
+  rollout thread-gamma
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  q2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  put_ring "$q2" "accepted other ring"
+  queue_attempt thread-gamma "$q2" "$MR/codex/$q2"
+  queue_accepted thread-gamma
+  Q2_ID=$QA_ID
+  Q2_ANCHOR=$(jq -c .anchor "$MR/codex/.watcher/fence/thread-gamma.json")
+  run mailroom.sh file codex "$q2" --tier t1-native --mode queue --status ok
+  put_ring "$q1" "stranded unsent ring"
+  mv "$MR/codex/$q1" "$MR/codex/.watcher/sending/$q1"
+  watcher
+  wait_for 'grep -q "$q1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  kill "$WPID"
+  wait "$WPID"
+  assert_has "$MR/codex/delivered/log.tsv" "$q1${TAB}t1-native${TAB}interrupted${TAB}unknown"
+  assert_lacks "$MR/codex/delivered/log.tsv" "$q1${TAB}t1-native${TAB}interrupted${TAB}ok"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q1"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q2"
+  assert_eq "$(jq -r --arg r "$q2" '.records[] | select(.ring==$r) | .state' "$MR/codex/.watcher/fence/thread-gamma.json")" accepted "other exact ring keeps accepted state"
+  assert_eq "$(jq -r --arg r "$q2" '.records[] | select(.ring==$r) | .attempt_id' "$MR/codex/.watcher/fence/thread-gamma.json")" "$Q2_ID" "other attempt identity retained"
+  assert_eq "$(jq -c --arg r "$q2" '.records[] | select(.ring==$r) | .anchor' "$MR/codex/.watcher/fence/thread-gamma.json")" "$Q2_ANCHOR" "other attempt anchor retained"
+}
+
+test_r1_trailing_and_duplicate_separator_profiles_dispatch_once() {
+  mr_setup
+  reg_codex paths thread-paths
+  mkdir -p "$MR/codex"
+  r1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  r2=thread-paths--paths-20261128T120002-000002--queue.md
+  profile_set bridge_dir "$MR/"
+  put_ring "$r1" "trailing slash"
+  age_file "$MR/codex/$r1" 250
+  run mailroom.sh supervise
+  assert_no_file "$MR/codex/$r1"
+  assert_has "$MR/codex/delivered/log.tsv" "$r1${TAB}t3-cli-queue${TAB}queue${TAB}accepted"
+  profile_set bridge_dir "$MR//"
+  put_ring "$r2" "duplicate separators"
+  age_file "$MR/codex/$r2" 250
+  run mailroom.sh supervise
+  assert_no_file "$MR/codex/$r2"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG" 2>/dev/null || true)" 2 "each normalized target dispatches once"
+}
+
+test_r1_stranded_escalation_and_live_attempt_preserve_exact_custody() {
+  mr_setup
+  mkdir -p "$MR/codex/.watcher/escalating"
+  rollout thread-gamma
+  q0=thread-gamma--gamma-20261128T120000-000000--queue.md
+  q2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  put_ring "$q2" "still owned live attempt"
+  queue_attempt thread-gamma "$q2" "$MR/codex/$q2"
+  Q2_ID=$QA_ID
+  printf 'old stranded body\n' >"$MR/codex/delivered-body"
+  mkdir -p "$MR/codex/delivered"
+  mv "$MR/codex/delivered-body" "$MR/codex/delivered/$q0"
+  : >"$MR/codex/.watcher/escalating/$q0"
+  run mailroom.sh supervise
+  assert_no_file "$MR/codex/.watcher/escalating/$q0"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q0"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q2"
+  assert_eq "$(jq -r --arg r "$q2" '.records[] | select(.ring==$r) | .attempt_id' "$MR/codex/.watcher/fence/thread-gamma.json")" "$Q2_ID" "live attempt identity is preserved"
+  # The original producer can still complete its own state inside the barrier.
+  queue_accepted thread-gamma
+  assert_eq "$?" 0 "own actor updates only its attempt"
+  assert_eq "$(jq -r --arg r "$q2" '.records[] | select(.ring==$r) | .state' "$MR/codex/.watcher/fence/thread-gamma.json")" accepted "live attempt reaches accepted without losing stranded sibling"
+}
+
+test_r1_supervisor_files_exact_accepted_before_file_crash_truthfully() {
+  mr_setup
+  mkdir -p "$MR/codex/.watcher/sending"
+  rollout thread-gamma
+  RG=$ROLLOUT
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  put_ring "$q1" "accepted before crash"
+  queue_attempt thread-gamma "$q1" "$MR/codex/$q1"
+  queue_accepted thread-gamma
+  mv "$MR/codex/$q1" "$MR/codex/.watcher/sending/$q1"
+  run mailroom.sh supervise
+  assert_has "$MR/codex/delivered/log.tsv" "$q1${TAB}t1-native${TAB}-${TAB}ok"
+  assert_lacks "$MR/codex/delivered/log.tsv" "$q1${TAB}t1-native${TAB}-${TAB}unknown"
+  assert_no_file "$MR/codex/.watcher/unknown/$q1"
+  receipt_input "$RG" "$q1" "accepted before crash"
+  run mailroom.sh supervise
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 0 "no false unknown alarm after exact accepted custody"
+}
+
+test_r1_malformed_other_target_does_not_drop_healthy_resolution() {
+  mr_setup
+  reg_codex other thread-other
+  mkdir -p "$MR/codex/.watcher/fence"
+  printf '{partial' >"$MR/codex/.watcher/fence/thread-bad.json"
+  rollout thread-other
+  r=thread-other--other-20261128T120001-000001--queue.md
+  unknown_ring "$r"
+  receipt_input "$ROLLOUT" "$r" "$(cat "$MR/codex/delivered/$r")"
+  later 400
+  run mailroom.sh supervise
+  assert_has "$MR/codex/delivered/log.tsv" "$r${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_has "$T/state/mailroom.tsv" "${TAB}unknown-resolved${TAB}codex${TAB}$r"
+  assert_no_file "$MR/codex/.watcher/unknown/$r"
+  assert_no_file "$MR/codex/.watcher/fence/thread-other.json"
+  assert_file "$MR/codex/.watcher/fence/thread-bad.json"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 0 "malformed unrelated target cannot create false healthy-target alarm"
+}
+
+test_r1_other_target_artifact_and_bad_provenance_do_not_block_dispatch() {
+  mr_setup
+  reg_codex other thread-other
+  mkdir -p "$MR/codex/.watcher/unknown" "$MR/codex/delivered"
+  : >"$MR/codex/.watcher/unknown/thread-other--other-20261128T120000-000000--queue.md"
+  : >"$T/provenance-target"
+  ln -s "$T/provenance-target" "$MR/codex/delivered/log.tsv"
+  r=thread-gamma--gamma-20261128T120001-000001--queue.md
+  put_ring "$r" "healthy recipient"
+  age_file "$MR/codex/$r" 250
+  run mailroom.sh supervise
+  assert_no_file "$MR/codex/$r"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG" 2>/dev/null || true)" 1 "own target with no old custody dispatches despite unrelated bad provenance"
+}
+
+test_r1_rollout_watch_closes_on_own_and_external_terminal_without_waiting_ring() {
+  has_node || return 0
+  mr_setup
+  mkdir -p "$MR/codex"
+  rollout thread-gamma
+  RG=$ROLLOUT
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  q2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  watcher
+  put_ring "$q1" "own terminal"
+  wait_for 'grep -q "$q1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  receipt_input "$RG" "$q1" "own terminal"
+  wait_for 'grep -q "closed queued rollout watch for thread-gamma" "$MR/codex/.watcher/log"'
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  put_ring "$q2" "external terminal"
+  wait_for 'grep -q "$q2" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  # Pause only our fake watcher so supervisor demonstrably owns this clearance.
+  kill -STOP "$WPID"
+  receipt_input "$RG" "$q2" "external terminal"
+  run mailroom.sh supervise
+  kill -CONT "$WPID"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  wait_for '[ "$(grep -c "closed queued rollout watch for thread-gamma" "$MR/codex/.watcher/log")" -ge 2 ]'
+  kill "$WPID"
+  wait "$WPID"
+}
+
+test_r1_cli_size_refusal_is_local_and_whitespace_body_matches() {
+  mr_setup
+  reg_codex large thread-large
+  mkdir -p "$MR/codex"
+  big=thread-large--large-20261128T120000-000000--queue.md
+  /usr/bin/python3 -I -c 'from pathlib import Path; import sys; Path(sys.argv[1]).write_text("x"*120050)' "$MR/codex/$big"
+  age_file "$MR/codex/$big" 250
+  run mailroom.sh supervise
+  assert_file "$MR/codex/$big"
+  assert_no_file "$MR/codex/.watcher/fence/thread-large.json"
+  assert_no_file "$MR/codex/.watcher/unknown/$big"
+  assert_no_file "$FAKE_LOG"
+  rollout thread-gamma
+  RG=$ROLLOUT
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  q2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  printf ' \n  canonical body \t\n' >"$MR/codex/$q1"
+  age_file "$MR/codex/$q1" 250
+  run mailroom.sh supervise
+  assert_has "$FAKE_LOG" "arg: Doorbell [$q1] (mailroom fallback, queued): canonical body"
+  put_ring "$q2" "following body"
+  age_file "$MR/codex/$q2" 250
+  receipt_input "$RG" "$q1" "canonical body" fallback
+  run mailroom.sh supervise
+  assert_no_file "$MR/codex/$q2"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 2 "only the two valid canonical messages reached the vendor"
+}
+
+test_r1_receipt_during_bridge_rearm_resolves_before_health() {
+  mr_setup
+  bridge_rows
+  mkdir -p "$MR/codex/.watcher"
+  : >"$MR/codex/.watcher/log"
+  rollout thread-gamma
+  RG=$ROLLOUT
+  r1=thread-gamma--gamma-20261128T120001-000001--steer.md
+  r2=thread-gamma--gamma-20261128T120002-000002--steer.md
+  unknown_ring "$r1"
+  unknown_ring "$r2"
+  receipt_input "$T/late-receipts" "$r1" "$(cat "$MR/codex/delivered/$r1")"
+  receipt_input "$T/late-receipts" "$r2" "$(cat "$MR/codex/delivered/$r2")"
+  mv "$T/bin/codex" "$T/bin/base-codex"
+  cat >"$T/bin/codex" <<EOF
+#!/bin/sh
+if [ "\${1-}" = queue ]; then
+  cat "$T/late-receipts" >>"$RG"
+fi
+exec "$T/bin/base-codex" "\$@"
+EOF
+  chmod +x "$T/bin/codex"
+  later 400
+  run mailroom.sh supervise
+  assert_has "$FAKE_LOG" 'Re-arm doorbell watcher'
+  assert_has "$MR/codex/delivered/log.tsv" "$r1${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_has "$MR/codex/delivered/log.tsv" "$r2${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 0 "bridge-late receipts are observed before unknown alarms"
+  assert_lacks "$T/state/mailroom.tsv" thread-unhealthy
+}
+
 ao_test_main "$0"

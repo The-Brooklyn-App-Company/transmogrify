@@ -10,6 +10,10 @@
   queued custody, without inventing holds over settled history or adding a
   reconciliation ledger. Synthetic tests follow the native input contract;
   native version/build compatibility remains unverified.
+  Exact-ring interrupted custody and urgent late receipts preserve truthful
+  health/transport accounting. Canonical payload/path preflight, independent
+  target reconciliation and push-driven watch cleanup cover local refusal
+  and restart races without replaying ambiguous sends.
 
 - **Working-practice documentation refresh** (K-07, K-08, K-09, K-19, K-21,
   K-36): require cross-family independent review at the exact head for

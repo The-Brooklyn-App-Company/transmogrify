@@ -53,6 +53,31 @@ def read_file(path, limit=LIMIT):
         return None
 
 
+def canonical_file(path):
+    # Canonicalize parents/separators without following a final-file symlink.
+    absolute = os.path.abspath(path)
+    return Path(os.path.realpath(os.path.dirname(absolute))) / os.path.basename(absolute)
+
+
+def provenance(directory, rings):
+    if not rings:
+        return {}
+    path = directory / 'delivered' / 'log.tsv'
+    if not os.path.lexists(path):
+        return {}
+    raw = read_file(path, 32 * 1024 * 1024)
+    if raw is None:
+        raise ValueError('unreadable active-attempt provenance')
+    result = {}
+    for line in raw.splitlines():
+        cols = line.split('\t')
+        if len(cols) >= 8 and cols[2] in rings:
+            result.setdefault(cols[2], {})['latest'] = cols
+            if cols[4] not in ('resolve', 'canary', 'echo', 'rerouted'):
+                result[cols[2]]['delivery'] = cols
+    return result
+
+
 def normalized(body):
     return body.replace('\r\n', '\n').strip()
 
@@ -221,7 +246,7 @@ def receipt(home, target, item):
 
 class Fence:
     def __init__(self, directory, target, home):
-        self.directory, self.target, self.home = Path(directory), target, home
+        self.directory, self.target, self.home = Path(directory).resolve(), target, home
         self.root = self.directory / '.watcher' / 'fence'
         self.path = self.root / (target + '.json')
 
@@ -230,7 +255,7 @@ class Fence:
             return None
         raw = read_file(self.path, 16 * 1024 * 1024)
         record = json.loads(raw) if raw is not None else None
-        if (not isinstance(record, dict) or record.get('version') not in (1, 2)
+        if (not isinstance(record, dict) or record.get('version') != 2
                 or record.get('target') != self.target or not record.get('attempt_id')
                 or record.get('state') not in ('reserved', 'accepted', 'unknown', 'ambiguous')):
             raise ValueError('malformed fence')
@@ -248,14 +273,55 @@ class Fence:
             raise ValueError('malformed records')
         return items
 
+    def resolve_ring(self, item, attempt):
+        """Persist truthful exact-ring telemetry before releasing its custody."""
+        marker = self.directory / '.watcher' / 'unknown' / item['ring']
+        unknown = item.get('state') == 'unknown' or os.path.lexists(marker)
+        if unknown:
+            latest = provenance(self.directory, {item['ring']}).get(item['ring'], {}).get('latest')
+            if latest is None or latest[5] == 'unknown':
+                tier = item['transport'] if item['transport'] in TRANSPORTS[:3] else 'none'
+                epoch = int(os.environ.get('AO_NOW', time.time()))
+                iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+                row = '%s\t%d\t%s\t%s\tresolve\tok\t-\tlate-receipt\n' % (iso, epoch, item['ring'], tier)
+                (self.directory / 'delivered').mkdir(parents=True, exist_ok=True)
+                fd = os.open(self.directory / 'delivered' / 'log.tsv',
+                             os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                try:
+                    os.write(fd, row.encode('utf-8'))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        marker.unlink(missing_ok=True)
+        print('RELEASED\t%s\t%s\t%s\t%s\t%s' % (
+            self.target, 'unknown' if unknown else item['state'], item['transport'], item['ring'], attempt))
+
     def settle(self, record, remove=True):
-        """A terminal queued input releases only its exact queued reservation."""
         for item in self.items(record):
-            print('RELEASED\t%s\t%s\t%s\t%s\t%s' % (
-                self.target, item.get('state', record['state']), item['transport'], item['ring'], record['attempt_id']))
+            self.resolve_ring(item, item.get('attempt_id', record['attempt_id']))
         if remove and os.path.lexists(self.path):
             self.path.unlink()
             sync_dir(self.root)
+
+    def source(self, ring):
+        paths = [self.directory / sub / ring for sub in
+                 ('.watcher/sending', '.claimed', '.watcher/escalating', 'delivered')]
+        bodies = [normalized(raw) for path in paths if (raw := read_file(path)) is not None
+                  and (path.parent.name != 'escalating' or normalized(raw))]
+        body = bodies[0] if bodies and len(set(bodies)) == 1 else None
+        return dict(source_body=body, source_digest=digest(body) if body else None)
+
+    def reconcile_steers(self):
+        markers = [p for p in (self.directory / '.watcher/unknown').glob('*--steer.md')
+                   if p.name.startswith(self.target + '--') and valid_ring(p.name)]
+        rows = provenance(self.directory, {p.name for p in markers})
+        for marker in markers:
+            delivery = rows.get(marker.name, {}).get('delivery')
+            if not delivery or delivery[3] not in ('t1-native', 't2-bridge'):
+                continue
+            item = dict(ring=marker.name, state='unknown', transport=delivery[3], **self.source(marker.name))
+            if receipt(self.home, self.target, item):
+                self.resolve_ring(item, 'per-ring')
 
     def legacy(self, exclude=None):
         # Only actual queued in-flight custody is pending work. Historical
@@ -266,19 +332,15 @@ class Fence:
                    ('.watcher/unknown', 'legacy'), ('.watcher/escalating', 'legacy'))
         candidates = [(sub, transport, path) for sub, transport in origins
                       for path in (self.directory / sub).glob('*.md')
-                      if (exclude is None or str(path) != str(exclude))
+                      if valid_ring(path.name) and path.name.startswith(self.target + '--')
+                      and (exclude is None or canonical_file(path) != canonical_file(exclude))
                       and (sub != '.watcher/sending' or path.name.endswith('--queue.md'))]
         if not candidates:
             return []  # Closed history alone never becomes a migration gate.
-        log = self.directory / 'delivered' / 'log.tsv'
-        if os.path.lexists(log):
-            raw = read_file(log, 32 * 1024 * 1024)
-            if raw is None:
-                raise ValueError('unreadable active-attempt provenance')
-            for line in raw.splitlines():
-                cols = line.split('\t')
-                if len(cols) >= 6 and cols[4] not in ('resolve', 'canary', 'echo', 'rerouted'):
-                    transports[cols[2]] = cols[3]
+        rows = provenance(self.directory, {path.name for _, _, path in candidates})
+        for ring, row in rows.items():
+            if 'delivery' in row:
+                transports[ring] = row['delivery'][3]
 
         def add(ring, transport):
             if not valid_ring(ring) or not ring.startswith(self.target + '--'):
@@ -292,15 +354,7 @@ class Fence:
                 continue
             add(path.name, observed if observed in TRANSPORTS else 'legacy')
         for item in found.values():
-            sources = [self.directory / sub / item['ring'] for sub in
-                       ('.watcher/sending', '.claimed', '.watcher/escalating', 'delivered')]
-            # Legacy escalating/ contains an empty unknown-outcome marker, not
-            # another copy of the preserved delivered message body.
-            bodies = [normalized(raw) for path in sources if (raw := read_file(path)) is not None
-                      and (path.parent.name != 'escalating' or normalized(raw))]
-            # Conflicting preserved sources are ambiguous, never choose one.
-            body = bodies[0] if bodies and len(set(bodies)) == 1 else None
-            item.update(source_body=body, source_digest=digest(body) if body else None)
+            item.update(self.source(item['ring']))
         return list(found.values())
 
     def make(self, items, state=None):
@@ -323,7 +377,10 @@ class Fence:
             record = self.make(items)
             write_record(self.path, record)
         items = self.items(record)
-        received = [item for item in items if receipt(self.home, self.target, item)]
+        received = [item for item in items
+                    if not any(os.path.lexists(self.directory / sub / item['ring'])
+                               for sub in ('.watcher/sending', '.claimed'))
+                    and receipt(self.home, self.target, item)]
         if not received:
             return record
         remaining = [item for item in items if item not in received]
@@ -335,7 +392,6 @@ class Fence:
         # Exact receipts settle only their own records. Every unproved legacy
         # attempt remains in the barrier; no age or absence removes one.
         pending = self.make(remaining)
-        pending['attempt_id'] = record['attempt_id']
         write_record(self.path, pending)
         return pending
 
@@ -361,6 +417,8 @@ def operate(args, target):
                 print('%s\t%s\t%s\t%s' % (target, record['state'], record.get('outcome', record['state']), record['attempt_id']))
             return 0
         if args.command in ('reconcile', 'reconcile-all'):
+            if args.command == 'reconcile-all':
+                fence.reconcile_steers()
             return report(fence.reconcile(), target)
         if args.command == 'reserve':
             if not valid_ring(args.ring) or not args.ring.startswith(target + '--') or args.transport not in TRANSPORTS[:3]:
@@ -381,42 +439,77 @@ def operate(args, target):
             return 0
         record = fence.load()
         if args.command == 'mark-interrupted':
-            # Adopt ALL legacy outstanding artifacts, not just the first ring.
-            if record is None:
-                items = fence.legacy()
-                if not items:
-                    raise ValueError('interrupted source missing')
-                record = fence.make(items)
-            elif record['state'] == 'reserved' and record.get('ring') == args.ring:
-                record['state'] = 'unknown'
-            write_record(fence.path, record)
-            print('INTERRUPTED\t' + record['state'])
+            if not valid_ring(args.ring) or not args.ring.startswith(target + '--'):
+                raise ValueError('invalid interrupted ring')
+            existing = [dict(item) for item in fence.items(record)] if record else []
+            incoming = fence.legacy()
+            if not any(item['ring'] == args.ring for item in incoming):
+                raise ValueError('interrupted custody not found')
+            for item in incoming:
+                same = [old for old in existing if old['ring'] == item['ring']
+                        and old.get('source_digest') and old.get('source_digest') == item.get('source_digest')]
+                if len(same) == 1:
+                    if item['ring'] == args.ring and same[0]['state'] == 'reserved':
+                        same[0]['state'] = 'unknown'
+                elif not same:
+                    item['attempt_id'] = secrets.token_hex(16)
+                    existing.append(item)
+                else:
+                    raise ValueError('ambiguous interrupted identity')
+            own = [item for item in existing if item['ring'] == args.ring
+                   and item.get('source_digest') == fence.source(args.ring)['source_digest']]
+            # Never borrow another ring's state, including accepted state.
+            own_state = own[0]['state'] if len(own) == 1 and own[0].get('source_digest') else 'unknown'
+            own_transport = own[0]['transport'] if len(own) == 1 else args.transport
+            packed = fence.make(existing)
+            if record:
+                packed['attempt_id'] = record['attempt_id']
+                packed['created_epoch'] = record['created_epoch']
+            write_record(fence.path, packed)
+            print('INTERRUPTED\t%s\t%s\t%s' % (args.ring, own_state, own_transport))
             return 0
-        if record is None or record['attempt_id'] != args.attempt or record['state'] == 'ambiguous':
+        if record is None:
+            raise ValueError('attempt missing')
+        items = [dict(item) for item in fence.items(record)]
+        matching = [item for item in items if item.get('attempt_id') == args.attempt]
+        if len(matching) != 1:
             raise ValueError('attempt mismatch')
+        own = matching[0]
         if args.command == 'release-refused':
-            if record['state'] != 'reserved':
+            if own['state'] != 'reserved':
                 raise ValueError('attempt already dispatched')
-            fence.path.unlink()
-            sync_dir(fence.root)
+            remaining = [item for item in items if item is not own]
+            if remaining:
+                write_record(fence.path, fence.make(remaining))
+            else:
+                fence.path.unlink()
+                sync_dir(fence.root)
             return 0
         if args.command == 'record-outcome':
-            if record['state'] != 'reserved' or args.outcome not in ('accepted', 'unknown'):
+            if own['state'] != 'reserved' or args.outcome not in ('accepted', 'unknown'):
                 raise ValueError('invalid outcome transition')
-            record['state'] = args.outcome
-            write_record(fence.path, record)
+            own['state'] = args.outcome
+            packed = fence.make(items)
+            packed['attempt_id'] = record['attempt_id']
+            write_record(fence.path, packed)
             return 0
     raise ValueError('unknown operation')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('reconcile', 'reconcile-all', 'reserve', 'record-outcome', 'release-refused', 'mark-interrupted', 'status'))
+    parser.add_argument('command', choices=('reconcile', 'reconcile-all', 'reserve', 'record-outcome', 'release-refused', 'mark-interrupted', 'status', 'message'))
     parser.add_argument('--dir', required=True)
     parser.add_argument('--codex-home', default=os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
-    for name in ('target', 'ring', 'ring-file', 'transport', 'mode', 'attempt', 'outcome', 'detail'):
+    for name in ('target', 'ring', 'ring-file', 'transport', 'attempt', 'outcome'):
         parser.add_argument('--' + name)
     args = parser.parse_args()
+    if args.command == 'message':
+        raw = read_file(args.ring_file) if args.ring_file else None
+        if not valid_ring(args.ring) or raw is None or not normalized(raw):
+            raise ValueError('invalid message source')
+        print('Doorbell [%s] (mailroom fallback, queued): %s' % (args.ring, normalized(raw)))
+        return 0
     if args.target:
         return operate(args, args.target)
     if args.command not in ('reconcile-all', 'status'):

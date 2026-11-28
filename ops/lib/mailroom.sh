@@ -323,6 +323,11 @@ _ao_mr_deliver_codex_fenced() {
       echo 'relay_codex_timeout must be positive' >"$4"
       exit 1
     fi
+    _mr_payload=$(ao_prompt_text "$3") && [ -n "$_mr_payload" ] &&
+      [ "$(wc -c <"$3")" -le "$AO_ARG_MAX_BYTES" ] || {
+        echo 'invalid or oversized canonical Codex payload' >"$4"; exit 1;
+      }
+    ao_mr_check_dispatch_route "$5" >"$4" 2>&1 || exit 1
     : >"$6" || exit 1
     ao_role_deliver "$1" "$2" "$3" "$4" "$5")
 }
@@ -385,6 +390,9 @@ ao_mr_supervise() {
   for _mr_side in claude codex; do
     _ao_mr_bridge_check "$_mr_side" || _mr_fail=1
   done
+  # Bridge re-arm may itself allow late input to arrive. Observe receipts
+  # immediately before health accounting, without another reconciliation pass.
+  _ao_mr_unknowns || _mr_fail=1
   _ao_mr_threads
   for _mr_side in claude codex; do
     _ao_mr_fingerprint "$_mr_side"
@@ -459,15 +467,13 @@ _ao_mr_fence_py() {
 }
 
 # _ao_mr_fence_handle_releases FILE  Process RELEASED lines emitted by
-# mailroom-fence.py: clear unknown markers and log late-receipt rows once.
+# mailroom-fence.py: receipt telemetry is already durable under its target lock.
 _ao_mr_fence_handle_releases() {
   [ -f "$1" ] || return 0
   while IFS="$AO_TAB" read -r _mr_rk _mr_rt _mr_rs _mr_rtr _mr_rr _mr_ra _mr_rest; do
     [ "$_mr_rk" = RELEASED ] || continue
     rm -f "$AO_MR_DIR/codex/.watcher/unknown/$_mr_rr" "$(_ao_mr_marker alarmed "unknown-$_mr_rr")"
     if [ "$_mr_rs" = unknown ]; then
-      case $_mr_rtr in t1-native | t2-bridge | t3-cli-queue) _mr_rtier=$_mr_rtr ;; *) _mr_rtier=none ;; esac
-      ao_mr_row codex "$_mr_rr" "$_mr_rtier" resolve ok - late-receipt
       ao_mr_event unknown-resolved codex "$_mr_rr" "input/terminal evidence found in target rollout: it arrived"
     else
       ao_mr_event fence-released codex "$_mr_rr" "input/terminal evidence confirmed for $_mr_rt ($_mr_ra)"
@@ -481,12 +487,11 @@ _ao_mr_doorbell_hold_cb() {
   ao_gate doorbell || _mr_dh_held=1
 }
 
-# ao_mr_check_dispatch_route SIDE RING  Freshly resolve ownership, route and
-# holds right before reserving or dispatching RING on SIDE.
+# ao_mr_check_dispatch_route RING  Freshly resolve ownership, route and
+# holds immediately before Codex dispatch.
 # Prints ALLOW|HOLD|REROUTED ...; exits 0 allow, 10 hold, 11 rerouted.
 ao_mr_check_dispatch_route() {
-  _mr_cr_side=$1 _mr_cr_ring=$2
-  case $_mr_cr_side in claude | codex) ;; *) echo "HOLD bad-side"; return 10 ;; esac
+  _mr_cr_side=codex _mr_cr_ring=$1
   case $_mr_cr_ring in *.md) ao_is_name "$_mr_cr_ring" ;; *) false ;; esac || { echo "HOLD bad-ring"; return 10; }
   if ao_hold_active "$AO_STATE/mailroom-pause"; then
     echo "HOLD mailroom-pause"
@@ -529,18 +534,24 @@ _ao_mr_rings() {
       [ -f "$_mr_c" ] || continue
       [ -n "$_mr_dry" ] && continue
       _mr_b=${_mr_c##*/}
+      _mr_st=unknown
       if [ "$_mr_side" = claude ]; then
         _mr_t=t3-headless
       else
         _mr_t=t3-cli-queue
-        _ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/codex" --target "${_mr_b%%--*}" \
-          --ring "$_mr_b" --ring-file "$_mr_c" --transport t3-cli-queue >/dev/null 2>&1 ||
-          ao_warn "cannot mark interrupted fence for $_mr_b"
+        _mr_mout=$(_ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/codex" --target "${_mr_b%%--*}" \
+          --ring "$_mr_b" --ring-file "$_mr_c" --transport t3-cli-queue) || {
+            ao_warn "cannot adopt interrupted $_mr_b; artifact preserved"; continue;
+          }
+        _mr_own=$(printf '%s\n' "$_mr_mout" | awk -F '\t' -v r="$_mr_b" '$1 == "INTERRUPTED" && $2 == r { print $3 }')
+        [ "$_mr_own" != accepted ] || _mr_st=accepted
       fi
-      ao_mr_file "$_mr_side" "$_mr_b" "$_mr_t" - unknown "${_mr_c%/*}" interrupted || continue
+      ao_mr_file "$_mr_side" "$_mr_b" "$_mr_t" - "$_mr_st" "${_mr_c%/*}" interrupted || continue
+      [ "$_mr_st" != accepted ] || continue
       [ "$_mr_side" != codex ] || _ao_mr_touch "$AO_MR_DIR/codex/.watcher/unknown/$_mr_b" ||
         ao_warn "could not mark $_mr_b for reconciliation"
       ao_mr_event unknown "$_mr_side" "$_mr_b" "interrupted fallback; not sent again"
+      [ "$_mr_side" != codex ] || continue
       _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
       if [ ! -e "$_mr_am" ] && _ao_mr_alarm "mailroom-unknown-$_mr_side" "Mailroom: a fallback for $_mr_b was interrupted; it may or may not have arrived and is not sent again. Check the target (docs/operations/mailroom.md)."; then
         _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
@@ -553,12 +564,19 @@ _ao_mr_rings() {
       for _mr_c in "$AO_MR_DIR/codex/.watcher/sending"/*.md; do
         [ -f "$_mr_c" ] || continue
         _mr_b=${_mr_c##*/}
+        _mr_st=unknown _mr_it=t1-native
         case $_mr_b in *--queue.md)
-          _ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/codex" --target "${_mr_b%%--*}" \
-            --ring "$_mr_b" --ring-file "$_mr_c" --transport t1-native >/dev/null 2>&1 ||
-            ao_warn "cannot mark interrupted fence for $_mr_b" ;;
+          _mr_mout=$(_ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/codex" --target "${_mr_b%%--*}" \
+            --ring "$_mr_b" --ring-file "$_mr_c" --transport t1-native) || {
+              ao_warn "cannot adopt interrupted $_mr_b; artifact preserved"; continue;
+            }
+          _mr_own=$(printf '%s\n' "$_mr_mout" | awk -F '\t' -v r="$_mr_b" '$1 == "INTERRUPTED" && $2 == r { print $3 }')
+          [ "$_mr_own" != accepted ] || _mr_st=ok
+          _mr_seen_tier=$(printf '%s\n' "$_mr_mout" | awk -F '\t' -v r="$_mr_b" '$1 == "INTERRUPTED" && $2 == r { print $4 }')
+          case $_mr_seen_tier in t1-native | t2-bridge) _mr_it=$_mr_seen_tier ;; esac ;;
         esac
-        ao_mr_file codex "$_mr_b" t1-native - unknown "${_mr_c%/*}" interrupted || continue
+        ao_mr_file codex "$_mr_b" "$_mr_it" - "$_mr_st" "${_mr_c%/*}" interrupted || continue
+        [ "$_mr_st" != ok ] || continue
         _ao_mr_touch "$AO_MR_DIR/codex/.watcher/unknown/$_mr_b" ||
           ao_warn "could not mark $_mr_b for reconciliation"
         ao_mr_event unknown codex "$_mr_b" "send interrupted with the watcher down; kept fenced and reconciled against the target's rollout"
@@ -566,7 +584,6 @@ _ao_mr_rings() {
     fi
     # Unknown outcomes and active fences on Codex: reconciled against structured
     # recipient input/terminal evidence only; never replayed on absence (K-28).
-    [ "$_mr_side" != codex ] || [ -n "$_mr_dry" ] || _ao_mr_unknowns || _mr_rf=1
     # Claude rings the bridge's watcher claimed (handing/) count from the
     # claim: a bridge that does not file one is stuck, or its send failed.
     for _mr_r in "$AO_MR_DIR/$_mr_side"/*.md "$AO_MR_DIR/$_mr_side/.watcher/handing"/*.md; do
@@ -635,27 +652,26 @@ _ao_mr_unknowns() {
     fi
     ao_mr_row codex "$_mr_b" t3-cli-queue resolve unknown - escalation-interrupted
     ao_mr_event unknown codex "$_mr_b" "escalation interrupted; kept fenced and not sent again"
-    _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
-    if [ ! -e "$_mr_am" ] && _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: an escalation of $_mr_b was interrupted; it may or may not have arrived, stays fenced and is not sent again (docs/operations/mailroom.md)."; then
-      _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
-    fi
+    _ao_mr_touch "$AO_MR_DIR/codex/.watcher/unknown/$_mr_b" || {
+      ao_warn "could not retain escalation reconciliation marker"; _mr_uf=1;
+    }
     rm -f "$_mr_e"
   done
   _mr_fout=$(ao_tmp mr-fence)
-  if _ao_mr_fence_py reconcile-all --dir "$AO_MR_DIR/codex" --codex-home "${CODEX_HOME:-$HOME/.codex}" >"$_mr_fout" 2>/dev/null; then
-    _ao_mr_fence_handle_releases "$_mr_fout"
-  else
-    ao_warn "could not reconcile Codex doorbell fences"
-    _mr_uf=1
-  fi
+  _ao_mr_fence_py reconcile-all --dir "$AO_MR_DIR/codex" --codex-home "${CODEX_HOME:-$HOME/.codex}" >"$_mr_fout" 2>/dev/null || {
+    ao_warn "could not reconcile every Codex target"; _mr_uf=1;
+  }
+  _ao_mr_fence_handle_releases "$_mr_fout"
   for _mr_u in "$AO_MR_DIR/codex/.watcher/unknown"/*.md; do
     [ -f "$_mr_u" ] || continue
     _mr_b=${_mr_u##*/}
-    [ "$(ao_mr_age "$_mr_u")" -ge "$AO_MR_ABSENT" ] || continue
+    _mr_latest_tier=$(awk -F '\t' -v r="$_mr_b" '$3 == r { t = $4; s = $6 } END { if (s == "unknown") print t }' "$AO_MR_DIR/codex/delivered/log.tsv" 2>/dev/null)
+    # Preserve immediate CLI alarms, but only AFTER exact receipt reconciliation.
+    [ "$_mr_latest_tier" = t3-cli-queue ] || [ "$(ao_mr_age "$_mr_u")" -ge "$AO_MR_ABSENT" ] || continue
     _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
     if [ ! -e "$_mr_am" ]; then
-      ao_mr_event unknown codex "$_mr_b" "outcome unknown with no input/terminal evidence; kept fenced and not sent again"
-      if _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: Codex ring $_mr_b has an unconfirmed outcome with no input/terminal evidence; it stays fenced and is not sent again. Owner reconciliation is required; inspect mailroom.sh fence status (docs/operations/mailroom.md)."; then
+      ao_mr_event unknown codex "$_mr_b" "outcome unknown with no input/terminal evidence; kept and not sent again"
+      if _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: Codex ring $_mr_b has an unconfirmed outcome with no input/terminal evidence; it is kept and is not sent again. Queued reservations appear in mailroom.sh fence status (docs/operations/mailroom.md)."; then
         _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
         rm -f "$_mr_u"
       fi
@@ -754,7 +770,6 @@ _ao_mr_ring_claude() {
 _ao_mr_ring_codex() {
   [ "$_mr_age" -ge "$AO_MR_CODEX_FALLBACK" ] || return 0
   _ao_mr_attempt_due direct "$_mr_b" || return 0
-  ao_mr_check_dispatch_route codex "$_mr_b" >/dev/null || return 0
   _mr_fout=$(ao_tmp mr-fence)
   _ao_mr_fence_py reconcile --dir "$AO_MR_DIR/codex" --target "$_mr_sid" \
     --codex-home "${CODEX_HOME:-$HOME/.codex}" >"$_mr_fout" 2>/dev/null
@@ -770,12 +785,8 @@ _ao_mr_ring_codex() {
     if ao_mr_watcher_up codex; then _mr_why=unconfirmed; else _mr_why=watcher-down; fi
   fi
   _ao_mr_claim || return 0
-  if ! ao_mr_check_dispatch_route codex "$_mr_b" >/dev/null; then
-    _ao_mr_unclaim
-    return 0
-  fi
   _ao_mr_fence_py reserve --dir "$AO_MR_DIR/codex" --target "$_mr_sid" \
-    --ring "$_mr_b" --ring-file "$_mr_c" --transport t3-cli-queue --mode "$_mr_mode" \
+    --ring "$_mr_b" --ring-file "$_mr_c" --transport t3-cli-queue \
     --codex-home "${CODEX_HOME:-$HOME/.codex}" >"$_mr_fout" 2>/dev/null
   _mr_frc=$?
   _ao_mr_fence_handle_releases "$_mr_fout"
@@ -788,23 +799,18 @@ _ao_mr_ring_codex() {
     _ao_mr_unclaim
     return 1
   fi
-  # Final pre-dispatch guard right before invoking the CLI.
-  if ! ao_mr_check_dispatch_route codex "$_mr_b" >/dev/null; then
+  if ! _ao_mr_fence_py message --dir "$AO_MR_DIR/codex" --ring "$_mr_b" --ring-file "$_mr_c" >"$_mr_msg"; then
     _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/codex" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 || true
     _ao_mr_unclaim
-    return 0
+    return 1
   fi
-  {
-    printf 'Doorbell [%s] (mailroom fallback, queued): ' "$_mr_b"
-    cat "$_mr_c"
-  } >"$_mr_msg"
   : >"$_mr_out"
   _ao_mr_attempt_count direct "$_mr_b"
   _mr_dispatched=$(ao_tmp mr-dispatched)
   rm -f "$_mr_dispatched"
   if ao_bg _ao_mr_deliver_codex_fenced "$_mr_sid" "$_mr_sid" "$_mr_msg" "$_mr_out" "$_mr_b" "$_mr_dispatched"; then
     _ao_mr_fence_py record-outcome --dir "$AO_MR_DIR/codex" --target "$_mr_sid" \
-      --attempt "$_mr_aid" --outcome accepted --transport t3-cli-queue >/dev/null 2>&1 ||
+      --attempt "$_mr_aid" --outcome accepted >/dev/null 2>&1 ||
       ao_warn "cannot record accepted fence outcome for $_mr_b"
     ao_mr_file codex "$_mr_b" t3-cli-queue queue accepted "${_mr_c%/*}" "$_mr_why" || ao_warn "cannot file $_mr_b"
     ao_mr_event queue-direct codex "$_mr_b" "$_mr_why: queued to the target (no steering; was $_mr_mode)"
@@ -815,15 +821,11 @@ _ao_mr_ring_codex() {
   if [ -f "$_mr_dispatched" ]; then
     _mr_det=$(tr '\n' ' ' <"$_mr_out" | cut -c 1-200)
     _ao_mr_fence_py record-outcome --dir "$AO_MR_DIR/codex" --target "$_mr_sid" \
-      --attempt "$_mr_aid" --outcome unknown --transport t3-cli-queue --detail "$_mr_det" >/dev/null 2>&1 ||
+      --attempt "$_mr_aid" --outcome unknown >/dev/null 2>&1 ||
       ao_warn "cannot record unknown fence outcome for $_mr_b"
     ao_mr_file codex "$_mr_b" t3-cli-queue queue unknown "${_mr_c%/*}" "$_mr_why" || ao_warn "cannot file $_mr_b"
     _ao_mr_touch "$AO_MR_DIR/codex/.watcher/unknown/$_mr_b" || ao_warn "could not mark $_mr_b for reconciliation"
     ao_mr_event unknown codex "$_mr_b" "direct queue unconfirmed; kept fenced and not sent again: $_mr_det"
-    _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
-    if [ ! -e "$_mr_am" ] && _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: the direct queue of $_mr_b was not confirmed; it may or may not have arrived, stays fenced and is not sent again. Check the target thread (docs/operations/mailroom.md)."; then
-      _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
-    fi
     return 1
   fi
   _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/codex" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 ||

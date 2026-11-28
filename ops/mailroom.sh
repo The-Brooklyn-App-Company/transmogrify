@@ -9,7 +9,7 @@
 #                         [--status S] [--step STEP] [--wait]
 #        mailroom.sh metrics [HOURS]
 #        mailroom.sh arm-codex
-#        mailroom.sh route-check claude|codex RING
+#        mailroom.sh route-check RING
 #        mailroom.sh fence status [TARGET]
 #
 # One rule: the relay routes, the bridges deliver, and a model-free
@@ -277,9 +277,8 @@ mr_arm_codex() {
 }
 
 mr_route_check() {
-  [ $# -eq 2 ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh route-check claude|codex RING"
-  mr_side "$1"
-  ao_mr_check_dispatch_route "$1" "$2"
+  [ $# -eq 1 ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh route-check RING"
+  ao_mr_check_dispatch_route "$1"
   exit $?
 }
 

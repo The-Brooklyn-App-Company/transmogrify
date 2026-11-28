@@ -57,7 +57,12 @@ Both paths claim every ring before dispatch. Native queue and CLI fallback
 share the queued reservation; CLI fallback is queued even when the original
 ring name said steer. Urgent native steer does not wait for or modify that
 slot: it retains its own durable per-ring claim, routing/hold gates and
-unknown-outcome no-replay guard. Other recipients continue independently. The reservation stores an attempt ID,
+unknown-outcome no-replay guard. Other recipients continue independently.
+Unknown native steer is reconciled per ring with the same exact input/terminal
+parser, without creating or clearing a queued reservation. Resolution telemetry
+is flushed before custody is released and before thread-health accounting.
+Absent or ambiguous receipt never permits replay.
+ The reservation stores an attempt ID,
 recipient, transport, ring name, normalized source body and SHA-256 digest.
 Routing, leases, operator holds, the gate hook and the mailroom pause are
 checked again at dispatch. An explicitly direct `.doorbell` pins its recipient by session ID rather
@@ -79,12 +84,23 @@ unknown alarms once; the alarm cannot clear the fence.
 
 The additive version-2 queued reservation lives at
 `<bridge_dir>/codex/.watcher/fence/<target>.json`, with a per-target kernel
-lock in `.locks/`. Version-1 active records remain readable and must satisfy
-the corrected input/terminal contract. Existing ring claims and delivery logs
+lock in `.locks/`. Existing ring claims and delivery logs
 remain intact. No separate reconciliation ledger or history index is used;
 any prototype ledger is left untouched and supplies no clearance.
 `mailroom.sh fence status [TARGET]` inspects queued reservations; age never
 clears an outstanding handoff.
+
+Interrupted custody binds the exact ring and preserved source. A different
+stranded ring joins the barrier without borrowing accepted state or replacing
+another attempt's identity, anchor or outcome. No version-1 prototype fence
+was installed; actual pre-fence active artifacts still migrate.
+
+The watcher observes queued rollout and reservation changes by push. It closes
+its rollout watch on own or external terminal clearance, even with no next
+ring waiting; no extra polling timer or session crawl is required. Canonical
+CLI messages normalize the body and validate the entire payload byte limit
+before the dispatch marker and vendor invocation. A local refusal releases
+only its own undispatched attempt.
 
 The target rollout must be a stable regular non-symlink snapshot with a
 basename ending in the exact target ID. FD and path device/inode/size/mtime/

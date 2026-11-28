@@ -85,6 +85,43 @@ resolves configuration when a session starts, and a managed policy wins
 over a local one. Accepted is recorded per policy hash, so any change makes
 the probe pending again.
 
+## Standing release authority and one-off approvals
+
+**Standing release authority** is an explicit opt-in written with its exact
+scope and date in `GRANTS.md` or the operator's `MANDATE.md`
+([K-07](../../kit/KIT.md)); nothing in the kit auto-grants it or changes
+client approval files on its own. For an already approved plan inside that
+written scope, production promotion may proceed once independent
+cross-family review ([K-19](../../kit/KIT.md)), required checks, staging
+verification, and any human-requested product walk
+([K-11](../../kit/KIT.md)) are complete, without re-typing consent in each
+operator chat ([review and release](review-and-release.md#release)).
+Repeating grants remain in one source ([K-14](../../kit/KIT.md)), and exact
+scope limits, separate UI, auth, spend, account, destructive and
+outbound-send boundaries ([K-03](../../kit/KIT.md),
+[K-06](../../kit/KIT.md)), denied-action stop ([K-02](../../kit/KIT.md))
+and active holds all stay in force.
+
+**One-off approval delivery** ([K-08](../../kit/KIT.md)). When a single
+action falls outside a standing grant, an owner-authorized Oracle may
+deliver the human's exact words together with the action, target, exact
+revision and clearly labelled Oracle source/date context as the recipient's
+own turn text over the existing supported transport, instead of only asking
+the recipient to open a note file. Treat this strictly as a delivery
+convention:
+
+- It is **not** proof of human origin and does **not** guarantee permission
+  acceptance. Ordinary API `User` origin is not authenticated human input;
+  the receiving client's own policy decides actual authorization.
+- Never forge roles or origin, rewrite transcript history, mark
+  agent-written text as human, disable review, or retry a refused action
+  over another route ([K-02](../../kit/KIT.md)). If the receiving client
+  refuses a passed-on approval, stop and have the human answer directly in
+  that session.
+- A signed message store is out of scope for this kit. Ordinary relayed
+  notes remain pointers-only by default ([mailroom](mailroom.md#one-rule));
+  `relay.sh` does not automatically inject approval text.
+
 ## Where it runs
 
 - **Switch refusal:** `switch.sh switch` and `switch.sh verify` call

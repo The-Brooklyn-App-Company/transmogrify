@@ -111,13 +111,18 @@ the recipient to open a note file. Treat this strictly as a delivery
 convention:
 
 - It is **not** proof of human origin and does **not** guarantee permission
-  acceptance. Ordinary API `User` origin is not authenticated human input;
-  the receiving client's own policy decides actual authorization.
+  acceptance or an automatic bypass. Ordinary API `User` origin is not
+  authenticated human input; the receiving client's own policy decides actual
+  authorization.
 - Never forge roles or origin, rewrite transcript history, mark
-  agent-written text as human, disable review, or retry a refused action
-  over another route ([K-02](../../kit/KIT.md)). If the receiving client
-  refuses a passed-on approval, stop and have the human answer directly in
-  that session.
+  agent-written text as human, disable review, claim automatic approval, or
+  retry a refused action over another route ([K-02](../../kit/KIT.md)). If
+  the receiving client refuses, report the exact refusal to the Oracle and
+  stop; use the supported path only after the stated gap is resolved. Do not
+  prescribe having the human re-type consent in the receiving session as the
+  universal next step when the owner already provided a standing grant;
+  direct human consent may still remain required where client policy or
+  [K-03](../../kit/KIT.md) demands it.
 - A signed message store is out of scope for this kit. Ordinary relayed
   notes remain pointers-only by default ([mailroom](mailroom.md#one-rule));
   `relay.sh` does not automatically inject approval text.

@@ -25,11 +25,13 @@ the task needs.
 **Configurable model families and external workers.** Each owner or team
 chooses which approved model families to configure (for example Claude,
 OpenAI or Google) rather than treating specific vendor or model identifiers
-as mandatory for every adopter. The built-in public launchers
-(`worker-run.sh`, `review-run.sh`, `cross-review.sh`) and managed worker
-lanes support only their actual built-in providers (Claude Code and Codex,
-plus an adopter-supplied `custom` harness where configured); the public kit
-does not claim managed Gemini support. Trialling an additional approved
+as mandatory for every adopter. Managed worker lanes (`scripts/lane.js`)
+support only Claude Code and Codex. The operations layer's headless
+launchers (`worker-run.sh`, `review-run.sh`, and `cross-review.sh` where a
+configured role uses it) support the built-in `claude` and `codex` clients
+plus an adopter-supplied `custom` harness
+([ops/lib/vendor-custom.sh](../../ops/lib/vendor-custom.sh)); the public
+kit does not claim managed Gemini support. Trialling an additional approved
 model family for implementation is optional: the owner's at-creation
 operator models and effort, existing subscription and access limits, and no
 silent substitution still apply ([K-26](../../kit/KIT.md)). An external

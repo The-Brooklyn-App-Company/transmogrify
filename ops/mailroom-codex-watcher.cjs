@@ -17,39 +17,34 @@
 // list, the server's name and version) for the supervisor's version check.
 // Then it watches RING_DIR (fs.watch, debounced) and handles waiting rings
 // serially, oldest name first, including any already waiting at start:
-//   <thread>--<label>--steer.md  sent at once (it may land mid-turn)
-//   <thread>--<label>--queue.md  sent when the target is idle; while it is
-//                                busy (or its state cannot be read) the ring
-//                                is held and the watcher tails the target's
-//                                rollout file: each new turn-complete event
-//                                triggers one state read, and the ring goes
-//                                out once the target is idle. No polling.
-//                                Later queue rings to the same target wait
-//                                behind it. No rollout found, or still busy
-//                                after 10 min: released to tier 3 (the
-//                                supervisor's CLI queue) with the step.
+//   <thread>--<label>--steer.md  sent once the target's route/holds allow and
+//                                its per-target fence is clear (may land
+//                                mid-turn once prior receipt is confirmed)
+//   <thread>--<label>--queue.md  sent when route/holds allow, the target's
+//                                per-target fence is clear, and the target is
+//                                idle; while busy (or unreadable state) the
+//                                ring is held on the target's rollout until a
+//                                task_complete event (10 min cap -> tier 3).
 //   echo--canary-*               the supervisor's canary: one read_thread on
 //                                the bridge's own chat, filed ok or failed
-// A send is one send_message_to_thread call to the target thread with the
-// text `Doorbell [<ring name>]: <ring body>` (the native tool has no mode:
-// queue versus steer is decided here). Each handled ring moves to
-// delivered/ with one row in delivered/log.tsv (format: lib/mailroom.sh):
-//   ISO-time epoch ring tier mode status latency-ms step
-// tier is t1-native, or t2-bridge for a ring that waited while the watcher
-// was down (the re-arm turn's catch-up). status is ok, or unknown after any
-// send that did not come back with a tool answer (a timeout, a protocol
-// error, a crash or a closed pipe): never re-sent by the watcher; marked in
-// .watcher/unknown/ for the supervisor, which reads the target's rollout
-// 5 minutes later and escalates once only when the ring is absent there. Each ring is
-// claimed into .watcher/sending/ by an atomic rename before its send, so the
-// supervisor's tier 3 cannot send it too. A ring whose send fails twice is
-// released to tier 3 (step send-error).
+//
+// Per-recipient doorbell fence (.watcher/fence/<target>.json via
+// lib/mailroom-fence.py, shared with tier-3 direct fallback):
+//   - Before any target dispatch, route/ownership and holds are freshly
+//     checked via `mailroom.sh route-check codex <ring>`.
+//   - Before sending, the exact target is reserved atomically with ring,
+//     source digest, target, transport and attempt identity.
+//   - Transport acceptance is NOT recipient input receipt: the fence stays
+//     occupied until the recipient's own structured user-role input receipt
+//     for that exact ring+source body appears in its rollout.
+//     Timeout/crash/uncertain tool results remain
+//     fenced and never replay. Only a definitive pre-dispatch refusal
+//     releases that exact reserved attempt.
 //
 // Health: .watcher/heartbeat (ISO time and pid) every 60 s; .watcher/log.
 // Start it only through `mailroom.sh arm-codex`, whose kernel lock makes it
 // the one watcher per RING_DIR (.watcher/pid is for status). It exits
-// non-zero, with a log line, when the app pipe closes or three sends in a
-// row fail: no spinning.
+// non-zero, with a log line, when the app pipe closes.
 //
 // Exit codes: 0 stopped by a signal; 1 connection lost or repeated failure;
 // 2 usage or preflight error; 3 another watcher is running.
@@ -58,7 +53,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const readline = require('node:readline');
 
 const ms = (name, dflt) => {
@@ -69,12 +64,15 @@ const ms = (name, dflt) => {
 const HEARTBEAT_MS = ms('AO_MR_HEARTBEAT_MS', 60000);
 const HOLD_CAP_MS = ms('AO_MR_HOLD_CAP_MS', 600000);
 const CALL_TIMEOUT_MS = ms('AO_MR_CALL_TIMEOUT_MS', 30000);
+const RECHECK_MS = ms('AO_MR_RECHECK_MS', 5000);
 const DEBOUNCE_MS = 150;
-const MAX_ERRORS_IN_A_ROW = 3;
-const MAX_TRIES_PER_RING = 2;
 const MAX_LINE = 1 << 20;
 const BUSY = /progress|running|active|started|pending/i;
 const SAFE = /^[A-Za-z0-9._-]+$/;
+
+const PYTHON = '/usr/bin/python3';
+const FENCE_HELPER = path.join(__dirname, 'lib', 'mailroom-fence.py');
+const MAILROOM_SH = path.join(__dirname, 'mailroom.sh');
 
 class Unknown extends Error {}
 
@@ -103,7 +101,8 @@ const RELEASED = path.join(STATE, 'released');
 const UNKNOWN = path.join(STATE, 'unknown');
 const DELIVERED = path.join(DIR, 'delivered');
 const PIDFILE = path.join(STATE, 'pid');
-const SESSIONS = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'sessions');
+const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+const SESSIONS = path.join(CODEX_HOME, 'sessions');
 const STARTED = Date.now();
 
 const iso = () => new Date().toISOString();
@@ -114,6 +113,66 @@ function writeAtomic(file, text) {
   const tmp = `${file}.tmp.${process.pid}`;
   fs.writeFileSync(tmp, text);
   fs.renameSync(tmp, file);
+}
+function returnClaimed(claimed, dest) {
+  try {
+    fs.linkSync(claimed, dest);
+    fs.unlinkSync(claimed);
+    return true;
+  } catch (e) {
+    if (e.code === 'ENOENT') return false;
+    log(`cannot return ${path.basename(claimed)}: ${e.message}`);
+    return false;
+  }
+}
+
+// ------------------------------------------------------------- fence & route
+
+function runFence(subcmd, extraArgs) {
+  const res = spawnSync(PYTHON, ['-I', FENCE_HELPER, subcmd, '--dir', DIR, '--codex-home', CODEX_HOME, ...extraArgs], {
+    encoding: 'utf8',
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (res.error) return { status: 1, stdout: '', stderr: res.error.message };
+  return { status: res.status === null ? 1 : res.status, stdout: res.stdout || '', stderr: res.stderr || '' };
+}
+
+function appendResolveRow(ring, tier, status, step) {
+  fs.mkdirSync(DELIVERED, { recursive: true });
+  const now = new Date();
+  fs.appendFileSync(path.join(DELIVERED, 'log.tsv'),
+    `${now.toISOString()}\t${Math.floor(now.getTime() / 1000)}\t${ring}\t${tier}\tresolve\t${status}\t-\t${step}\n`);
+}
+
+function handleFenceReleases(stdout) {
+  for (const line of stdout.split('\n')) {
+    if (!line.startsWith('RELEASED\t')) continue;
+    const parts = line.split('\t');
+    const target = parts[1], oldState = parts[2], transport = parts[3], ring = parts[4], aid = parts[5];
+    try { fs.unlinkSync(path.join(UNKNOWN, ring)); } catch (_) { /* none */ }
+    if (oldState === 'unknown') {
+      const tier = (transport === 't1-native' || transport === 't2-bridge' || transport === 't3-cli-queue') ? transport : 'none';
+      appendResolveRow(ring, tier, 'ok', 'late-receipt');
+      log(`fence late-receipt resolved ${ring} target=${target} attempt=${aid}`);
+    } else {
+      log(`fence receipt released ${ring} target=${target} attempt=${aid}`);
+    }
+    dropFenceWatch(target);
+  }
+}
+
+function routeCheck(name) {
+  const res = spawnSync('/bin/sh', [MAILROOM_SH, 'route-check', 'codex', name], {
+    encoding: 'utf8',
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (res.error) return { ok: false, kind: 'hold', detail: res.error.message };
+  const line = (res.stdout || '').trim().split('\n')[0] || '';
+  if (res.status === 0 && line.startsWith('ALLOW')) return { ok: true, kind: 'allow', detail: line };
+  if (res.status === 11 || line.startsWith('REROUTED')) return { ok: false, kind: 'rerouted', detail: line };
+  return { ok: false, kind: 'hold', detail: line || (res.stderr || '').trim() || `exit-${res.status}` };
 }
 
 // ------------------------------------------------------------- MCP client
@@ -180,15 +239,17 @@ class AppTools {
 let app = null;
 let draining = false;
 let again = false;
-let errorsInARow = 0;
 let debounce = null;
-const tries = new Map();
+let recheckTimer = null;
 const released = new Set();
 const watching = new Map(); // ring name -> { thread, close() }: a hold tailing its target's rollout
+const fenceWatching = new Map(); // thread -> { file, close() }: watching rollout for structured input receipt
 
 function shutdown(code, why) {
   log(`stopping (${code}): ${why}`);
+  clearTimeout(recheckTimer);
   for (const w of watching.values()) w.close();
+  for (const w of fenceWatching.values()) w.close();
   try { if (fs.readFileSync(PIDFILE, 'utf8').trim() === String(process.pid)) fs.unlinkSync(PIDFILE); } catch (_) { /* none */ }
   if (app) app.close();
   process.exit(code);
@@ -234,6 +295,27 @@ function dropHold(name) {
   if (w) { w.close(); watching.delete(name); }
   try { fs.unlinkSync(path.join(HOLDS, name)); } catch (_) { /* none */ }
 }
+function dropFenceWatch(thread) {
+  const w = fenceWatching.get(thread);
+  if (w) { w.close(); fenceWatching.delete(thread); }
+}
+function watchFence(thread) {
+  const file = findRollout(thread);
+  const cur = fenceWatching.get(thread);
+  if (cur && cur.file === file) return;
+  if (cur) { cur.close(); fenceWatching.delete(thread); }
+  if (!file) return;
+  let fw = null;
+  const close = () => { try { if (fw) fw.close(); } catch (_) { /* closed */ } };
+  try {
+    fw = fs.watch(file, () => kick());
+    fw.on('error', () => { dropFenceWatch(thread); kick(); });
+    fenceWatching.set(thread, { file, close });
+  } catch (_) {
+    /* recheck timer covers missing/transient rollout */
+  }
+}
+
 // release NAME STEP  Leave a ring to tier 3 for good: recorded with its step
 // in .watcher/released/, so a restarted watcher does not take it up again
 // and the supervisor logs why.
@@ -326,10 +408,10 @@ function tail(name, thread, file) {
   const rebind = () => {
     if (closed) return;
     close();
-    const again = findRollout(thread);
-    if (!again) { watching.delete(name); release(name, 'no-rollout'); return; }
+    const againFile = findRollout(thread);
+    if (!againFile) { watching.delete(name); release(name, 'no-rollout'); return; }
     closed = false;
-    file = again;
+    file = againFile;
     done('rollout replaced');
   };
   try {
@@ -377,78 +459,167 @@ async function canary(name) {
   fileRing(name, 't1-native', 'canary', ok ? 'ok' : 'failed', ok ? '-' : 'read-thread');
 }
 
-async function handle(name, heldTargets) {
+async function handle(name, heldTargets, fencedTargets) {
   const file = path.join(DIR, name);
-  if (name.startsWith('echo--canary-')) { await canary(name); return; }
-  if (name.startsWith('echo--')) { fileRing(name, 'none', 'echo', 'ok'); return; }
+  if (name.startsWith('echo--canary-')) { await canary(name); return false; }
+  if (name.startsWith('echo--')) { fileRing(name, 'none', 'echo', 'ok'); return false; }
   const thread = name.split('--')[0];
   const mode = name.endsWith('--steer.md') ? 'steer' : 'queue';
+
+  // If this target is already known fenced in this drain pass, wait.
+  if (fencedTargets.has(thread)) {
+    watchFence(thread);
+    return true;
+  }
+
+  // Fresh route/ownership/hold check before inspecting or dispatching.
+  const rc0 = routeCheck(name);
+  if (!rc0.ok) {
+    if (rc0.kind === 'rerouted') dropHold(name);
+    log(`blocked ${name} before check: ${rc0.detail}`);
+    return true;
+  }
+
+  // Reconcile the target's shared per-target fence (including conservative
+  // legacy adoption). Occupied, malformed or ambiguous state blocks BOTH
+  // queue and steer rings to this target while other targets continue.
+  const rec = runFence('reconcile', ['--target', thread]);
+  handleFenceReleases(rec.stdout);
+  if (rec.status !== 0) {
+    fencedTargets.add(thread);
+    watchFence(thread);
+    return true;
+  }
+
   if (mode === 'queue') {
     // FIFO per target: a later queue ring waits behind a held one.
-    if (heldTargets.has(thread)) return;
-    if (watching.has(name)) { heldTargets.add(thread); return; }
+    if (heldTargets.has(thread)) return false;
+    if (watching.has(name)) { heldTargets.add(thread); return false; }
     const state = await threadState(thread);
     // Unknown counts as busy: a queue ring is sent only to a thread seen idle.
     if (state !== 'idle') {
       hold(name, thread, state);
       if (watching.has(name)) heldTargets.add(thread);
-      return;
+      return false;
     }
   }
+
   let mtime = Date.now();
   try { mtime = fs.statSync(file).mtimeMs; } catch (_) { /* taken */ }
   const caughtUp = mtime < STARTED - 1000 && !holdSince(name);
+
   // Claim the ring (an atomic rename) so tier 3 cannot send it too; a ring
   // someone else took is skipped.
   const claimed = path.join(SENDING, name);
-  try { fs.renameSync(file, claimed); } catch (e) { if (e.code === 'ENOENT') { dropHold(name); return; } throw e; }
+  try { fs.renameSync(file, claimed); } catch (e) { if (e.code === 'ENOENT') { dropHold(name); return false; } throw e; }
+
   const tier = caughtUp ? 't2-bridge' : 't1-native';
   const step = caughtUp ? 'watcher-down' : '-';
-  const body = fs.readFileSync(claimed, 'utf8').trim();
+
+  // Re-check route/ownership/holds right before atomic target reservation.
+  const rc1 = routeCheck(name);
+  if (!rc1.ok) {
+    if (rc1.kind === 'rerouted') dropHold(name);
+    returnClaimed(claimed, file);
+    log(`blocked ${name} before reserve: ${rc1.detail}`);
+    return true;
+  }
+
+  // Atomically reserve the exact target fence before sending.
+  const rsv = runFence('reserve', [
+    '--target', thread,
+    '--ring', name,
+    '--ring-file', claimed,
+    '--transport', tier,
+    '--mode', mode,
+  ]);
+  handleFenceReleases(rsv.stdout);
+  if (rsv.status !== 0) {
+    returnClaimed(claimed, file);
+    fencedTargets.add(thread);
+    watchFence(thread);
+    log(`fence blocked ${name} on reserve: ${(rsv.stdout || rsv.stderr).trim().slice(0, 200)}`);
+    return true;
+  }
+  const rsvLine = rsv.stdout.split('\n').find((l) => l.startsWith('RESERVED\t')) || '';
+  const attemptId = rsvLine.split('\t')[1] || '';
+  if (!attemptId) {
+    returnClaimed(claimed, file);
+    fencedTargets.add(thread);
+    log(`fence reserve returned no attempt id for ${name}`);
+    return true;
+  }
+
+  // Final pre-dispatch route/hold guard at the actual send point.
+  const rc2 = routeCheck(name);
+  if (!rc2.ok) {
+    runFence('release-refused', ['--target', thread, '--attempt', attemptId]);
+    if (rc2.kind === 'rerouted') dropHold(name);
+    returnClaimed(claimed, file);
+    log(`blocked ${name} at send point: ${rc2.detail}`);
+    return true;
+  }
+
+  const body = fs.readFileSync(claimed, 'utf8').replace(/\r\n/g, '\n').trim();
   let res;
   try {
     res = await app.call('send_message_to_thread', { threadId: thread, hostId: 'local', prompt: `Doorbell [${name}]: ${body}` });
   } catch (e) {
     // A timeout, a protocol error or a closed pipe may come after the app
-    // took the message: never re-sent automatically (K-28).
+    // took the message: record unknown on this exact attempt, keep fenced,
+    // never re-send automatically (K-28).
+    runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', e.message.slice(0, 200)]);
+    fencedTargets.add(thread);
+    watchFence(thread);
     log(`send outcome unknown for ${name}: ${e.message}`);
     fileRing(name, tier, mode, 'unknown', step, SENDING);
     if (app.closed) throw e;
-    return;
+    return false;
   }
-  if (res && !res.isError) {
-    errorsInARow = 0;
-    tries.delete(name);
+
+  if (res && typeof res === 'object' && !res.isError) {
+    // Transport acceptance is NOT recipient input receipt: store accepted on
+    // this exact attempt and keep the target fenced until structured receipt.
+    runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'accepted', '--transport', tier]);
+    fencedTargets.add(thread);
+    watchFence(thread);
     fileRing(name, tier, mode, 'ok', step, SENDING);
-    return;
+    return false;
   }
-  // The tool itself answered with an error (for example an unknown thread):
-  // a clear refusal, so the ring goes back for the next try or tier 3.
-  try { fs.renameSync(claimed, file); } catch (e) { log(`cannot return ${name}: ${e.message}`); }
-  errorsInARow++;
-  const n = (tries.get(name) || 0) + 1;
-  tries.set(name, n);
-  log(`send failed for ${name} (try ${n}): ${JSON.stringify(res && res.content).slice(0, 300)}`);
-  if (n >= MAX_TRIES_PER_RING) release(name, 'send-error');
-  if (errorsInARow >= MAX_ERRORS_IN_A_ROW) shutdown(1, `${errorsInARow} sends in a row failed`);
+
+  // Uncertain tool error or malformed response: keep fenced, never replay.
+  const detail = JSON.stringify(res && res.content || res || 'malformed-response').slice(0, 200);
+  runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', detail]);
+  fencedTargets.add(thread);
+  watchFence(thread);
+  log(`send outcome uncertain for ${name}: ${detail}`);
+  fileRing(name, tier, mode, 'unknown', step, SENDING);
+  return false;
 }
 
 async function drain() {
   if (draining) { again = true; return; }
   draining = true;
+  let needRecheck = false;
   try {
     do {
       again = false;
       const heldTargets = new Set();
+      const fencedTargets = new Set();
       for (const name of waitingRings()) {
         if (released.has(name)) continue;
-        await handle(name, heldTargets);
+        if (await handle(name, heldTargets, fencedTargets)) needRecheck = true;
       }
     } while (again);
   } catch (e) {
     shutdown(1, `delivery stopped: ${e.message}`);
   } finally {
     draining = false;
+  }
+  clearTimeout(recheckTimer);
+  if (needRecheck) {
+    recheckTimer = setTimeout(drain, RECHECK_MS);
+    recheckTimer.unref();
   }
   // Holds whose ring is gone (filed by tier 3 meanwhile) are dropped.
   let held = [];
@@ -470,8 +641,20 @@ async function main() {
     if (fs.existsSync(path.join(DIR, f))) released.add(f); else fs.unlinkSync(path.join(RELEASED, f));
   }
   for (const f of fs.readdirSync(HOLDS)) if (!fs.existsSync(path.join(DIR, f))) dropHold(f);
-  // A send interrupted by a crash may have landed: filed as unknown, never re-sent.
-  for (const f of fs.readdirSync(SENDING)) if (f.endsWith('.md')) fileRing(f, 't1-native', 'interrupted', 'unknown', 'interrupted', SENDING);
+  // A send interrupted by a crash may have landed: transition/adopt into the
+  // per-target fence and file as unknown (or ok if post-acceptance), never re-sent.
+  for (const f of fs.readdirSync(SENDING)) {
+    if (!f.endsWith('.md')) continue;
+    const thread = f.split('--')[0];
+    const mi = runFence('mark-interrupted', [
+      '--target', thread,
+      '--ring', f,
+      '--ring-file', path.join(SENDING, f),
+      '--transport', 't1-native',
+    ]);
+    const st = (mi.stdout.trim().split('\t')[1] || 'unknown');
+    fileRing(f, 't1-native', 'interrupted', st === 'accepted' ? 'ok' : 'unknown', 'interrupted', SENDING);
+  }
   process.on('SIGTERM', () => shutdown(0, 'SIGTERM'));
   process.on('SIGINT', () => shutdown(0, 'SIGINT'));
   process.on('SIGHUP', () => shutdown(0, 'SIGHUP'));

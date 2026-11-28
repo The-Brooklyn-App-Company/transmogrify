@@ -9,6 +9,8 @@
 #                         [--status S] [--step STEP] [--wait]
 #        mailroom.sh metrics [HOURS]
 #        mailroom.sh arm-codex
+#        mailroom.sh route-check claude|codex RING
+#        mailroom.sh fence status [TARGET]
 #
 # One rule: the relay routes, the bridges deliver, and a model-free
 # supervisor keeps both bridges armed. Same-app messages go direct with the
@@ -50,6 +52,9 @@
 #            becomes the Codex watcher (bridge_codex_node running
 #            mailroom-codex-watcher.cjs against bridge_codex_server), unless
 #            a live watcher's heartbeat is fresh (prints "armed", exit 0).
+# route-check Freshly resolve route, ownership and holds for RING before
+#            dispatch (exit 0 allow, 10 hold, 11 rerouted).
+# fence      Inspect a Codex per-recipient doorbell fence.
 #
 # Environment: AO_PROFILE.
 #
@@ -81,8 +86,14 @@ mr_status() {
     fi
     _ts=$(ao_mr_tier_status "$_s" | cut -f 1,2 | tr '\t' ' ')
     _last=$(tail -n 1 "$AO_MR_DIR/$_s/delivered/log.tsv" 2>/dev/null | cut -f 1,4,5,7 | tr '\t' ' ')
-    printf '%s: %s; first tier %s (%s); waiting %s (oldest %ss); last delivery: %s\n' \
-      "$_s" "$_w" "$(ao_mr_first_tier "$_s")" "$_ts" "$_n" "$_old" "${_last:-none}"
+    _fn=0
+    if [ "$_s" = codex ]; then
+      for _ff in "$AO_MR_DIR/codex/.watcher/fence"/*.json; do [ -f "$_ff" ] && _fn=$((_fn + 1)); done
+    fi
+    _fextra=''
+    [ "$_fn" -eq 0 ] || _fextra="; fenced $_fn"
+    printf '%s: %s; first tier %s (%s); waiting %s (oldest %ss); last delivery: %s%s\n' \
+      "$_s" "$_w" "$(ao_mr_first_tier "$_s")" "$_ts" "$_n" "$_old" "${_last:-none}" "$_fextra"
   done
 }
 
@@ -222,8 +233,9 @@ mr_metrics() {
     part == 1 { if ($1 >= cut) cnt[$4, $3]++; next }
     part == 2 || part == 3 {
       side = (part == 2) ? "claude" : "codex"
-      if ($2 < cut || $5 == "canary" || $5 == "echo" || $5 == "rerouted" || $4 == "none") next
-      if ($5 == "resolve") { if ($4 == "t1-native" && $6 == "ok") late[side]++; else esc[side]++; next }
+      if ($2 < cut || $5 == "canary" || $5 == "echo" || $5 == "rerouted") next
+      if ($5 == "resolve") { if ($6 == "ok" && ($4 == "t1-native" || $8 == "late-receipt")) late[side]++; else esc[side]++; next }
+      if ($4 == "none") next
       tot[side]++; by[side, $4]++
       if ($6 == "unknown") unk[side]++
       if ($7 ~ /^[0-9]+$/) lat[side SUBSEP $4, ++lat_n[side SUBSEP $4]] = $7 + 0
@@ -233,7 +245,7 @@ mr_metrics() {
       printf "Mailroom, last %s h. ", h
       printf "Claude: rings %d; delivered %d: %s; first tier %s: %s; tier-3 failures %d. ", \
         cnt["claude", "ring"], tot["claude"], tiers("claude", (fc == "t1-socket" ? "t1-socket " : "") "t2-bridge t3-headless"), fc, sc, cnt["claude", "fallback-failed"]
-      printf "Codex: rings %d; delivered %d: %s; outcome unknown %d (arrived late %d, escalated once absent %d); first tier t1-native: %s; tier-3 failures %d; threads marked unresponsive %d. ", \
+      printf "Codex: rings %d; delivered %d: %s; outcome unknown %d (arrived late %d, other resolutions %d); first tier t1-native: %s; tier-3 failures %d; threads marked unresponsive %d. ", \
         cnt["codex", "ring"], tot["codex"], tiers("codex", "t1-native t2-bridge t3-cli-queue"), unk["codex"], late["codex"], esc["codex"], sx, cnt["codex", "queue-direct-failed"], cnt["codex", "thread-unhealthy"]
       printf "Bridges down: Claude %d, Codex %d; re-arms: Claude %d, Codex %d (failed %d). ", \
         cnt["claude", "bridge-down"], cnt["codex", "bridge-down"], cnt["claude", "rearm"], cnt["codex", "rearm"], \
@@ -264,6 +276,31 @@ mr_arm_codex() {
   exec "$_node" "$AO_SCRIPTS/mailroom-codex-watcher.cjs" --dir "$AO_MR_DIR/codex" --server "$_server"
 }
 
+mr_route_check() {
+  [ $# -eq 2 ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh route-check claude|codex RING"
+  mr_side "$1"
+  ao_mr_check_dispatch_route "$1" "$2"
+  exit $?
+}
+
+mr_fence() {
+  _sub=${1-}
+  [ -n "$_sub" ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh fence status ..."
+  shift
+  case $_sub in
+    status)
+      if [ $# -eq 0 ]; then
+        _ao_mr_fence_py status --dir "$AO_MR_DIR/codex"
+      elif [ $# -eq 1 ]; then
+        _ao_mr_fence_py status --dir "$AO_MR_DIR/codex" --target "$1"
+      else
+        ao_die "$AO_E_USAGE" "usage: mailroom.sh fence status [TARGET]"
+      fi
+      exit $? ;;
+    *) ao_die "$AO_E_USAGE" "unknown fence command '$_sub' (expected status)" ;;
+  esac
+}
+
 main() {
   case ${1-} in
     -h | --help) ao_usage; exit 0 ;;
@@ -281,6 +318,8 @@ main() {
     file) mr_file "$@" ;;
     metrics) mr_metrics "$@" ;;
     arm-codex) mr_arm_codex ;;
+    route-check) mr_route_check "$@" ;;
+    fence) mr_fence "$@" ;;
     *) ao_die "$AO_E_USAGE" "unknown command '$cmd' (see --help)" ;;
   esac
 }

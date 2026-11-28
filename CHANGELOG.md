@@ -2,6 +2,13 @@
 
 ## 2.0.2 (in progress)
 
+- **Per-recipient Codex doorbell fence** (K-28, K-37): native watcher and
+  CLI fallback reserve the recipient before dispatch and wait for an exact
+  structured input receipt before another ring. Ambiguous outcomes never
+  replay; routing and holds are checked at dispatch. Additive state v1
+  conservatively adopts legacy attempts. Fake-backed only: native receipt
+  compatibility remains unverified; see the mailroom guide.
+
 - **Missing-skill troubleshooting:** the guide routes bundled operations
   skills through the existing index and records the caller and installed
   release needed to resolve an absent prerequisite. It explains when the

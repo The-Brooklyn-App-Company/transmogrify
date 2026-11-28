@@ -39,7 +39,7 @@ and the drop is logged on the delivery's row and flagged once per cause
 
 | Tier | Claude target | Codex target | Drops to the next tier when |
 | --- | --- | --- | --- |
-| 1, model-free | `t1-socket` (opt-in, `bridge_claude_t1=socket`): the bridge's watcher writes the message to a **warm** session's local socket and confirms the session's own receipt in its transcript within 10 s | `t1-native`: the bridge-owned watcher sends with the app's native `send_message_to_thread`; `steer` after the prior exact input receipt, `queue` after that receipt and an idle target (it tails the target's rollout file) | Claude: a cold target, no or several session records, another peer protocol, no transcript, the rate limit, a connect or write error, no receipt, the kill switch. Codex: before dispatch only, no rollout to tail, a queue target still busy at 10 min, the watcher down |
+| 1, model-free | `t1-socket` (opt-in, `bridge_claude_t1=socket`): the bridge's watcher writes the message to a **warm** session's local socket and confirms the session's own receipt in its transcript within 10 s | `t1-native`: the bridge-owned watcher sends with the app's native `send_message_to_thread`; urgent `steer` immediately after route/hold checks, `queue` after its prior handed-off input turn ends and the target is idle (it tails the target's rollout file) | Claude: a cold target, no or several session records, another peer protocol, no transcript, the rate limit, a connect or write error, no receipt, the kill switch. Codex: before dispatch only, no rollout to tail, a queue target still busy at 10 min, the watcher down |
 | 2, bridge model turn | `t2-bridge`: the watcher hands the ring to the bridge session (cheapest model), which sends with `SendMessage`; this also reaches **cold** sessions | `t2-bridge`: the supervisor's one "Re-arm doorbell watcher" turn of the bridge chat; the re-armed watcher's catch-up delivers what waited | The ring still waits 3 minutes |
 | 3, headless or CLI | `t3-headless`: the supervisor wakes the target ([restart recovery](#restart-recovery)) and makes one confined headless `SendMessage` run, confirmed from its event stream | `t3-cli-queue`: one CLI queue straight to the target thread (no steering), sharing the native watcher's per-target fence; ambiguous sends are never replayed | The ring still waits 10 minutes, or the escalation is itself unconfirmed |
 | 4, alarm | One note to the Oracle per ring or outage | Same | The Oracle has not received the alarm in 15 minutes: one push to the owner (`hooks/push`, else the chat adapter's `notify high`) per outage |
@@ -52,10 +52,12 @@ sending, so two paths never send it at the same moment. The relay ID stays
 stable for receiver deduplication. A Codex transport result is not recipient
 receipt; ambiguous outcomes may remain unconfirmed and require owner diagnosis.
 
-**Codex sends share one durable fence per recipient** ([K-28](../../kit/KIT.md)).
-Both the watcher and direct fallback claim each ring and reserve its target
-before dispatch. Queue and steer rings use the same reservation; other
-recipients continue independently. The reservation stores an attempt ID,
+**Codex queued handoffs share one durable fence per recipient** ([K-28](../../kit/KIT.md)).
+Both paths claim every ring before dispatch. Native queue and CLI fallback
+share the queued reservation; CLI fallback is queued even when the original
+ring name said steer. Urgent native steer does not wait for or modify that
+slot: it retains its own durable per-ring claim, routing/hold gates and
+unknown-outcome no-replay guard. Other recipients continue independently. The reservation stores an attempt ID,
 recipient, transport, ring name, normalized source body and SHA-256 digest.
 Routing, leases, operator holds, the gate hook and the mailroom pause are
 checked again at dispatch. An explicitly direct `.doorbell` pins its recipient by session ID rather
@@ -64,49 +66,79 @@ If that exact recipient has a current registry row, its gate and holds apply.
 
 Tool success and CLI acceptance describe transport submission, not recipient
 input. They keep the fence occupied. Only the exact recipient's structured
-input receipt of the exact doorbell and normalized body releases it. Idle
+input of the exact doorbell/body AND a later terminal event for that same
+input turn re-arm it. A terminal event is `task_complete` or `turn_aborted`;
+an empty completion reply is sufficient for this handoff boundary. Idle
 state, unrelated turn completion, elapsed time and a missing substring do
 not release it. Timeout, crash, tool error or missing diagnostics after a
 possible dispatch remains unknown and is never replayed. A local refusal
 before dispatch can release only its matching reserved attempt. An overdue
 unknown alarms once; the alarm cannot clear the fence.
 
-### Receipt contract and migration v1
+### Input/terminal contract and migration v2
 
-This additive, experimental state format is stored under the existing
-`<bridge_dir>/codex/.watcher/fence/`: one `<target>.json` reservation,
-per-target kernel locks in `.locks/`, and an append-only `reconciled.tsv`
-ledger of exact received ring identities. Existing ring files, claims and
-delivery logs remain intact. `mailroom.sh fence status [TARGET]` inspects
-reservations; there is no automatic expiry or generic clear command.
+The additive version-2 queued reservation lives at
+`<bridge_dir>/codex/.watcher/fence/<target>.json`, with a per-target kernel
+lock in `.locks/`. Version-1 active records remain readable and must satisfy
+the corrected input/terminal contract. Existing ring claims and delivery logs
+remain intact. No separate reconciliation ledger or history index is used;
+any prototype ledger is left untouched and supplies no clearance.
+`mailroom.sh fence status [TARGET]` inspects queued reservations; age never
+clears an outstanding handoff.
 
-The **fixture-backed receipt contract** requires a complete newline-terminated
-JSONL input in a rollout whose `session_meta.payload.id` matches the recipient.
-Supported inputs are `response_item` with a `message` payload, `role: user`
-and text/input_text content, or `event_msg` with a `user_message` payload
-and string message. The entire normalized input must equal the dispatched
-doorbell prefix plus source body; conflicting explicit recipient IDs are
-rejected. Output/tool quotations, wrong identities, partial/malformed lines
-and unreadable files do not count. A user-role receipt proves delivery of
-that text, never human authorship or authority.
+The target rollout must be a stable regular non-symlink snapshot with a
+basename ending in the exact target ID. FD and path device/inode/size/mtime/
+ctime must remain unchanged across reading. Every complete line must parse,
+the final line must be complete, and the FIRST JSON record must be
+`session_meta` with `payload.id` equal to the recipient. `session_id` and
+cwd never substitute for that identity. Reads are bounded to 64 MiB; larger
+rollouts fail closed. This is a practical gap from reference readers with a
+1 GiB bound, not a claim of compatibility with every real operator history.
 
-**Native receipt compatibility remains UNVERIFIED.** These fixtures do not
-establish the real app's current schema, live crash recovery or deployment
-acceptance. Unsupported or missing receipts keep the recipient fenced.
-Existing release acceptance requirements still apply; fixture success does
-not supply native compatibility evidence. No human-origin or authentication
-claim follows from user-role text in a rollout.
+Native input is a `response_item` whose payload is `function_call_output`,
+named `send_message_to_thread` or `create_thread`, with an output beginning
+(after leading whitespace) in `<codex_delegation>` and exact `<input>` text.
+CLI input is a `response_item` message with role `user` and `input_text`.
+If `content_item_kinds` is an array it must include `user.text`; absent kinds
+metadata is allowed. In both cases a nonempty passthrough `turn_id` must
+identify a LATER `event_msg` of type `task_complete` or `turn_aborted` with
+the SAME turn ID. Input alone, `event_msg user_message` alone, arbitrary tool
+outputs, output quotations and unrelated/earlier completions do not re-arm.
 
-On first reconciliation, preserved sending/claimed/unknown/escalating
-artifacts and delivered `ok`/`accepted`/`unknown` records are adopted
-conservatively. Every legacy attempt requires its exact preserved source
-and recipient receipt. Multiple outstanding attempts form one blocked
-reconciliation barrier; all must be received before it releases. Missing or
-conflicting source artifacts require owner diagnosis, not an expiry or
-blind resend. Upgrade cannot undo duplicates already sent by older versions.
-Roll back executable code only with its durable state preserved; old code
-does not understand the fence and must not dispatch while unresolved attempts
-remain.
+Matching uses the full normalized doorbell and source body, including the
+ordinary, historical fallback and current CLI queued envelopes. Source
+namespace and source-thread fields are not authenticated by this contract.
+Delivery text and terminal events are never human approval. This handoff
+boundary allows an empty reply; it does not implement recovery's stronger
+reply receipt.
+
+New reservations preserve the pre-effect stable rollout's file identity,
+byte length, line count and prefix hash when a rollout exists. Only an
+append extending that unchanged prefix in the same file can supply new
+input/terminal evidence. Old same-name input before the anchor cannot clear
+a new attempt; a replacement or rewritten prefix cannot supply lineage.
+If no pre-effect rollout exists, no anchor can be claimed; a later exact
+snapshot still needs the matching input and terminal turn.
+
+**Native version/build compatibility remains UNVERIFIED.** The parser follows
+an existing source contract, and synthetic fixtures exercise it; this work
+performed no live native delivery, account or rollout probe. Inherited
+release acceptance still applies. There is no sender/human authentication
+or new approval authority in this receipt.
+
+Migration adopts only actual active/in-flight queued custody: fallback
+claims/escalations, native queued sends and unresolved queued markers or
+attempt records. Native steer's per-ring unknown outcome never becomes a
+queue reservation. Closed historical `ok`/`accepted` rows alone do not invent
+a new pending operation or block upgrades after rollout retention.
+
+Every adopted queued attempt still requires preserved exact source and a
+matching input/terminal turn. Multiple actual attempts and missing source
+remain conservative barriers; no age or history inference clears them.
+Legacy attempts lack pre-effect anchors, so they cannot prove new attempts'
+temporal lineage. Upgrade cannot undo already-dispatched duplicates. Preserve
+durable records on rollback; older code does not understand the corrected
+queued fence.
 
 Claude's existing tier-1 transcript reconciliation remains separate. Its
 receipt files a ring, a readable transcript without a receipt returns it to
@@ -123,7 +155,7 @@ An alarm counts as received only when the ring listing its note is delivered
 | Ring | `<session>--<key>-<stamp>-<random>.md` (Codex: `...--steer.md` or `--queue.md`; a doorbell's key is `.doorbell`), body = the pointer message. Names are never reused. Canaries: `echo--canary-<stamp>.md` |
 | Claude Mailroom | A session on the cheapest model in its own home (`install.sh bridge claude`), whose whole duty is its short `AGENTS.md`. It keeps `mailroom.sh wait claude` running as a background task: a kqueue push watch, zero CPU, one watcher per folder. With tier 1 on, the watcher delivers warm targets itself and exits only with the rings it leaves; the bridge sends each remaining ordinary ring once. One command files successful sends and canaries, logs and re-arms; failed sends stay for tier 3. Canary rings need no send. With no eligible rings to file, re-arm without ring paths |
 | Codex Mailroom | A chat in its own home (`install.sh bridge codex`) that only keeps the Codex watcher armed. No model turn per message |
-| Codex watcher | `mailroom-codex-watcher.cjs`, started by the bridge chat with `mailroom.sh arm-codex` from its own command session (not detached), run by the app's bundled node under a kernel lock. Opens an MCP connection to the app's bundled `codex-app-tools` server, checks it, records a fingerprint of its tool list, then watches the ring folder. All sends to one target share the receipt fence; queue rings also wait for idle state after a turn completes |
+| Codex watcher | `mailroom-codex-watcher.cjs`, started by the bridge chat with `mailroom.sh arm-codex` from its own command session (not detached), run by the app's bundled node under a kernel lock. Opens an MCP connection to the app's bundled `codex-app-tools` server, checks it, records a fingerprint of its tool list, then watches the ring folder. Queued handoffs to one target share the input/terminal fence; urgent native steer stays immediate; queue rings also wait for idle state after a turn completes |
 | Supervisor | `mailroom.sh supervise`, every minute and from the tick: the timed tiers, re-arms, the version fingerprint and canaries, degradation alarms, tier 4. A model runs only when something is down, and then once |
 | Registry rows | The bridges are rows with the reserved keys `mailroom-claude` and `mailroom-codex`: the one file every script reads for their ids. Never relayed to, watched for stalls or cross-reviewed |
 
@@ -273,6 +305,6 @@ without a session id always do.
 | Piece | Status |
 | --- | --- |
 | Relay rings, ladders, telemetry rows, metrics, supervisor (re-arm per app process, relaunch, deep-link wake and return, fingerprint, canary, degradation alarm, tier 4, unknown-send reconciliation, thread recovery), both watchers, installer, first run | Test suite (`test/ops/t_mailroom.sh`, `t_operator.sh`, `t_switch.sh`, `t_install.sh`, `t_bootstrap.sh`) against fakes: a fake peer socket, a fake app tool server, fake rollouts, `lsappinfo`, `open`, `launchctl`; macOS, 2026-11-19 |
-| Codex per-recipient fence, additive state v1, structured input matching and conservative legacy adoption | Synthetic app/CLI/rollout fixtures in `test/ops/t_mailroom.sh`; native receipt compatibility **UNVERIFIED** |
+| Codex queued-handoff fence, additive state v2, input/terminal matching and conservative legacy adoption | Synthetic app/CLI/rollout fixtures in `test/ops/t_mailroom.sh`; native receipt compatibility **UNVERIFIED** |
 | Live restart recovery, `SendMessage` to a cold session, deep-link wake, Codex queue on a real turn-complete event, thread recovery on a real thread | **Unverified**: the live acceptance tests in [docs/operations/testing.md](testing.md#mailroom-live-acceptance) |
 | Linux | No push watch (kqueue is macOS); the relay timer runs every minute. **Untested** |

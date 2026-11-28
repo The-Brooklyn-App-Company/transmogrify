@@ -1,11 +1,11 @@
 #!/usr/bin/python3 -I
 """Shared Codex doorbell reservation and fixture-backed receipt reconciliation.
 
-Version 1 records live in .watcher/fence/<target>.json. A per-target kernel
+Version 2 records live in .watcher/fence/<target>.json. A per-target kernel
 lock serializes reservation/reconciliation across the watcher and fallback.
-reconciled.tsv retains exact reconciled ring identities so preserved delivery
-history cannot be adopted again. No clock value releases a reservation.
-Native rollout receipt compatibility is UNVERIFIED; see mailroom.md.
+Only actual queued in-flight artifacts are adopted; closed delivery history
+is not a new hold. Native steer keeps its separate per-ring journal. No clock value releases a reservation.
+Native version/build compatibility is UNVERIFIED; see mailroom.md.
 """
 import argparse
 import contextlib
@@ -92,80 +92,130 @@ def target_lock(root, target):
         os.close(fd)
 
 
-def inputs(event):
+def rollout_paths(home, target):
+    return sorted((Path(home) / 'sessions').glob('*/*/*/rollout-*-' + target + '.jsonl'), reverse=True)
+
+
+def snapshot(path, target):
+    """One stable, complete, exact-target snapshot; bounded to 64 MiB.
+
+    A changed FD/path identity, incomplete final line, or ANY malformed record
+    rejects the whole snapshot. Session identity comes only from the first
+    complete record's session_meta.payload.id.
+    """
+    if not path.name.endswith('-' + target + '.jsonl'):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > 64 * 1024 * 1024:
+                return None
+            data = source.read(before.st_size + 1)
+            after = os.fstat(source.fileno())
+        current = os.lstat(path)
+        keys = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+        if (not stat.S_ISREG(current.st_mode) or len(data) != before.st_size
+                or any(getattr(other, key) != getattr(before, key)
+                       for other in (after, current) for key in keys)
+                or not data or not data.endswith(b'\n')):
+            return None
+        lines = [json.loads(line) for line in data.decode('utf-8').split('\n') if line]
+        first = lines[0] if lines else None
+        if (not isinstance(first, dict) or first.get('type') != 'session_meta'
+                or not isinstance(first.get('payload'), dict) or first['payload'].get('id') != target):
+            return None
+        return dict(path=str(path), data=data, lines=lines, dev=before.st_dev, ino=before.st_ino)
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def capture_anchor(home, target):
+    paths = rollout_paths(home, target)
+    if not paths:
+        return None  # No pre-effect rollout exists; not a fabricated lineage proof.
+    snap = snapshot(paths[0], target)
+    if snap is None:
+        raise ValueError('cannot anchor existing target rollout')
+    return dict(path=snap['path'], dev=snap['dev'], ino=snap['ino'], size=len(snap['data']),
+                lines=len(snap['lines']), prefix_sha256=hashlib.sha256(snap['data']).hexdigest())
+
+
+def input_records(event):
+    """Recognize target input records, never sender/human authentication."""
+    if not isinstance(event, dict) or event.get('type') != 'response_item':
+        return []
     payload = event.get('payload')
     if not isinstance(payload, dict):
-        return None
-    if event.get('type') == 'response_item' and payload.get('type') == 'message' and payload.get('role') == 'user':
+        return []
+    meta = payload.get('internal_chat_message_metadata_passthrough')
+    meta = meta if isinstance(meta, dict) else {}
+    turn = meta.get('turn_id')
+    if not isinstance(turn, str) or not turn.strip():
+        return []
+    if (payload.get('type') == 'function_call_output'
+            and payload.get('name') in ('send_message_to_thread', 'create_thread')
+            and isinstance(payload.get('output'), str)):
+        output = payload['output'].lstrip()
+        match = re.match(r'<codex_delegation>[\s\S]*?<input>([\s\S]*?)</input>', output)
+        return [(match.group(1), turn, 'native')] if match else []
+    if payload.get('type') == 'message' and payload.get('role') == 'user':
+        kinds = meta.get('content_item_kinds')
+        if isinstance(kinds, list) and 'user.text' not in kinds:
+            return []
         content = payload.get('content')
-        if not isinstance(content, list) or not content:
-            return None
-        if all(isinstance(c, dict) and c.get('type') in ('input_text', 'text')
-               and isinstance(c.get('text'), str) for c in content):
-            return ''.join(c['text'] for c in content)
-    if (event.get('type') == 'event_msg' and payload.get('type') == 'user_message'
-            and payload.get('role', 'user') == 'user' and isinstance(payload.get('message'), str)):
-        return payload['message']
-    return None
+        if isinstance(content, list):
+            return [(item['text'], turn, 'cli') for item in content
+                    if isinstance(item, dict) and item.get('type') == 'input_text'
+                    and isinstance(item.get('text'), str)]
+    return []
 
 
-def prefixes(ring, transport):
+def prefixes(ring, kind):
     native = 'Doorbell [%s]: ' % ring
-    fallback = 'Doorbell [%s] (mailroom fallback, queued): ' % ring
-    if transport in ('t1-native', 't2-bridge'):
-        return (native,)
-    if transport == 't3-cli-queue':
-        return (fallback,)
-    return (native, fallback, 'Doorbell [%s] (mailroom fallback after an unconfirmed send, queued): ' % ring)
+    historical = 'Doorbell [%s] (mailroom fallback): ' % ring
+    queued = 'Doorbell [%s] (mailroom fallback, queued): ' % ring
+    # A public CLI fallback can follow a failed native attempt. Input shape
+    # establishes the observed delivery path; stored transport is not authority.
+    return (native, historical) if kind == 'native' else (native, historical, queued)
 
 
 def receipt(home, target, item):
-    """Exact normalized input under a matching session_meta, never output/grep.
+    """Exact input AND a later same-turn terminal event, under known lineage.
 
-    Synthetic fixture contract only. Wrong/missing session identity, partial
-    lines, malformed JSON and unsupported shapes provide no receipt.
+    Unlike recovery replies, this boundary allows empty completion text and
+    turn_aborted. Native/source namespace fields do not authenticate anyone.
     """
     body = item.get('source_body')
     if not isinstance(body, str) or not body or digest(body) != item.get('source_digest'):
         return False
-    sessions = Path(home) / 'sessions'
-    if not sessions.is_dir():
+    anchor = item.get('anchor')
+    if anchor is not None and not isinstance(anchor, dict):
         return False
-    for path in sorted(sessions.glob('*/*/*/rollout-*-' + target + '.jsonl'), reverse=True):
-        raw = read_file(path, 64 * 1024 * 1024)
-        if raw is None:
+    for path in rollout_paths(home, target):
+        snap = snapshot(path, target)
+        if snap is None:
             continue
-        identity = False
-        matched = False
-        wrong_identity = False
-        for line in raw.splitlines(keepends=True):
-            if not line.endswith('\n'):
+        start = 0
+        if anchor is not None:
+            size, start = anchor.get('size'), anchor.get('lines')
+            if (not isinstance(size, int) or size < 0 or not isinstance(start, int) or start < 1
+                    or snap['path'] != anchor.get('path') or snap['dev'] != anchor.get('dev')
+                    or snap['ino'] != anchor.get('ino') or len(snap['data']) < size
+                    or hashlib.sha256(snap['data'][:size]).hexdigest() != anchor.get('prefix_sha256')
+                    or start > len(snap['lines'])):
                 continue
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(event, dict):
-                continue
-            payload = event.get('payload')
-            ids = [obj[key] for obj in (event, payload) if isinstance(obj, dict)
-                   for key in ('thread_id', 'threadId', 'session_id', 'sessionId') if key in obj]
-            if event.get('type') == 'session_meta':
-                if (not isinstance(payload, dict) or payload.get('id') != target
-                        or any(value != target for value in ids)):
-                    wrong_identity = True
-                    break
-                identity = True
-                continue
-            if not identity:
-                continue
-            if any(value != target for value in ids):
-                continue
-            text = inputs(event)
-            if text is not None and normalized(text) in [p + body for p in prefixes(item['ring'], item['transport'])]:
-                matched = True
-        if matched and not wrong_identity:
-            return True
+        lines = snap['lines']
+        for index in range(start, len(lines)):
+            for text, turn, kind in input_records(lines[index]):
+                if normalized(text) not in [prefix + body for prefix in prefixes(item['ring'], kind)]:
+                    continue
+                for event in lines[index + 1:]:
+                    payload = event.get('payload') if isinstance(event, dict) else None
+                    if (isinstance(event, dict) and event.get('type') == 'event_msg'
+                            and isinstance(payload, dict) and payload.get('turn_id') == turn
+                            and payload.get('type') in ('task_complete', 'turn_aborted')):
+                        return True
     return False
 
 
@@ -174,14 +224,13 @@ class Fence:
         self.directory, self.target, self.home = Path(directory), target, home
         self.root = self.directory / '.watcher' / 'fence'
         self.path = self.root / (target + '.json')
-        self.ledger = self.root / 'reconciled.tsv'
 
     def load(self):
         if not os.path.lexists(self.path):
             return None
         raw = read_file(self.path, 16 * 1024 * 1024)
         record = json.loads(raw) if raw is not None else None
-        if (not isinstance(record, dict) or record.get('version') != 1
+        if (not isinstance(record, dict) or record.get('version') not in (1, 2)
                 or record.get('target') != self.target or not record.get('attempt_id')
                 or record.get('state') not in ('reserved', 'accepted', 'unknown', 'ambiguous')):
             raise ValueError('malformed fence')
@@ -199,67 +248,49 @@ class Fence:
             raise ValueError('malformed records')
         return items
 
-    def settled(self):
-        if not os.path.lexists(self.ledger):
-            return set()
-        raw = read_file(self.ledger, 16 * 1024 * 1024)
-        if raw is None:
-            raise ValueError('unreadable reconciliation ledger')
-        result = set()
-        for line in raw.splitlines():
-            cols = line.split('\t')
-            if (len(cols) != 3 or not valid_target(cols[0]) or not valid_ring(cols[1])
-                    or not cols[1].startswith(cols[0] + '--')
-                    or not re.fullmatch(r'[0-9a-f]{64}', cols[2])):
-                raise ValueError('malformed reconciliation ledger')
-            result.add(tuple(cols[:2]))
-        return result
-
     def settle(self, record, remove=True):
-        """Flush each exact identity before removing its fence; replay is impossible."""
-        fd = os.open(self.ledger, os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-        try:
-            for item in self.items(record):
-                line = '%s\t%s\t%s\n' % (self.target, item['ring'], item.get('source_digest', '-'))
-                os.write(fd, line.encode('utf-8'))
-                print('RELEASED\t%s\t%s\t%s\t%s\t%s' % (
-                    self.target, item.get('state', record['state']), item['transport'], item['ring'], record['attempt_id']))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        """A terminal queued input releases only its exact queued reservation."""
+        for item in self.items(record):
+            print('RELEASED\t%s\t%s\t%s\t%s\t%s' % (
+                self.target, item.get('state', record['state']), item['transport'], item['ring'], record['attempt_id']))
         if remove and os.path.lexists(self.path):
             self.path.unlink()
-        sync_dir(self.root)
+            sync_dir(self.root)
 
     def legacy(self, exclude=None):
+        # Only actual queued in-flight custody is pending work. Historical
+        # successes and native steer outcomes do not invent a queue hold.
         found = {}
-        settled = self.settled()
-
-        def add(ring, state, transport):
-            if not valid_ring(ring) or not ring.startswith(self.target + '--') or (self.target, ring) in settled:
-                return
-            item = found.setdefault(ring, {'ring': ring, 'state': state, 'transport': transport})
-            if state == 'unknown':
-                item['state'] = state
-            if item['transport'] == 'legacy':
-                item['transport'] = transport
-
-        for sub, transport in (('.watcher/sending', 't1-native'), ('.claimed', 't3-cli-queue'),
-                               ('.watcher/unknown', 'legacy'), ('.watcher/escalating', 'legacy')):
-            for path in (self.directory / sub).glob('*.md'):
-                if exclude is None or str(path) != str(exclude):
-                    add(path.name, 'unknown', transport)
+        transports = {}
+        origins = (('.watcher/sending', 't1-native'), ('.claimed', 't3-cli-queue'),
+                   ('.watcher/unknown', 'legacy'), ('.watcher/escalating', 'legacy'))
+        candidates = [(sub, transport, path) for sub, transport in origins
+                      for path in (self.directory / sub).glob('*.md')
+                      if (exclude is None or str(path) != str(exclude))
+                      and (sub != '.watcher/sending' or path.name.endswith('--queue.md'))]
+        if not candidates:
+            return []  # Closed history alone never becomes a migration gate.
         log = self.directory / 'delivered' / 'log.tsv'
         if os.path.lexists(log):
             raw = read_file(log, 32 * 1024 * 1024)
             if raw is None:
-                raise ValueError('unreadable delivery history')
+                raise ValueError('unreadable active-attempt provenance')
             for line in raw.splitlines():
                 cols = line.split('\t')
-                if (len(cols) >= 6 and cols[3] in TRANSPORTS[:3]
-                        and cols[4] not in ('resolve', 'canary', 'echo', 'rerouted')
-                        and cols[5] in ('unknown', 'ok', 'accepted')):
-                    add(cols[2], 'unknown' if cols[5] == 'unknown' else 'accepted', cols[3])
+                if len(cols) >= 6 and cols[4] not in ('resolve', 'canary', 'echo', 'rerouted'):
+                    transports[cols[2]] = cols[3]
+
+        def add(ring, transport):
+            if not valid_ring(ring) or not ring.startswith(self.target + '--'):
+                return
+            found.setdefault(ring, dict(ring=ring, state='unknown', transport=transport))
+
+        for sub, transport, path in candidates:
+            observed = transports.get(path.name, transport)
+            if (sub == '.watcher/unknown' and not path.name.endswith('--queue.md')
+                    and observed in ('t1-native', 't2-bridge')):
+                continue
+            add(path.name, observed if observed in TRANSPORTS else 'legacy')
         for item in found.values():
             sources = [self.directory / sub / item['ring'] for sub in
                        ('.watcher/sending', '.claimed', '.watcher/escalating', 'delivered')]
@@ -274,7 +305,7 @@ class Fence:
 
     def make(self, items, state=None):
         epoch = int(time.time())
-        record = {'version': 1, 'target': self.target, 'attempt_id': secrets.token_hex(16), 'created_epoch': epoch}
+        record = {'version': 2, 'target': self.target, 'attempt_id': secrets.token_hex(16), 'created_epoch': epoch}
         if len(items) == 1 and items[0].get('source_body'):
             record.update(items[0])
             record['state'] = state or items[0]['state']
@@ -342,7 +373,8 @@ def operate(args, target):
             if raw is None or not normalized(raw):
                 raise ValueError('missing source')
             body = normalized(raw)
-            item = dict(ring=args.ring, source_body=body, source_digest=digest(body), transport=args.transport, state='reserved')
+            item = dict(ring=args.ring, source_body=body, source_digest=digest(body),
+                        transport=args.transport, state='reserved', anchor=capture_anchor(args.codex_home, target))
             record = fence.make([item], 'reserved')
             write_record(fence.path, record)
             print('RESERVED\t%s\t%s' % (record['attempt_id'], item['source_digest']))

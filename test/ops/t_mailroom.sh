@@ -351,25 +351,31 @@ rollout() {
   printf '{"type":"session_meta","payload":{"id":"%s"}}\n' "$1" >>"$ROLLOUT"
 }
 turn_complete() { printf '{"type":"event_msg","payload":{"type":"task_complete"}}\n' >>"$ROLLOUT"; }
-# receipt_user_msg FILE RING BODY [FALLBACK]  Append a structured user-role
-# response_item input receipt for RING+BODY to FILE.
-receipt_user_msg() {
+# receipt_input FILE RING BODY [fallback|historical] emits the target's
+# actual native delegation input, or CLI user.text input, and its terminal turn.
+receipt_input() {
+  _rt="Doorbell [$2]: $3"
+  _turn="turn-$2"
+  case ${4:-} in
+    fallback) _rt="Doorbell [$2] (mailroom fallback, queued): $3" ;;
+    historical) _rt="Doorbell [$2] (mailroom fallback): $3" ;;
+  esac
   if [ "${4:-}" = fallback ]; then
-    _rt="Doorbell [$2] (mailroom fallback, queued): $3"
+    jq -cn --arg t "$_rt" --arg turn "$_turn" '
+      {type:"response_item",payload:{type:"message",role:"user",content:[{type:"input_text",text:$t}],internal_chat_message_metadata_passthrough:{turn_id:$turn,content_item_kinds:["user.text"]}}},
+      {type:"event_msg",payload:{type:"task_complete",turn_id:$turn,last_agent_message:""}}' >>"$1"
   else
-    _rt="Doorbell [$2]: $3"
+    jq -cn --arg t "$_rt" --arg turn "$_turn" '
+      {type:"response_item",payload:{type:"function_call_output",name:"send_message_to_thread",output:("<codex_delegation><input>"+$t+"</input></codex_delegation>"),internal_chat_message_metadata_passthrough:{turn_id:$turn}}},
+      {type:"event_msg",payload:{type:"task_complete",turn_id:$turn,last_agent_message:""}}' >>"$1"
   fi
-  jq -cn --arg t "$_rt" '{type:"response_item",payload:{type:"message",role:"user",content:[{type:"input_text",text:$t}]}}' >>"$1"
 }
-# receipt_event_msg FILE RING BODY [FALLBACK]  Append a structured event_msg
-# user_message input receipt for RING+BODY to FILE.
-receipt_event_msg() {
-  if [ "${4:-}" = fallback ]; then
-    _rt="Doorbell [$2] (mailroom fallback, queued): $3"
-  else
-    _rt="Doorbell [$2]: $3"
-  fi
-  jq -cn --arg t "$_rt" '{type:"event_msg",payload:{type:"user_message",message:$t}}' >>"$1"
+receipt_create_input() {
+  _rt="Doorbell [$2]: $3"
+  _turn="turn-$2"
+  jq -cn --arg t "$_rt" --arg turn "$_turn" '
+    {type:"response_item",payload:{type:"function_call_output",name:"create_thread",output:("<codex_delegation><input>"+$t+"</input></codex_delegation>"),internal_chat_message_metadata_passthrough:{turn_id:$turn}}},
+    {type:"event_msg",payload:{type:"turn_aborted",turn_id:$turn}}' >>"$1"
 }
 
 test_codex_watcher_delivers_a_burst_once_in_order_and_holds_queue_rings() {
@@ -393,17 +399,9 @@ test_codex_watcher_delivers_a_burst_once_in_order_and_holds_queue_rings() {
   for i in 1 2 3 4 5; do put_ring "thread-s--s-20261119T00000$i-00000$i--steer.md" "burst $i"; done
   put_ring "$rq" "for a busy thread"
   put_ring echo--probe-1--queue.md "probe"
-  # Only the first steer ring dispatches while prior receipt is absent.
-  wait_for 'grep -q "thread-s--s-20261119T000001-000001--steer.md${TAB}t1-native${TAB}steer${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  # Urgent native steer never waits for the queued slot or input receipts.
+  wait_for '[ "$(grep -c "${TAB}steer${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null)" = 5 ]'
   wait_for '[ -f "$MR/codex/.watcher/holding/$rq" ]'
-  sleep 0.3
-  assert_eq "$(grep -c "${TAB}steer${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null)" 1 "only first steer sent before receipt"
-  # Receipt progression releases each subsequent steer ring in order.
-  for i in 1 2 3 4; do
-    next=$((i + 1))
-    receipt_user_msg "$RS" "thread-s--s-20261119T00000$i-00000$i--steer.md" "burst $i"
-    wait_for "grep -q \"thread-s--s-20261119T00000$next-00000$next--steer.md${TAB}t1-native${TAB}steer${TAB}ok\" \"\$MR/codex/delivered/log.tsv\" 2>/dev/null"
-  done
   assert_file "$MR/codex/$rq"
   # Idle now, but no turn-complete event yet: nothing polls, so it waits.
   rm "$T/busy/thread-q"
@@ -495,7 +493,7 @@ test_codex_watcher_refuses_bad_preflight_a_second_copy_and_a_closed_pipe() {
     assert_has "$T/state/mailroom.tsv" "${TAB}unknown${TAB}codex${TAB}$rs"
   fi
   # Either way it is fenced and marked for reconciliation against the target's rollout.
-  assert_file "$MR/codex/.watcher/fence/thread-s.json"
+  assert_no_file "$MR/codex/.watcher/fence/thread-s.json"
   assert_file "$MR/codex/.watcher/unknown/$rs"
   assert_has "$MR/codex/delivered/log.tsv" "$rs${TAB}t1-native"
   assert_has "$MR/codex/delivered/log.tsv" "${TAB}unknown"
@@ -518,7 +516,7 @@ test_codex_watcher_never_resends_after_a_timeout() {
   kill "$WPID"
   wait "$WPID"
   assert_file "$MR/codex/.watcher/unknown/$r1"
-  assert_file "$MR/codex/.watcher/fence/thread-s.json"
+  assert_no_file "$MR/codex/.watcher/fence/thread-s.json"
   # Reconciled only once it is 5 minutes old; no receipt means alarm once,
   # fence stays occupied, and never resent.
   run mailroom.sh supervise
@@ -528,7 +526,7 @@ test_codex_watcher_never_resends_after_a_timeout() {
   unset AO_NOW
   assert_eq "$(notes_named mailroom-unknown-codex)" 1 "the supervisor alarms once"
   assert_no_file "$MR/codex/.watcher/unknown/$r1"
-  assert_file "$MR/codex/.watcher/fence/thread-s.json"
+  assert_no_file "$MR/codex/.watcher/fence/thread-s.json"
   assert_lacks "$FAKE_LOG" "arg: queue"
   # A second ring to the still-fenced thread-s stays queued, while a protocol
   # error on another target thread-s2 is also filed unknown and fenced.
@@ -539,9 +537,9 @@ test_codex_watcher_never_resends_after_a_timeout() {
   sleep 0.3
   kill "$WPID"
   wait "$WPID"
-  assert_file "$MR/codex/$r2"
-  assert_file "$MR/codex/.watcher/fence/thread-s2.json"
-  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 2 "blocked same-target; other target sent once"
+  assert_no_file "$MR/codex/$r2"
+  assert_no_file "$MR/codex/.watcher/fence/thread-s2.json"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 3 "distinct urgent rings each send once; no same-ring replay"
 }
 
 # unknown_ring NAME  A Codex ring the watcher filed `unknown`.
@@ -557,11 +555,11 @@ test_unknown_codex_sends_reconcile_against_the_targets_record() {
   rollout thread-gamma
   RG=$ROLLOUT
   # Arrived after all: exact structured user-role receipt in the rollout. No resend.
-  r1=thread-gamma--gamma-20261119T000001-aaaaa1--steer.md
+  r1=thread-gamma--gamma-20261119T000001-aaaaa1--queue.md
   unknown_ring "$r1"
-  receipt_user_msg "$RG" "$r1" "$(cat "$MR/codex/delivered/$r1")"
+  receipt_input "$RG" "$r1" "$(cat "$MR/codex/delivered/$r1")"
   # Absent from a readable rollout: NEVER replayed via CLI queue; stays fenced and alarms once.
-  r2=thread-gamma--gamma-20261119T000002-aaaaa2--steer.md
+  r2=thread-gamma--gamma-20261119T000002-aaaaa2--queue.md
   unknown_ring "$r2"
   later 400
   run mailroom.sh supervise
@@ -587,17 +585,17 @@ test_unknown_codex_sends_reconcile_against_the_targets_record() {
   rollout thread-locked
   RL=$ROLLOUT
   chmod 000 "$RL"
-  r3=thread-locked--gamma-20261119T000005-aaaaa5--steer.md
+  r3=thread-locked--gamma-20261119T000005-aaaaa5--queue.md
   unknown_ring "$r3"
   later 52000
   run mailroom.sh supervise
   chmod 600 "$RL"
   assert_no_file "$FAKE_LOG"
   assert_file "$MR/codex/.watcher/fence/thread-locked.json"
-  assert_has "$T/state/mailroom.tsv" "$r3${TAB}outcome unknown with no structured input receipt"
+  assert_has "$T/state/mailroom.tsv" "$r3${TAB}outcome unknown with no input/terminal evidence"
   # A legacy escalation cut off mid-call is settled unknown, kept fenced, never sent again.
   mkdir -p "$MR/codex/.watcher/escalating"
-  r4=thread-esc--gamma-20261119T000006-aaaaa6--steer.md
+  r4=thread-esc--gamma-20261119T000006-aaaaa6--queue.md
   # The real old producer moved an EMPTY unknown marker to escalating/;
   # its exact message source stayed in delivered/. The marker is not a
   # conflicting empty message body.
@@ -609,11 +607,11 @@ test_unknown_codex_sends_reconcile_against_the_targets_record() {
   assert_no_file "$FAKE_LOG"
   assert_count "$MR/codex/.watcher/escalating" 0
   rollout thread-esc
-  receipt_user_msg "$ROLLOUT" "$r4" "x" fallback
+  receipt_input "$ROLLOUT" "$r4" "x" fallback
   run mailroom.sh supervise
   assert_no_file "$MR/codex/.watcher/fence/thread-esc.json"
   # Late receipt arriving later still settles r2 and releases the fence!
-  receipt_event_msg "$RG" "$r2" "$(cat "$MR/codex/delivered/$r2")"
+  receipt_create_input "$RG" "$r2" "$(cat "$MR/codex/delivered/$r2")"
   run mailroom.sh supervise
   assert_has "$MR/codex/delivered/log.tsv" "$r2${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
   assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
@@ -631,7 +629,7 @@ test_legacy_receipt_does_not_invent_a_transport_tier() {
   r1=thread-gamma--gamma-20261119T000001-000101--steer.md
   printf 'legacy shell body\n' >"$MR/codex/delivered/$r1"
   : >"$MR/codex/.watcher/unknown/$r1"
-  receipt_user_msg "$RG" "$r1" "legacy shell body"
+  receipt_input "$RG" "$r1" "legacy shell body"
   run mailroom.sh supervise
   assert_has "$MR/codex/delivered/log.tsv" "$r1${TAB}none${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
   assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
@@ -639,7 +637,7 @@ test_legacy_receipt_does_not_invent_a_transport_tier() {
   r2=thread-gamma--gamma-20261119T000002-000102--steer.md
   printf 'legacy watcher body\n' >"$MR/codex/delivered/$r2"
   : >"$MR/codex/.watcher/unknown/$r2"
-  receipt_event_msg "$RG" "$r2" "legacy watcher body"
+  receipt_create_input "$RG" "$r2" "legacy watcher body"
   # A queued ring drives watcher reconciliation; the busy target keeps this
   # new ring pending so the test observes receipts without a new dispatch.
   mkdir -p "$T/busy"
@@ -1124,7 +1122,7 @@ test_fence_same_target_idle_blocks_second_ring_until_exact_receipt_while_other_t
   assert_eq "$(grep -c '"name":"send_message_to_thread".*"threadId":"thread-gamma"' "$T/app.log")" 1 "one send to thread-gamma before receipt"
   assert_eq "$(grep -c '"name":"send_message_to_thread".*"threadId":"thread-other"' "$T/app.log")" 1 "other target progressed independently"
   # Exact structured user-role input receipt for r1 releases the fence and dispatches r2.
-  receipt_user_msg "$RG" "$r1" "first body"
+  receipt_input "$RG" "$r1" "first body"
   wait_for 'grep -q "$r2${TAB}t1-native${TAB}queue${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   kill "$WPID"
   wait "$WPID"
@@ -1132,48 +1130,44 @@ test_fence_same_target_idle_blocks_second_ring_until_exact_receipt_while_other_t
   assert_eq "$(grep -c '"name":"send_message_to_thread".*"threadId":"thread-gamma"' "$T/app.log")" 2 "second ring sent only after exact receipt"
 }
 
-test_fence_blocks_queue_and_steer_combinations_and_age_never_clears() {
+test_fence_blocks_queued_handoffs_but_preserves_urgent_native_steer() {
   has_node || return 0
   mr_setup
-  mkdir -p "$MR/codex" "$T/busy"
+  mkdir -p "$MR/codex"
   rollout thread-gamma
   RG=$ROLLOUT
-  rq1=thread-gamma--gamma-20261128T120001-000001--queue.md
-  rs2=thread-gamma--gamma-20261128T120002-000002--steer.md
-  rq3=thread-gamma--gamma-20261128T120003-000003--queue.md
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  q2=thread-gamma--gamma-20261128T120003-000003--queue.md
+  urgent=thread-gamma--gamma-20261128T120002-000002--steer.md
   watcher
-  put_ring "$rq1" "queue one"
-  wait_for 'grep -q "$rq1${TAB}t1-native${TAB}queue${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
-  # Steer ring to the same target must wait behind the accepted queue ring.
-  put_ring "$rs2" "steer two"
+  put_ring "$q1" "first queued"
+  wait_for 'grep -q "$q1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  put_ring "$q2" "second queued"
+  put_ring "$urgent" "urgent steer"
+  wait_for 'grep -q "$urgent" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  assert_file "$MR/codex/$q2"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q1"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 2 "urgent steer bypasses only queue slot, once"
+  # Steer's own terminal input cannot steal or clear the queued handoff.
+  receipt_input "$RG" "$urgent" "urgent steer"
   sleep 0.4
-  assert_file "$MR/codex/$rs2"
-  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 1 "steer blocked by accepted queue fence"
+  assert_file "$MR/codex/$q2"
   kill "$WPID"
   wait "$WPID"
-  # Age well beyond fallback (180s), alarm (600s), hold cap (660s) and 24h:
-  # supervisor fallback shares the fence and NEVER clears or bypasses by age.
-  age_file "$MR/codex/$rs2" 90000
+  age_file "$MR/codex/$q2" 90000
   later 90000
   run mailroom.sh supervise
-  assert_file "$MR/codex/$rs2"
+  assert_file "$MR/codex/$q2"
   assert_no_file "$FAKE_LOG"
-  assert_file "$MR/codex/.watcher/fence/thread-gamma.json"
-  assert_eq "$(notes_named mailroom-ring-waiting-codex)" 1 "waiting alarm raised without clearing fence"
   unset AO_NOW
-  # Now deliver exact receipt for rq1; watcher dispatches rs2, then blocks rq3 behind rs2.
   watcher
-  receipt_event_msg "$RG" "$rq1" "queue one"
-  wait_for 'grep -q "$rs2${TAB}t1-native${TAB}steer${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
-  put_ring "$rq3" "queue three"
   sleep 0.4
-  assert_file "$MR/codex/$rq3"
-  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 2 "queue blocked by accepted steer fence"
-  receipt_user_msg "$RG" "$rs2" "steer two"
-  wait_for 'grep -q "$rq3${TAB}t1-native${TAB}queue${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  assert_file "$MR/codex/$q2"
+  receipt_input "$RG" "$q1" "first queued"
+  wait_for 'grep -q "$q2" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   kill "$WPID"
   wait "$WPID"
-  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 3 "all three sent strictly in receipt order"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 3 "only matching queued terminal turn frees queue"
 }
 
 test_fence_negative_receipts_never_release() {
@@ -1200,14 +1194,14 @@ test_fence_negative_receipts_never_release() {
   jq -cn --arg t "Doorbell [$r1]: exact payload" '{type:"response_item",payload:{type:"message",role:"developer",content:[{type:"input_text",text:$t}]}}' >>"$RG"
   jq -cn --arg t "Doorbell [$r1]: exact payload" '{type:"response_item",payload:{type:"function_call_output",output:$t}}' >>"$RG"
   # 4. Wrong ring name
-  receipt_user_msg "$RG" "$r2" "exact payload"
+  receipt_input "$RG" "$r2" "exact payload"
   # 5. Wrong source body / digest (extra text)
-  receipt_user_msg "$RG" "$r1" "exact payload altered"
+  receipt_input "$RG" "$r1" "exact payload altered"
   jq -cn --arg t "quoted: Doorbell [$r1]: exact payload" '{type:"response_item",payload:{type:"message",role:"user",content:[{type:"input_text",text:$t}]}}' >>"$RG"
   # 6. Wrong thread_id on event
   jq -cn --arg t "Doorbell [$r1]: exact payload" '{type:"response_item",thread_id:"thread-other",payload:{type:"message",role:"user",content:[{type:"input_text",text:$t}]}}' >>"$RG"
   # 7. Exact user-role receipt on WRONG recipient's rollout
-  receipt_user_msg "$RO" "$r1" "exact payload"
+  receipt_input "$RO" "$r1" "exact payload"
   # 8. Malformed JSON line containing exact substring
   printf '{not-json "Doorbell [%s]: exact payload"\n' "$r1" >>"$RG"
   # 9. Partial / truncated line (NO trailing newline) containing valid receipt JSON
@@ -1220,8 +1214,15 @@ test_fence_negative_receipts_never_release() {
   run mailroom.sh supervise
   assert_file "$MR/codex/$r2"
   assert_no_file "$FAKE_LOG"
-  # Completing the newline turns the partial line into a valid complete receipt.
+  # A complete but malformed earlier record invalidates the entire snapshot.
   printf '\n' >>"$RG"
+  receipt_input "$RG" "$r1" "exact payload"
+  sleep 0.4
+  assert_file "$MR/codex/$r2"
+  # Restore only the original anchor prefix in place, then append valid input
+  # and terminal evidence. The file identity and anchored prefix are retained.
+  /usr/bin/python3 -I -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); p.write_bytes(p.read_bytes().splitlines(keepends=True)[0])' "$RG"
+  receipt_input "$RG" "$r1" "exact payload"
   wait_for 'grep -q "$r2${TAB}t1-native${TAB}queue${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   kill "$WPID"
   wait "$WPID"
@@ -1264,17 +1265,17 @@ test_fence_restart_and_crash_pre_mid_post_dispatch_never_replays() {
   watcher
   kill -9 "$WPID"
   wait "$WPID" 2>/dev/null
-  rpre=thread-p1--p1-20261128T120001-000001--steer.md
+  rpre=thread-p1--p1-20261128T120001-000001--queue.md
   put_ring "$rpre" "pre crash"
   watcher
-  wait_for 'grep -q "$rpre${TAB}t1-native${TAB}steer${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  wait_for 'grep -q "$rpre${TAB}t1-native${TAB}queue${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   kill "$WPID"
   wait "$WPID"
   assert_eq "$(grep -c "$rpre" "$T/app.log")" 1 "pre-dispatch ring sent once after restart"
 
   # 2. Mid-dispatch SIGKILL: killed while send_message_to_thread is in flight.
-  rmid1=thread-p2--p2-20261128T120002-000002--steer.md
-  rmid2=thread-p2--p2-20261128T120003-000003--steer.md
+  rmid1=thread-p2--p2-20261128T120002-000002--queue.md
+  rmid2=thread-p2--p2-20261128T120003-000003--queue.md
   watcher FAKE_APP_SEND_MARK="$T/mid.mark" FAKE_APP_SEND_GO="$T/mid.go"
   put_ring "$rmid1" "mid crash"
   wait_for '[ -f "$T/mid.mark" ]'
@@ -1296,19 +1297,19 @@ test_fence_restart_and_crash_pre_mid_post_dispatch_never_replays() {
   # 3. Post-dispatch crash: killed after transport accepted; fence persists across restart.
   rollout thread-p3
   RP3=$ROLLOUT
-  rpost1=thread-p3--p3-20261128T120004-000004--steer.md
-  rpost2=thread-p3--p3-20261128T120005-000005--steer.md
+  rpost1=thread-p3--p3-20261128T120004-000004--queue.md
+  rpost2=thread-p3--p3-20261128T120005-000005--queue.md
   watcher
   put_ring "$rpost1" "post crash"
-  wait_for 'grep -q "$rpost1${TAB}t1-native${TAB}steer${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  wait_for 'grep -q "$rpost1${TAB}t1-native${TAB}queue${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   kill -9 "$WPID"
   wait "$WPID" 2>/dev/null
   put_ring "$rpost2" "after post crash"
   watcher
   sleep 0.4
   assert_file "$MR/codex/$rpost2"
-  receipt_user_msg "$RP3" "$rpost1" "post crash"
-  wait_for 'grep -q "$rpost2${TAB}t1-native${TAB}steer${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  receipt_input "$RP3" "$rpost1" "post crash"
+  wait_for 'grep -q "$rpost2${TAB}t1-native${TAB}queue${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   kill "$WPID"
   wait "$WPID"
   assert_eq "$(grep -c "$rpost1" "$T/app.log")" 1 "post-dispatch ring never replayed"
@@ -1381,77 +1382,53 @@ test_fence_route_or_hold_changed_before_send_blocks_stale_dispatch() {
   wait "$WPID"
 }
 
-test_fence_legacy_upgrade_adopts_single_multiple_and_missing_source() {
+test_fence_legacy_adopts_active_queued_custody_not_settled_history() {
   mr_setup
-  reg_codex l2 thread-l2
-  reg_codex l3 thread-l3
-  mkdir -p "$MR/codex/delivered" "$MR/codex/.watcher"
-  # 1. Single legacy delivered ok row with preserved source blocks new dispatch until exact receipt.
-  rollout thread-gamma
-  RG=$ROLLOUT
-  leg1=thread-gamma--gamma-20261119T000001-111111--queue.md
-  printf 'legacy body one\n' >"$MR/codex/delivered/$leg1"
-  printf '2026-11-19T00:00:00Z\t1700000000\t%s\tt1-native\tqueue\tok\t10\t-\n' "$leg1" >>"$MR/codex/delivered/log.tsv"
-  rnew1=thread-gamma--gamma-20261128T120001-222222--queue.md
-  put_ring "$rnew1" "after legacy single"
-  age_file "$MR/codex/$rnew1" 250
+  reg_codex active thread-active
+  reg_codex missing thread-missing
+  mkdir -p "$MR/codex/delivered" "$MR/codex/.watcher/unknown"
+  # Closed historical success does not become a new hold after retention.
+  old=thread-gamma--gamma-20261119T000001-111111--queue.md
+  printf 'x\t1700000000\t%s\tt1-native\tqueue\tok\t10\t-\n' "$old" >"$MR/codex/delivered/log.tsv"
+  fresh=thread-gamma--gamma-20261128T120001-222222--queue.md
+  put_ring "$fresh" "fresh after closed history"
+  age_file "$MR/codex/$fresh" 250
   run mailroom.sh supervise
-  assert_file "$MR/codex/$rnew1"
-  assert_no_file "$FAKE_LOG"
-  assert_file "$MR/codex/.watcher/fence/thread-gamma.json"
-  receipt_user_msg "$RG" "$leg1" "legacy body one"
+  assert_no_file "$MR/codex/$fresh"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "closed history permits current queue handoff"
+  # Multiple actual queued unknown markers remain outstanding until both
+  # exact terminal input turns exist; none is discarded by age/history.
+  rollout thread-active
+  RA=$ROLLOUT
+  a1=thread-active--active-20261119T000001-aaaaaa--queue.md
+  a2=thread-active--active-20261119T000002-bbbbbb--queue.md
+  printf 'active one\n' >"$MR/codex/delivered/$a1"
+  printf 'active two\n' >"$MR/codex/delivered/$a2"
+  : >"$MR/codex/.watcher/unknown/$a1"
+  : >"$MR/codex/.watcher/unknown/$a2"
+  new=thread-active--active-20261128T120001-cccccc--queue.md
+  put_ring "$new" "after actual custody"
+  age_file "$MR/codex/$new" 250
   run mailroom.sh supervise
-  assert_no_file "$MR/codex/$rnew1"
-  assert_has "$MR/codex/delivered/log.tsv" "$rnew1${TAB}t3-cli-queue${TAB}queue${TAB}accepted"
-
-  # 2. Multiple legacy un-receipted records block as ambiguous until ALL exact receipts arrive;
-  # historical delivered/log.tsv rows are preserved intact.
-  rollout thread-l2
-  RL2=$ROLLOUT
-  m1=thread-l2--l2-20261119T000001-aaaaaa--steer.md
-  m2=thread-l2--l2-20261119T000002-bbbbbb--queue.md
-  printf 'multi body 1\n' >"$MR/codex/delivered/$m1"
-  printf 'multi body 2\n' >"$MR/codex/delivered/$m2"
-  printf '2026-11-19T00:00:00Z\t1700000000\t%s\tt1-native\tsteer\tok\t10\t-\n' "$m1" >>"$MR/codex/delivered/log.tsv"
-  printf '2026-11-19T00:00:01Z\t1700000001\t%s\tt3-cli-queue\tqueue\taccepted\t10\t-\n' "$m2" >>"$MR/codex/delivered/log.tsv"
-  rnew2=thread-l2--l2-20261128T120002-cccccc--queue.md
-  put_ring "$rnew2" "after legacy multi"
-  age_file "$MR/codex/$rnew2" 250
+  assert_file "$MR/codex/$new"
+  assert_has "$MR/codex/.watcher/fence/thread-active.json" '"state":"ambiguous"'
+  receipt_input "$RA" "$a1" "active one"
   run mailroom.sh supervise
-  assert_file "$MR/codex/$rnew2"
-  assert_has "$MR/codex/.watcher/fence/thread-l2.json" '"state":"ambiguous"'
-  assert_has "$MR/codex/.watcher/fence/thread-l2.json" '"outcome":"legacy-multiple"'
-  # Receipt for only 1 of 2 is NOT enough!
-  receipt_user_msg "$RL2" "$m1" "multi body 1"
+  assert_file "$MR/codex/$new"
+  receipt_input "$RA" "$a2" "active two"
   run mailroom.sh supervise
-  assert_file "$MR/codex/$rnew2"
-  assert_file "$MR/codex/.watcher/fence/thread-l2.json"
-  # Receipt for 2nd (with fallback prefix) clears both and dispatches rnew2.
-  receipt_user_msg "$RL2" "$m2" "multi body 2" fallback
+  assert_no_file "$MR/codex/$new"
+  assert_has "$MR/codex/delivered/log.tsv" "$old"
+  # Missing actual queued source is still blocked, not invented as received.
+  lost=thread-missing--missing-20261119T000003-dddddd--queue.md
+  : >"$MR/codex/.watcher/unknown/$lost"
+  pending=thread-missing--missing-20261128T120003-eeeeee--queue.md
+  put_ring "$pending" "missing source"
+  age_file "$MR/codex/$pending" 250
   run mailroom.sh supervise
-  assert_no_file "$MR/codex/$rnew2"
-  assert_has "$MR/codex/delivered/log.tsv" "$m1"
-  assert_has "$MR/codex/delivered/log.tsv" "$m2"
-
-  # 3. Legacy record with missing source blocks until explicit owner reconciliation.
-  ms=thread-l3--l3-20261119T000003-dddddd--steer.md
-  printf '2026-11-19T00:00:02Z\t1700000002\t%s\tt1-native\tsteer\tok\t10\t-\n' "$ms" >>"$MR/codex/delivered/log.tsv"
-  rnew3=thread-l3--l3-20261128T120003-eeeeee--queue.md
-  put_ring "$rnew3" "after missing source"
-  age_file "$MR/codex/$rnew3" 250
-  run mailroom.sh supervise
-  assert_file "$MR/codex/$rnew3"
-  assert_has "$MR/codex/.watcher/fence/thread-l3.json" '"outcome":"legacy-missing-source"'
-  run mailroom.sh fence status thread-l3
-  assert_rc 0
-  assert_has "$T/out" "thread-l3${TAB}ambiguous${TAB}legacy-missing-source"
-  run mailroom.sh status
-  assert_has "$T/out" "fenced 3"
-  # Missing-source history remains blocked; no generic owner-clear bypass.
-  run mailroom.sh supervise
-  assert_file "$MR/codex/$rnew3"
-  assert_file "$MR/codex/.watcher/fence/thread-l3.json"
-
+  assert_file "$MR/codex/$pending"
+  assert_has "$MR/codex/.watcher/fence/thread-missing.json" 'legacy-missing-source'
+  assert_no_file "$MR/codex/.watcher/fence/reconciled.tsv"
 }
 
 test_fence_canary_and_pre_dispatch_refusal_vs_uncertain_error() {
@@ -1461,21 +1438,21 @@ test_fence_canary_and_pre_dispatch_refusal_vs_uncertain_error() {
   reg_codex r2 thread-r2
   mkdir -p "$MR/codex" "$T/busy"
   # Native isError is not proof of no dispatch: keep it unknown and fenced.
-  rr1=thread-r1--r1-20261128T120001-000001--steer.md
+  rr1=thread-r1--r1-20261128T120001-000001--queue.md
   watcher FAKE_APP_MODE=senderror
   put_ring "$rr1" "refused ring"
   put_ring echo--canary-20261128T120001-aaaaaa--queue.md "canary"
-  wait_for 'grep -q "$rr1${TAB}t1-native${TAB}steer${TAB}unknown" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  wait_for 'grep -q "$rr1${TAB}t1-native${TAB}queue${TAB}unknown" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   wait_for 'grep -q "echo--canary-20261128T120001-aaaaaa--queue.md${TAB}t1-native${TAB}canary${TAB}ok" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   kill "$WPID"
   wait "$WPID"
   assert_file "$MR/codex/.watcher/fence/thread-r1.json"
 
   # 2. Uncertain isError (timeout waiting for thread) stays fenced as unknown, never replays.
-  rr2=thread-r2--r2-20261128T120002-000002--steer.md
+  rr2=thread-r2--r2-20261128T120002-000002--queue.md
   watcher FAKE_APP_MODE=uncertain-error
   put_ring "$rr2" "uncertain ring"
-  wait_for 'grep -q "$rr2${TAB}t1-native${TAB}steer${TAB}unknown" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  wait_for 'grep -q "$rr2${TAB}t1-native${TAB}queue${TAB}unknown" "$MR/codex/delivered/log.tsv" 2>/dev/null'
   sleep 0.3
   kill "$WPID"
   wait "$WPID"
@@ -1512,19 +1489,19 @@ test_fence_direct_fallback_requires_exact_receipt() {
   assert_file "$MR/codex/$r2"
   # A receipt without recipient identity cannot release the fence.
   printf '{"type":"session_meta"}\n' >"$ROLLOUT"
-  receipt_user_msg "$ROLLOUT" "$r1" "direct first" fallback
+  receipt_input "$ROLLOUT" "$r1" "direct first" fallback
   run mailroom.sh supervise
   assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "missing recipient identity does not release"
   printf '{"type":"session_meta","payload":{"id":"thread-other"}}\n' >"$ROLLOUT"
-  receipt_user_msg "$ROLLOUT" "$r1" "direct first" fallback
+  receipt_input "$ROLLOUT" "$r1" "direct first" fallback
   run mailroom.sh supervise
   assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "wrong recipient identity does not release"
-  printf '{"type":"session_meta","thread_id":"thread-other","payload":{"id":"thread-adhoc"}}\n' >"$ROLLOUT"
-  receipt_user_msg "$ROLLOUT" "$r1" "direct first" fallback
+  printf '{"type":"session_meta","payload":{"session_id":"thread-adhoc","cwd":"/tmp/example"}}\n' >"$ROLLOUT"
+  receipt_input "$ROLLOUT" "$r1" "direct first" fallback
   run mailroom.sh supervise
-  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "conflicting recipient identity does not release"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "wrong first metadata does not release"
   printf '{"type":"session_meta","payload":{"id":"thread-adhoc"}}\n' >"$ROLLOUT"
-  receipt_user_msg "$ROLLOUT" "$r1" "direct first" fallback
+  receipt_input "$ROLLOUT" "$r1" "direct first" fallback
   run mailroom.sh supervise
   assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 2 "exact recipient receipt permits next fallback"
   assert_no_file "$MR/codex/$r2"
@@ -1550,6 +1527,133 @@ test_fence_malformed_record_blocks_only_its_recipient() {
   run mailroom.sh supervise
   assert_file "$MR/codex/$rgamma"
   assert_no_file "$FAKE_LOG"
+}
+
+test_native_contract_requires_later_matching_terminal_turn() {
+  has_node || return 0
+  mr_setup
+  mkdir -p "$MR/codex"
+  rollout thread-gamma
+  RG=$ROLLOUT
+  r1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  r2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  r3=thread-gamma--gamma-20261128T120003-000003--queue.md
+  r4=thread-gamma--gamma-20261128T120004-000004--queue.md
+  watcher
+  put_ring "$r1" "boundary one"
+  put_ring "$r2" "boundary two"
+  wait_for 'grep -q "$r1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  # Earlier same-turn completion, event user_message, arbitrary tool echo,
+  # assistant quote, missing turn and CLI non-user context are not receipts.
+  jq -cn --arg t "Doorbell [$r1]: boundary one" '
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"boundary",last_agent_message:""}},
+    {type:"event_msg",payload:{type:"user_message",message:$t,turn_id:"event-only"}},
+    {type:"response_item",payload:{type:"function_call_output",name:"exec",output:("<codex_delegation><input>"+$t+"</input></codex_delegation>"),internal_chat_message_metadata_passthrough:{turn_id:"echo"}}},
+    {type:"response_item",payload:{type:"message",role:"assistant",content:[{type:"input_text",text:$t}],internal_chat_message_metadata_passthrough:{turn_id:"quote"}}},
+    {type:"response_item",payload:{type:"function_call_output",name:"send_message_to_thread",output:("<codex_delegation><input>"+$t+"</input></codex_delegation>")}},
+    {type:"response_item",payload:{type:"message",role:"user",content:[{type:"input_text",text:$t}],internal_chat_message_metadata_passthrough:{turn_id:"context",content_item_kinds:["agents_md.instructions"]}}},
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"event-only"}},
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"echo"}},
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"quote"}},
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"context"}},
+    {type:"response_item",payload:{type:"function_call_output",name:"send_message_to_thread",output:("  <codex_delegation><source_thread_id>untrusted-example</source_thread_id><input>"+$t+"</input></codex_delegation>"),internal_chat_message_metadata_passthrough:{turn_id:"boundary"}}},
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"unrelated"}}' >>"$RG"
+  sleep 0.5
+  assert_file "$MR/codex/$r2"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 1 "input alone and unrelated/earlier terminals do not re-arm"
+  jq -cn '{type:"event_msg",payload:{type:"turn_aborted",turn_id:"boundary"}}' >>"$RG"
+  wait_for 'grep -q "$r2" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  put_ring "$r3" "boundary three"
+  # Historical native envelope and create_thread are recognized. Empty reply
+  # is enough for this fence, without claiming a stronger recovery receipt.
+  jq -cn --arg t "Doorbell [$r2] (mailroom fallback): boundary two" '
+    {type:"response_item",payload:{type:"function_call_output",name:"create_thread",output:("<codex_delegation><input>"+$t+"</input></codex_delegation>"),internal_chat_message_metadata_passthrough:{turn_id:"empty-reply"}}},
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"empty-reply",last_agent_message:""}}' >>"$RG"
+  wait_for 'grep -q "$r3" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  put_ring "$r4" "boundary four"
+  # Absent kinds metadata is allowed by the CLI input contract; an ARRAY
+  # excluding user.text was rejected above. Turn identity is still required.
+  jq -cn --arg t "Doorbell [$r3]: boundary three" '
+    {type:"response_item",payload:{type:"message",role:"user",content:[{type:"input_text",text:$t}],internal_chat_message_metadata_passthrough:{turn_id:"plain-cli"}}},
+    {type:"event_msg",payload:{type:"task_complete",turn_id:"plain-cli",last_agent_message:""}}' >>"$RG"
+  wait_for 'grep -q "$r4" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  kill "$WPID"
+  wait "$WPID"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 4 "same-turn abort or empty completion releases exactly one fence"
+}
+
+test_native_contract_preserves_attempt_anchor_and_snapshot_identity() {
+  has_node || return 0
+  mr_setup
+  mkdir -p "$MR/codex"
+  rollout thread-gamma
+  RG=$ROLLOUT
+  r1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  r2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  receipt_input "$RG" "$r1" "anchored body"
+  cp "$RG" "$T/anchor-copy"
+  ln "$RG" "$T/original-rollout"
+  watcher
+  put_ring "$r1" "anchored body"
+  wait_for 'grep -q "$r1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  put_ring "$r2" "later body"
+  sleep 0.4
+  assert_file "$MR/codex/$r2"
+  # A replacement file with identical old bytes plus a fresh exact input and
+  # terminal is not an extension of the recorded inode.
+  cp "$RG" "$T/replacement"
+  receipt_input "$T/replacement" "$r1" "anchored body"
+  mv "$T/replacement" "$RG"
+  sleep 0.4
+  assert_file "$MR/codex/$r2"
+  mv "$T/original-rollout" "$RG"
+  # Same inode but a rewritten prefix is also not lineage.
+  /usr/bin/python3 -I -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); p.write_text(p.read_text().replace("anchored body", "rewritten body"))' "$RG"
+  receipt_input "$RG" "$r1" "anchored body"
+  sleep 0.4
+  assert_file "$MR/codex/$r2"
+  # Restore the exact anchored prefix in the original inode, then append a
+  # newly received completed turn. The old same-name input did not count.
+  cat "$T/anchor-copy" >"$RG"
+  receipt_input "$RG" "$r1" "anchored body"
+  wait_for 'grep -q "$r2" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  kill "$WPID"
+  wait "$WPID"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log")" 2 "only a fresh terminal input extending the anchor releases"
+  # Deterministic OS-boundary fake: path metadata changes after FD read.
+  /usr/bin/python3 -I -B - "$SCRIPTS/lib/mailroom-fence.py" "$RG" <<'PYTEST'
+import importlib.util, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location('fence', sys.argv[1])
+fence = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fence)
+# Snapshot contract failures, independent of any attempt's anchor checks.
+probe = Path(sys.argv[2]).with_name('rollout-snapshot-thread-gamma.jsonl')
+meta = '{"type":"session_meta","payload":{"id":"thread-gamma"}}\n'
+for data in (
+    '{"type":"event_msg","payload":{}}\n' + meta,
+    '{"type":"session_meta","payload":{"session_id":"thread-gamma"}}\n',
+    '{"type":"session_meta","payload":{"id":"thread-other","session_id":"thread-gamma"}}\n',
+    meta + '{not-json}\n',
+    meta + '{"type":"event_msg","payload":{}}',
+):
+    probe.write_text(data)
+    assert fence.snapshot(probe, 'thread-gamma') is None
+probe.unlink()
+probe.symlink_to(Path(sys.argv[2]))
+assert fence.snapshot(probe, 'thread-gamma') is None
+probe.unlink()
+real_lstat = fence.os.lstat
+def changed(path):
+    old = real_lstat(path)
+    return SimpleNamespace(st_mode=old.st_mode, st_size=old.st_size + 1,
+                           st_dev=old.st_dev, st_ino=old.st_ino,
+                           st_mtime_ns=old.st_mtime_ns, st_ctime_ns=old.st_ctime_ns)
+fence.os.lstat = changed
+assert fence.snapshot(Path(sys.argv[2]), 'thread-gamma') is None
+PYTEST
+  assert_eq "$?" 0 "unstable FD/path evidence rejected"
 }
 
 ao_test_main "$0"

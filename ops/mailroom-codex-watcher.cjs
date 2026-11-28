@@ -18,8 +18,8 @@
 // Then it watches RING_DIR (fs.watch, debounced) and handles waiting rings
 // serially, oldest name first, including any already waiting at start:
 //   <thread>--<label>--steer.md  sent once the target's route/holds allow and
-//                                its per-target fence is clear (may land
-//                                mid-turn once prior receipt is confirmed)
+//                                normal gates allow it, without waiting on
+//                                the queued-handoff slot
 //   <thread>--<label>--queue.md  sent when route/holds allow, the target's
 //                                per-target fence is clear, and the target is
 //                                idle; while busy (or unreadable state) the
@@ -28,15 +28,15 @@
 //   echo--canary-*               the supervisor's canary: one read_thread on
 //                                the bridge's own chat, filed ok or failed
 //
-// Per-recipient doorbell fence (.watcher/fence/<target>.json via
+// Per-recipient queued-handoff fence (.watcher/fence/<target>.json via
 // lib/mailroom-fence.py, shared with tier-3 direct fallback):
 //   - Before any target dispatch, route/ownership and holds are freshly
 //     checked via `mailroom.sh route-check codex <ring>`.
-//   - Before sending, the exact target is reserved atomically with ring,
+//   - Before a queued send, the exact target is reserved atomically with ring,
 //     source digest, target, transport and attempt identity.
 //   - Transport acceptance is NOT recipient input receipt: the fence stays
-//     occupied until the recipient's own structured user-role input receipt
-//     for that exact ring+source body appears in its rollout.
+//     occupied until matching native/CLI input plus a same-turn terminal event
+//     for that exact ring+source body appear in its stable rollout.
 //     Timeout/crash/uncertain tool results remain
 //     fenced and never replay. Only a definitive pre-dispatch refusal
 //     releases that exact reserved attempt.
@@ -243,7 +243,7 @@ let debounce = null;
 let recheckTimer = null;
 const released = new Set();
 const watching = new Map(); // ring name -> { thread, close() }: a hold tailing its target's rollout
-const fenceWatching = new Map(); // thread -> { file, close() }: watching rollout for structured input receipt
+const fenceWatching = new Map(); // thread -> { file, close() }: watching rollout for input/terminal evidence
 
 function shutdown(code, why) {
   log(`stopping (${code}): ${why}`);
@@ -467,7 +467,7 @@ async function handle(name, heldTargets, fencedTargets) {
   const mode = name.endsWith('--steer.md') ? 'steer' : 'queue';
 
   // If this target is already known fenced in this drain pass, wait.
-  if (fencedTargets.has(thread)) {
+  if (mode === 'queue' && fencedTargets.has(thread)) {
     watchFence(thread);
     return true;
   }
@@ -481,14 +481,16 @@ async function handle(name, heldTargets, fencedTargets) {
   }
 
   // Reconcile the target's shared per-target fence (including conservative
-  // legacy adoption). Occupied, malformed or ambiguous state blocks BOTH
-  // queue and steer rings to this target while other targets continue.
-  const rec = runFence('reconcile', ['--target', thread]);
-  handleFenceReleases(rec.stdout);
-  if (rec.status !== 0) {
-    fencedTargets.add(thread);
-    watchFence(thread);
-    return true;
+  // active queued adoption). Only queued handoffs wait for this slot;
+  // urgent native steer retains its independent per-ring claim.
+  if (mode === 'queue') {
+    const rec = runFence('reconcile', ['--target', thread]);
+    handleFenceReleases(rec.stdout);
+    if (rec.status !== 0) {
+      fencedTargets.add(thread);
+      watchFence(thread);
+      return true;
+    }
   }
 
   if (mode === 'queue') {
@@ -526,34 +528,37 @@ async function handle(name, heldTargets, fencedTargets) {
   }
 
   // Atomically reserve the exact target fence before sending.
-  const rsv = runFence('reserve', [
-    '--target', thread,
-    '--ring', name,
-    '--ring-file', claimed,
-    '--transport', tier,
-    '--mode', mode,
-  ]);
-  handleFenceReleases(rsv.stdout);
-  if (rsv.status !== 0) {
-    returnClaimed(claimed, file);
-    fencedTargets.add(thread);
-    watchFence(thread);
-    log(`fence blocked ${name} on reserve: ${(rsv.stdout || rsv.stderr).trim().slice(0, 200)}`);
-    return true;
-  }
-  const rsvLine = rsv.stdout.split('\n').find((l) => l.startsWith('RESERVED\t')) || '';
-  const attemptId = rsvLine.split('\t')[1] || '';
-  if (!attemptId) {
-    returnClaimed(claimed, file);
-    fencedTargets.add(thread);
-    log(`fence reserve returned no attempt id for ${name}`);
-    return true;
+  let attemptId = '';
+  if (mode === 'queue') {
+    const rsv = runFence('reserve', [
+      '--target', thread,
+      '--ring', name,
+      '--ring-file', claimed,
+      '--transport', tier,
+      '--mode', mode,
+    ]);
+    handleFenceReleases(rsv.stdout);
+    if (rsv.status !== 0) {
+      returnClaimed(claimed, file);
+      fencedTargets.add(thread);
+      watchFence(thread);
+      log(`fence blocked ${name} on reserve: ${(rsv.stdout || rsv.stderr).trim().slice(0, 200)}`);
+      return true;
+    }
+    const rsvLine = rsv.stdout.split('\n').find((l) => l.startsWith('RESERVED\t')) || '';
+    attemptId = rsvLine.split('\t')[1] || '';
+    if (!attemptId) {
+      returnClaimed(claimed, file);
+      fencedTargets.add(thread);
+      log(`fence reserve returned no attempt id for ${name}`);
+      return true;
+    }
   }
 
   // Final pre-dispatch route/hold guard at the actual send point.
   const rc2 = routeCheck(name);
   if (!rc2.ok) {
-    runFence('release-refused', ['--target', thread, '--attempt', attemptId]);
+    if (attemptId) runFence('release-refused', ['--target', thread, '--attempt', attemptId]);
     if (rc2.kind === 'rerouted') dropHold(name);
     returnClaimed(claimed, file);
     log(`blocked ${name} at send point: ${rc2.detail}`);
@@ -568,9 +573,8 @@ async function handle(name, heldTargets, fencedTargets) {
     // A timeout, a protocol error or a closed pipe may come after the app
     // took the message: record unknown on this exact attempt, keep fenced,
     // never re-send automatically (K-28).
-    runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', e.message.slice(0, 200)]);
-    fencedTargets.add(thread);
-    watchFence(thread);
+    if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', e.message.slice(0, 200)]);
+    if (attemptId) { fencedTargets.add(thread); watchFence(thread); }
     log(`send outcome unknown for ${name}: ${e.message}`);
     fileRing(name, tier, mode, 'unknown', step, SENDING);
     if (app.closed) throw e;
@@ -579,19 +583,17 @@ async function handle(name, heldTargets, fencedTargets) {
 
   if (res && typeof res === 'object' && !res.isError) {
     // Transport acceptance is NOT recipient input receipt: store accepted on
-    // this exact attempt and keep the target fenced until structured receipt.
-    runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'accepted', '--transport', tier]);
-    fencedTargets.add(thread);
-    watchFence(thread);
+    // this exact attempt and keep the target fenced until the matching input turn completes or aborts.
+    if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'accepted', '--transport', tier]);
+    if (attemptId) { fencedTargets.add(thread); watchFence(thread); }
     fileRing(name, tier, mode, 'ok', step, SENDING);
     return false;
   }
 
   // Uncertain tool error or malformed response: keep fenced, never replay.
   const detail = JSON.stringify(res && res.content || res || 'malformed-response').slice(0, 200);
-  runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', detail]);
-  fencedTargets.add(thread);
-  watchFence(thread);
+  if (attemptId) runFence('record-outcome', ['--target', thread, '--attempt', attemptId, '--outcome', 'unknown', '--detail', detail]);
+  if (attemptId) { fencedTargets.add(thread); watchFence(thread); }
   log(`send outcome uncertain for ${name}: ${detail}`);
   fileRing(name, tier, mode, 'unknown', step, SENDING);
   return false;
@@ -646,12 +648,10 @@ async function main() {
   for (const f of fs.readdirSync(SENDING)) {
     if (!f.endsWith('.md')) continue;
     const thread = f.split('--')[0];
-    const mi = runFence('mark-interrupted', [
-      '--target', thread,
-      '--ring', f,
-      '--ring-file', path.join(SENDING, f),
-      '--transport', 't1-native',
-    ]);
+    const mi = f.endsWith('--queue.md') ? runFence('mark-interrupted', [
+      '--target', thread, '--ring', f,
+      '--ring-file', path.join(SENDING, f), '--transport', 't1-native',
+    ]) : { stdout: 'INTERRUPTED\tunknown' };
     const st = (mi.stdout.trim().split('\t')[1] || 'unknown');
     fileRing(f, 't1-native', 'interrupted', st === 'accepted' ? 'ok' : 'unknown', 'interrupted', SENDING);
   }

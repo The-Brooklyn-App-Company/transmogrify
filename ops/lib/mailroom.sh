@@ -367,8 +367,7 @@ _ao_mr_alarm() {
 #      Oracle, a headless re-arm), an app that is not running is opened,
 #      then one alarm.
 #   4. Codex threads: an unconfirmed send is reconciled against the
-#      target's rollout (late receipt, or one CLI queue once its absence is
-#      confirmed); a thread that keeps timing out while others deliver is
+#      target's rollout (matching input and terminal turn; no ambiguous replay); a thread that keeps timing out while others deliver is
 #      marked unresponsive and its recovery routine opens and advances.
 #   5. Degradation: a version fingerprint per side; on a change, one canary
 #      through the side's first tier; one alarm per cause when the canary
@@ -469,9 +468,9 @@ _ao_mr_fence_handle_releases() {
     if [ "$_mr_rs" = unknown ]; then
       case $_mr_rtr in t1-native | t2-bridge | t3-cli-queue) _mr_rtier=$_mr_rtr ;; *) _mr_rtier=none ;; esac
       ao_mr_row codex "$_mr_rr" "$_mr_rtier" resolve ok - late-receipt
-      ao_mr_event unknown-resolved codex "$_mr_rr" "structured input receipt found in target rollout: it arrived"
+      ao_mr_event unknown-resolved codex "$_mr_rr" "input/terminal evidence found in target rollout: it arrived"
     else
-      ao_mr_event fence-released codex "$_mr_rr" "structured input receipt confirmed for $_mr_rt ($_mr_ra)"
+      ao_mr_event fence-released codex "$_mr_rr" "input/terminal evidence confirmed for $_mr_rt ($_mr_ra)"
     fi
   done <"$1"
 }
@@ -554,9 +553,11 @@ _ao_mr_rings() {
       for _mr_c in "$AO_MR_DIR/codex/.watcher/sending"/*.md; do
         [ -f "$_mr_c" ] || continue
         _mr_b=${_mr_c##*/}
-        _ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/codex" --target "${_mr_b%%--*}" \
-          --ring "$_mr_b" --ring-file "$_mr_c" --transport t1-native >/dev/null 2>&1 ||
-          ao_warn "cannot mark interrupted fence for $_mr_b"
+        case $_mr_b in *--queue.md)
+          _ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/codex" --target "${_mr_b%%--*}" \
+            --ring "$_mr_b" --ring-file "$_mr_c" --transport t1-native >/dev/null 2>&1 ||
+            ao_warn "cannot mark interrupted fence for $_mr_b" ;;
+        esac
         ao_mr_file codex "$_mr_b" t1-native - unknown "${_mr_c%/*}" interrupted || continue
         _ao_mr_touch "$AO_MR_DIR/codex/.watcher/unknown/$_mr_b" ||
           ao_warn "could not mark $_mr_b for reconciliation"
@@ -564,7 +565,7 @@ _ao_mr_rings() {
       done
     fi
     # Unknown outcomes and active fences on Codex: reconciled against structured
-    # recipient input receipts only; never replayed on absence (K-28).
+    # recipient input/terminal evidence only; never replayed on absence (K-28).
     [ "$_mr_side" != codex ] || [ -n "$_mr_dry" ] || _ao_mr_unknowns || _mr_rf=1
     # Claude rings the bridge's watcher claimed (handing/) count from the
     # claim: a bridge that does not file one is stuck, or its send failed.
@@ -611,7 +612,7 @@ _ao_mr_rings() {
 }
 
 # _ao_mr_unknowns  Reconcile active Codex per-target fences and unknown sends
-# against structured recipient user-role input receipts in the target's rollout:
+# against matching native/CLI input and same-turn terminal events in the target's rollout:
 #   exact structured receipt found   fence released; unknown sends get a
 #                                    resolve row (ok, late-receipt)
 #   absent, unreadable or ambiguous  never replayed; stays fenced until exact
@@ -653,8 +654,8 @@ _ao_mr_unknowns() {
     [ "$(ao_mr_age "$_mr_u")" -ge "$AO_MR_ABSENT" ] || continue
     _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
     if [ ! -e "$_mr_am" ]; then
-      ao_mr_event unknown codex "$_mr_b" "outcome unknown with no structured input receipt; kept fenced and not sent again"
-      if _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: Codex ring $_mr_b has an unconfirmed outcome with no structured input receipt; it stays fenced and is not sent again. Owner reconciliation is required; inspect mailroom.sh fence status (docs/operations/mailroom.md)."; then
+      ao_mr_event unknown codex "$_mr_b" "outcome unknown with no input/terminal evidence; kept fenced and not sent again"
+      if _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: Codex ring $_mr_b has an unconfirmed outcome with no input/terminal evidence; it stays fenced and is not sent again. Owner reconciliation is required; inspect mailroom.sh fence status (docs/operations/mailroom.md)."; then
         _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
         rm -f "$_mr_u"
       fi

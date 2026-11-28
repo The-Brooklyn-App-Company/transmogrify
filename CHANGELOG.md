@@ -2,12 +2,14 @@
 
 ## 2.0.2 (in progress)
 
-- **Per-recipient Codex doorbell fence** (K-28, K-37): native watcher and
-  CLI fallback reserve the recipient before dispatch and wait for an exact
-  structured input receipt before another ring. Ambiguous outcomes never
-  replay; routing and holds are checked at dispatch. Additive state v1
-  conservatively adopts legacy attempts. Fake-backed only: native receipt
-  compatibility remains unverified; see the mailroom guide.
+- **Per-recipient Codex queued-handoff fence** (K-28, K-37): native queue
+  and CLI fallback share a durable slot; urgent native steer remains immediate
+  with its per-ring no-replay guard. Re-arm requires exact target input and a
+  later same-turn completion or abort. Stable snapshots and pre-effect lineage
+  prevent old input clearing a new attempt. Migration adopts actual active
+  queued custody, without inventing holds over settled history or adding a
+  reconciliation ledger. Synthetic tests follow the native input contract;
+  native version/build compatibility remains unverified.
 
 - **Working-practice documentation refresh** (K-07, K-08, K-09, K-19, K-21,
   K-36): require cross-family independent review at the exact head for

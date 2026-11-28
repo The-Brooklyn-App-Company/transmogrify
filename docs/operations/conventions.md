@@ -19,7 +19,8 @@ this page says how to apply them, and which script applies each one.
 | --- | --- |
 | **Same app goes direct**: Claude to Claude with `SendMessage`, Codex to Codex with `send_message_to_thread`, in real time. No inbox file, no bridge, no double delivery | The sessions themselves |
 | **Cross-app, and anything a script sends, goes through the mailroom**: a note in the recipient's inbox, then the relay, a ring, and the receiving app's bridge ([mailroom](mailroom.md)) | `inbox-put.sh`, `relay.sh`, the bridges |
-| **Messages are pointers**: the relay's fixed message names the archived note files and a relay id, never the note text ([K-01](../../kit/KIT.md)) | `relay.sh` |
+| **Messages are pointers by default**: `relay.sh` sends a fixed pointer naming archived note files and a relay id, never the note body or injected approval text ([K-01](../../kit/KIT.md)). For a one-off approval, an owner-authorized Oracle may separately pass the human's exact words and labelled context over the existing supported transport ([grants](grants.md#standing-release-authority-and-one-off-approvals)) | `relay.sh` (pointers); Oracle over existing transport (one-off approvals) |
+| **Decision-only inbox** ([K-09](../../kit/KIT.md)): send only consequential decisions, real blockers, refusals ([K-02](../../kit/KIT.md)), exact shipped results ([K-10](../../kit/KIT.md)), requested answers, agreed digests, explicit delivery promises ([K-12](../../kit/KIT.md)) and urgent safety events; keep routine plans, progress, bare ACKs and readbacks in `NOTES.md` or the existing task record | Oracle and operators |
 | **Steer or queue**: a note whose file name says `urgent` or `steer` steers (lands mid-turn); every other note queues until the target's turn ends | `relay.sh` (the ring name), the Codex watcher |
 | **Operators are never pre-woken** ([mailroom](mailroom.md#one-rule)) | The supervisor wakes only the bridges |
 | **Short handoffs**: a task handed to another session says the outcome, a reference to its scope and authority (the mandate section, the ask id), the exact artifact or head, the acceptance test, what is excluded, and where to return; uncertainty and the one next step stay in the sender's notes | [Delegation packet](../../ops/templates/packets/delegation.md) |
@@ -73,7 +74,10 @@ own session ([client capabilities](client-capabilities.md#models)).
 
 A switch is a scripted checklist ([K-36](../../kit/KIT.md)): `switch.sh switch`
 opens it, `switch.sh verify` checks every step in order and does the ones a
-script can do, and the switch closes only when every step passes.
+script can do, and the switch closes only when every step passes. Operator
+client switches, advisory leases and proof requirements are operational
+routing controls—a different concept from speculative application feature
+toggles—and stay intact.
 
 ```sh
 ops/switch.sh switch web --to codex --session <thread-id>

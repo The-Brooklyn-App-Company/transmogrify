@@ -39,7 +39,7 @@ The kit names capability roles; the profile maps them to clients.
 | --- | --- | --- |
 | Oracle, operators | A persistent session with tools | Required; nothing replaces it |
 | Implementer | A strong coding model | The operator implements itself |
-| Reviewer (`reviewer_*`) | Another model family | Same family, fresh context, recorded `review_family=same-family`; with one model only, a second isolated pass, `single-model`. Risky changes then also get a human read ([K-21](../../kit/KIT.md)) |
+| Reviewer (`reviewer_*`) | Another model family ([K-19](../../kit/KIT.md)) | Same family (`review_family=same-family`) or a second isolated pass (`single-model`) may be used for preparation, labelled as such, but does not clear shipping ([K-19](../../kit/KIT.md), [K-21](../../kit/KIT.md), [review and release](review-and-release.md#review)) |
 | Cheap worker (`worker_*`) | Headless, read-only, cheap | The smallest model available; with none, tick-only checks |
 | Relay (`relay_<client>_*`) | A way to put a note in front of a named session | `file-only`: the session reads its inbox at turn start |
 

@@ -24,7 +24,7 @@ documented command lines.
 | Oracle | One persistent session per person (generic word: orchestrator) | Cross-project priority, the backlog and journal, approvals, the schedule inventory, follow-through |
 | Operator | One persistent session per outcome | Its mandate, its work repositories' queue, branches, review handling and release closeout |
 | Cheap worker | A disposable headless run | One bounded read-only job; its answer goes to an inbox |
-| Reviewer | A separate run, ideally from another model family | Findings on a neutral packet ([K-19](../../kit/KIT.md)) |
+| Reviewer | A separate run from another model family | Findings on a neutral packet ([K-19](../../kit/KIT.md)) |
 | Maintainer | A human, in teams of two or more | The team repo and the kit pin ([Teams](#teams)) |
 
 The human can talk to any operator directly; approvals still flow through

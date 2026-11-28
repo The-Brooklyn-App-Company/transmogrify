@@ -2,6 +2,17 @@
 
 ## 2.0.2 (in progress)
 
+- **Working-practice documentation refresh** (K-07, K-08, K-09, K-19, K-21,
+  K-36): require cross-family independent review at the exact head for
+  shipping while labelling same-family evidence as non-clearing and keeping
+  model-family choices configurable without claiming managed Gemini support;
+  document explicit opt-in standing release authority and the one-off
+  Oracle approval delivery convention (non-authoritative delivery, client
+  policy decides, relay remains pointers-only); tighten inbox routing to
+  decision-only traffic; prefer simple forward repair over speculative
+  toggles or rollback-only builds while keeping operator switches, leases
+  and project-required recovery; and preserve delivery honesty with no
+  claimed per-recipient durable doorbell fence.
 - **Missing-skill troubleshooting:** the guide routes bundled operations
   skills through the existing index and records the caller and installed
   release needed to resolve an absent prerequisite. It explains when the

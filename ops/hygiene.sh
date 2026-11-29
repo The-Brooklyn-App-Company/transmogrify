@@ -23,7 +23,7 @@
 #              such rule must be installed; a grant past its Expires date is
 #              a finding. Codex permission rules are not read (reported
 #              once).
-#   mailroom   a delivered log over 5000 rows (rotate it)
+#   mailroom   a delivered log over 5000 rows (preserve unconfirmed custody)
 # --note also writes the findings to the Oracle's inbox when there are any
 # (for a daily tick hook: ops/examples/hooks/daily/30-hygiene).
 #
@@ -68,7 +68,7 @@ hy_switches() {
   for _side in claude codex; do
     _lg=$_mr/$_side/delivered/log.tsv
     [ ! -f "$_lg" ] || [ "$(wc -l <"$_lg" | tr -d ' ')" -le 5000 ] ||
-      hy "mailroom: $_lg has over 5000 rows: rotate it (move it aside; the supervisor reads the last 400)"
+      hy "mailroom: $_lg has over 5000 rows: preserve delivery rows and ring sources while any native or queued custody is unconfirmed; rotate only after that custody settles (receipt reconciliation needs full provenance)"
   done
 }
 

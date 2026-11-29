@@ -517,21 +517,21 @@ test_codex_watcher_never_resends_after_a_timeout() {
   wait "$WPID"
   assert_file "$MR/codex/.watcher/unknown/$r1"
   assert_no_file "$MR/codex/.watcher/fence/thread-s.json"
-  # Reconciled only once it is 5 minutes old; no receipt means alarm once,
-  # fence stays occupied, and never resent.
+  # No receipt means alarm once after 5 minutes; native urgent custody
+  # stays in its per-ring marker and is never resent.
   run mailroom.sh supervise
   assert_eq "$(notes_named mailroom-unknown-codex)" 0 "too early to alarm"
   later 400
   run mailroom.sh supervise
   unset AO_NOW
   assert_eq "$(notes_named mailroom-unknown-codex)" 1 "the supervisor alarms once"
-  assert_no_file "$MR/codex/.watcher/unknown/$r1"
+  assert_file "$MR/codex/.watcher/unknown/$r1"
   assert_no_file "$MR/codex/.watcher/fence/thread-s.json"
   assert_lacks "$FAKE_LOG" "arg: queue"
-  # A second ring to the still-fenced thread-s stays queued, while a protocol
-  # error on another target thread-s2 is also filed unknown and fenced.
+  # Distinct urgent rings remain immediate: another send to thread-s and
+  # a protocol error on thread-s2 each keep their own unknown custody.
   watcher FAKE_APP_MODE=rpcerror-on-send
-  put_ring "$r2" "blocked by fence"
+  put_ring "$r2" "distinct urgent ring"
   put_ring "$r3" "y"
   wait_for 'grep -q "$r3${TAB}t1-native${TAB}steer${TAB}unknown" "$MR/codex/delivered/log.tsv"'
   sleep 0.3
@@ -1690,6 +1690,192 @@ test_r1_native_steer_late_receipts_resolve_before_thread_health() {
   assert_lacks "$T/state/mailroom.tsv" thread-unhealthy
   assert_no_file "$FAKE_LOG"
 }
+
+test_native_steer_post_alarm_receipts_resolve_before_thread_health() {
+  mr_setup
+  rollout thread-gamma
+  RG=$ROLLOUT
+  r1=thread-gamma--gamma-20261128T120001-000001--steer.md
+  r2=thread-gamma--gamma-20261128T120002-000002--steer.md
+  unknown_ring "$r1"
+  put_ring "$r2" "bridge urgent body"
+  run mailroom.sh file codex "$r2" --tier t2-bridge --mode steer --status unknown
+  assert_rc 0
+  : >"$MR/codex/.watcher/unknown/$r2"
+  # Cross the absence alarm before either native urgent receipt arrives.
+  # Queued/CLI unknowns keep their separate fence; an unrelated target must
+  # remain unresolved when these two exact urgent receipts eventually settle.
+  r3=thread-other--other-20261128T120003-000003--queue.md
+  unknown_ring "$r3"
+  awk -F "$TAB" -v OFS="$TAB" -v r="$r3" '$3 == r { $4 = "t3-cli-queue"; $5 = "queue" } { print }' \
+    "$MR/codex/delivered/log.tsv" >"$T/rows"
+  mv "$T/rows" "$MR/codex/delivered/log.tsv"
+  later 400
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_eq "$(notes_named mailroom-unknown-codex)" 3 "one alarm per absent ring"
+  assert_file "$MR/codex/.watcher/unknown/$r1"
+  assert_file "$MR/codex/.watcher/unknown/$r2"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_no_file "$MR/codex/.watcher/unknown/$r3"
+  assert_file "$MR/codex/.watcher/fence/thread-other.json"
+  later 500
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_eq "$(notes_named mailroom-unknown-codex)" 3 "later passes do not repeat alarms"
+  assert_file "$MR/codex/.watcher/unknown/$r1"
+  assert_file "$MR/codex/.watcher/unknown/$r2"
+  # A wrong body is not a receipt. Exact input without its own later
+  # terminal event is also insufficient, even with an unrelated completion.
+  receipt_input "$RG" "$r1" "wrong body"
+  receipt_input "$T/late-receipt" "$r1" "$(cat "$MR/codex/delivered/$r1")"
+  head -n 1 "$T/late-receipt" | jq -c '.payload.internal_chat_message_metadata_passthrough.turn_id = "late-turn"' >>"$RG"
+  printf '{"type":"event_msg","payload":{"type":"task_complete","turn_id":"other-turn"}}\n' >>"$RG"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_file "$MR/codex/.watcher/unknown/$r1"
+  assert_lacks "$MR/codex/delivered/log.tsv" "${TAB}resolve${TAB}ok${TAB}"
+  tail -n 1 "$T/late-receipt" | jq -c '.payload.turn_id = "late-turn"' >>"$RG"
+  receipt_input "$RG" "$r2" "$(cat "$MR/codex/delivered/$r2")"
+  # Another thread's successful delivery makes false sick-thread accounting visible.
+  printf 'x\t%s\tthread-healthy--healthy-20261128T120004-000004--queue.md\tt1-native\tqueue\tok\t1\t-\n' "$(date +%s)" >>"$MR/codex/delivered/log.tsv"
+  later 600
+  run mailroom.sh supervise
+  assert_has "$MR/codex/delivered/log.tsv" "$r1${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_has "$MR/codex/delivered/log.tsv" "$r2${TAB}t2-bridge${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_rc 0
+  assert_eq "$(notes_named mailroom-unknown-codex)" 3 "late receipts do not repeat absence alarms"
+  assert_no_file "$MR/codex/.watcher/unknown/$r1"
+  assert_no_file "$MR/codex/.watcher/unknown/$r2"
+  assert_has "$MR/codex/.watcher/fence/thread-other.json" "$r3"
+  assert_lacks "$MR/codex/delivered/log.tsv" "$r3${TAB}t3-cli-queue${TAB}resolve${TAB}ok"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_eq "$(grep -c "${TAB}resolve${TAB}ok${TAB}" "$MR/codex/delivered/log.tsv")" 2 "each urgent receipt resolves only once"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 3 "settled receipts never alarm again"
+  assert_no_file "$T/state/mailroom/unhealthy/thread-gamma"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_lacks "$T/state/mailroom.tsv" thread-unhealthy
+  assert_no_file "$FAKE_LOG"
+}
+
+test_unknown_custody_survives_unreadable_delivery_provenance() {
+  mr_setup
+  rollout thread-gamma
+  RG=$ROLLOUT
+  r=thread-gamma--gamma-20261128T120001-000001--steer.md
+  unknown_ring "$r"
+  later 400
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_eq "$(notes_named mailroom-unknown-codex)" 1 "native absence alarm precedes read failure"
+  assert_file "$MR/codex/.watcher/unknown/$r"
+  q=thread-queued--queued-20261128T120002-000002--queue.md
+  unknown_ring "$q"
+  chmod 000 "$MR/codex/delivered/log.tsv"
+  run mailroom.sh supervise
+  assert_rc 1
+  assert_has "$T/err" "cannot read Codex delivery provenance"
+  assert_file "$MR/codex/.watcher/unknown/$r"
+  assert_file "$MR/codex/.watcher/unknown/$q"
+  assert_file "$T/state/mailroom/alarmed/unknown-$r"
+  assert_no_file "$MR/codex/.watcher/fence/thread-queued.json"
+  chmod 600 "$MR/codex/delivered/log.tsv"
+  receipt_input "$RG" "$r" "$(cat "$MR/codex/delivered/$r")"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$MR/codex/delivered/log.tsv" "$r${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_no_file "$MR/codex/.watcher/unknown/$r"
+  assert_no_file "$T/state/mailroom/alarmed/unknown-$r"
+  assert_has "$MR/codex/.watcher/fence/thread-queued.json" "$q"
+  assert_no_file "$MR/codex/.watcher/unknown/$q"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 2 "native alarm is not repeated after readability returns"
+  assert_no_file "$FAKE_LOG"
+}
+
+test_unknown_missing_ring_row_does_not_borrow_another_rings_fence() {
+  mr_setup
+  rollout thread-gamma
+  RG=$ROLLOUT
+  mkdir -p "$MR/codex"
+  q=thread-gamma--gamma-20261128T120001-000001--queue.md
+  put_ring "$q" "unrelated queued custody"
+  queue_attempt thread-gamma "$q" "$MR/codex/$q"
+  queue_accepted thread-gamma
+  run mailroom.sh file codex "$q" --tier t1-native --mode queue --status accepted
+  assert_rc 0
+  r=thread-gamma--gamma-20261128T120002-000002--steer.md
+  unknown_ring "$r"
+  cp "$MR/codex/delivered/log.tsv" "$T/full-log"
+  awk -F "$TAB" -v r="$r" '$3 != r' "$T/full-log" >"$MR/codex/delivered/log.tsv"
+  later 400
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_file "$MR/codex/.watcher/unknown/$r"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q"
+  assert_lacks "$MR/codex/.watcher/fence/thread-gamma.json" "$r"
+  assert_lacks "$MR/codex/delivered/log.tsv" "$r${TAB}t1-native${TAB}resolve${TAB}ok"
+  cp "$T/full-log" "$MR/codex/delivered/log.tsv"
+  receipt_input "$RG" "$r" "$(cat "$MR/codex/delivered/$r")"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$MR/codex/delivered/log.tsv" "$r${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_no_file "$MR/codex/.watcher/unknown/$r"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q"
+  assert_lacks "$MR/codex/.watcher/fence/thread-gamma.json" "$r"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 1 "missing-row alarm is not repeated after provenance returns"
+  assert_no_file "$FAKE_LOG"
+}
+
+test_hygiene_preserves_pending_mailroom_provenance_before_log_rotation() {
+  mr_setup
+  mkdir -p "$MR/codex/.watcher/unknown"
+  r=thread-gamma--gamma-20261128T120001-000001--steer.md
+  put_ring "$r" "pending urgent body"
+  run mailroom.sh file codex "$r" --tier t1-native --mode steer --status unknown
+  assert_rc 0
+  : >"$MR/codex/.watcher/unknown/$r"
+  # Expand the real producer's row beyond the hygiene threshold.
+  awk '{ for (i = 0; i < 5001; i++) print }' "$MR/codex/delivered/log.tsv" >"$T/rows"
+  mv "$T/rows" "$MR/codex/delivered/log.tsv"
+  cp "$MR/codex/delivered/log.tsv" "$T/before-log"
+  cp "$MR/codex/delivered/$r" "$T/before-source"
+  cp "$MR/codex/.watcher/unknown/$r" "$T/before-unknown"
+  run hygiene.sh
+  assert_rc 1
+  assert_has "$T/out" "has over 5000 rows"
+  assert_has "$T/out" "preserve delivery rows and ring sources while any native or queued custody is unconfirmed"
+  assert_has "$T/out" "rotate only after that custody settles"
+  assert_lacks "$T/out" "the supervisor reads the last 400"
+  cmp -s "$T/before-log" "$MR/codex/delivered/log.tsv"
+  assert_eq "$?" 0 "hygiene leaves delivery provenance unchanged"
+  cmp -s "$T/before-source" "$MR/codex/delivered/$r"
+  assert_eq "$?" 0 "hygiene leaves the exact ring source unchanged"
+  cmp -s "$T/before-unknown" "$MR/codex/.watcher/unknown/$r"
+  assert_eq "$?" 0 "hygiene leaves native unknown custody unchanged"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_no_file "$FAKE_LOG"
+}
+
+test_native_steer_alarm_marker_failure_returns_failure_and_keeps_custody() {
+  mr_setup
+  rollout thread-gamma
+  r=thread-gamma--gamma-20261128T120001-000001--steer.md
+  unknown_ring "$r"
+  # A regular file blocks the marker directory; exercise the real write
+  # failure and its existing warning without replacing a helper or command.
+  mkdir -p "$T/state/mailroom"
+  : >"$T/state/mailroom/alarmed"
+  later 400
+  run mailroom.sh supervise
+  assert_rc 1
+  assert_has "$T/err" "cannot record $T/state/mailroom/alarmed/unknown-$r"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 1 "alarm reached Oracle before marker write failure"
+  assert_file "$MR/codex/.watcher/unknown/$r"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_no_file "$FAKE_LOG"
+}
+
 
 test_r1_interrupted_claim_does_not_borrow_another_rings_acceptance() {
   has_node || return 0

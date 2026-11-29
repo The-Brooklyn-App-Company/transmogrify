@@ -201,6 +201,10 @@ Late receipts retain a known transport, or use `none` when legacy evidence
 cannot establish it. Metrics count these receipt resolutions separately from
 new deliveries; other resolution records do not imply an absence-based retry.
 
+Preserve delivery rows and ring sources while any native or queued custody is
+unconfirmed; rotate the log only after that custody settles, because receipt
+reconciliation needs full provenance.
+
 - `mailroom.sh status`: per side, the watcher, the first tier and its
   health, waiting rings, the last delivery.
 - `mailroom.sh metrics [HOURS]`: per side, the share of deliveries per tier

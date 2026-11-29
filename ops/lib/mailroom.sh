@@ -670,19 +670,39 @@ _ao_mr_unknowns() {
   for _mr_u in "$AO_MR_DIR/codex/.watcher/unknown"/*.md; do
     [ -f "$_mr_u" ] || continue
     _mr_b=${_mr_u##*/}
-    _mr_latest_tier=$(awk -F '\t' -v r="$_mr_b" '$3 == r { t = $4; s = $6 } END { if (s == "unknown") print t }' "$AO_MR_DIR/codex/delivered/log.tsv" 2>/dev/null)
+    _mr_latest_tier=''
+    if [ -e "$AO_MR_DIR/codex/delivered/log.tsv" ] || [ -L "$AO_MR_DIR/codex/delivered/log.tsv" ]; then
+      _mr_latest_tier=$(awk -F '\t' -v r="$_mr_b" '$3 == r { t = $4; s = $6 } END { if (s == "unknown") print t }' "$AO_MR_DIR/codex/delivered/log.tsv" 2>/dev/null) || {
+        ao_warn "cannot read Codex delivery provenance for $_mr_b; unknown custody kept"
+        _mr_uf=1
+        continue
+      }
+    fi
     # Preserve immediate CLI alarms, but only AFTER exact receipt reconciliation.
     [ "$_mr_latest_tier" = t3-cli-queue ] || [ "$(ao_mr_age "$_mr_u")" -ge "$AO_MR_ABSENT" ] || continue
     _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
     if [ ! -e "$_mr_am" ]; then
       ao_mr_event unknown codex "$_mr_b" "outcome unknown with no input/terminal evidence; kept and not sent again"
       if _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: Codex ring $_mr_b has an unconfirmed outcome with no input/terminal evidence; it is kept and is not sent again. Queued reservations appear in mailroom.sh fence status (docs/operations/mailroom.md)."; then
-        _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
-        rm -f "$_mr_u"
+        _ao_mr_touch "$_mr_am" "$AO_T_EPOCH" || _mr_uf=1
+      else
+        continue
       fi
-    else
-      rm -f "$_mr_u"
     fi
+    # Native urgent sends and missing provenance keep per-ring custody.
+    # Other known transports release it only after exact queued transfer.
+    case $_mr_b:$_mr_latest_tier in
+      *--steer.md:t1-native | *--steer.md:t2-bridge) ;;
+      *:t1-native | *:t2-bridge | *:t3-cli-queue)
+        [ "$_mr_uf" -eq 0 ] || continue
+        if jq -e --arg t "${_mr_b%%--*}" --arg r "$_mr_b" '
+          .version == 2 and .target == $t and
+          (if .state == "ambiguous" then any(.records[]; .ring == $r)
+           else (.state == "reserved" or .state == "accepted" or .state == "unknown") and .ring == $r end)
+          ' "$AO_MR_DIR/codex/.watcher/fence/${_mr_b%%--*}.json" >/dev/null 2>&1; then
+          rm -f "$_mr_u"
+        fi ;;
+    esac
   done
   return "$_mr_uf"
 }

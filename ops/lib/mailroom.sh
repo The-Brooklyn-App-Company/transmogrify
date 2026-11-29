@@ -419,7 +419,12 @@ _ao_mr_claim() {
 # _ao_mr_unclaim  Put a claimed ring back, for the next attempt.
 _ao_mr_unclaim() {
   # link(2) refuses an existing name: a return never overwrites a ring.
-  if ln "$_mr_c" "$_mr_r" 2>/dev/null; then rm -f "$_mr_c"; else ao_warn "cannot return $_mr_c"; fi
+  if ln "$_mr_c" "$_mr_r" 2>/dev/null; then
+    rm -f "$_mr_c"
+  else
+    ao_warn "cannot return $_mr_c"
+    return 1
+  fi
 }
 
 # _ao_mr_t1_stranded  Tier-1 claims a dead Claude watcher left: if the
@@ -800,8 +805,10 @@ _ao_mr_ring_codex() {
     return 1
   fi
   if ! _ao_mr_fence_py message --dir "$AO_MR_DIR/codex" --ring "$_mr_b" --ring-file "$_mr_c" >"$_mr_msg"; then
-    _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/codex" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 || true
-    _ao_mr_unclaim
+    if _ao_mr_unclaim; then
+      _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/codex" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 ||
+        ao_warn "cannot release refused fence attempt $_mr_aid"
+    fi
     return 1
   fi
   : >"$_mr_out"
@@ -828,9 +835,10 @@ _ao_mr_ring_codex() {
     ao_mr_event unknown codex "$_mr_b" "direct queue unconfirmed; kept fenced and not sent again: $_mr_det"
     return 1
   fi
-  _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/codex" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 ||
-    ao_warn "cannot release refused fence attempt $_mr_aid"
-  _ao_mr_unclaim
+  if _ao_mr_unclaim; then
+    _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/codex" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 ||
+      ao_warn "cannot release refused fence attempt $_mr_aid"
+  fi
   ao_mr_event queue-direct-failed codex "$_mr_b" "$(tr '\n' ' ' <"$_mr_out" | cut -c 1-240)"
   return 1
 }

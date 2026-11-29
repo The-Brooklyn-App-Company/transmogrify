@@ -77,7 +77,8 @@ an empty completion reply is sufficient for this handoff boundary. Idle
 state, unrelated turn completion, elapsed time and a missing substring do
 not release it. Timeout, crash, tool error or missing diagnostics after a
 possible dispatch remains unknown and is never replayed. A local refusal
-before dispatch can release only its matching reserved attempt. An overdue
+before dispatch returns its claim before releasing only its matching reserved
+attempt; a failed return retains the reservation. An overdue
 unknown alarms once; the alarm cannot clear the fence.
 
 ### Input/terminal contract and migration v2
@@ -99,8 +100,8 @@ The watcher observes queued rollout and reservation changes by push. It closes
 its rollout watch on own or external terminal clearance, even with no next
 ring waiting; no extra polling timer or session crawl is required. Canonical
 CLI messages normalize the body and validate the entire payload byte limit
-before the dispatch marker and vendor invocation. A local refusal releases
-only its own undispatched attempt.
+before the dispatch marker and vendor invocation. A local refusal first
+returns its claim, then releases only its own undispatched attempt.
 
 The target rollout must be a stable regular non-symlink snapshot with a
 basename ending in the exact target ID. FD and path device/inode/size/mtime/
@@ -142,9 +143,12 @@ performed no live native delivery, account or rollout probe. Inherited
 release acceptance still applies. There is no sender/human authentication
 or new approval authority in this receipt.
 
-Migration adopts only actual active/in-flight queued custody: fallback
-claims/escalations, native queued sends and unresolved queued markers or
-attempt records. Native steer's per-ring unknown outcome never becomes a
+Ordinary reconciliation treats live sending/fallback claims as temporary
+blockers, without persisting an unknown send. The claim owner excludes only
+its canonical own path when reserving. Existing locked recovery paths adopt
+only the exact interrupted claim; unrelated live claims remain temporary.
+Unresolved queued markers, escalations and attempt records remain durable
+barriers. Native steer's per-ring unknown outcome never becomes a
 queue reservation. Closed historical `ok`/`accepted` rows alone do not invent
 a new pending operation or block upgrades after rollout retention.
 

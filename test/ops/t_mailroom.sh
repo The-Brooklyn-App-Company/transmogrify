@@ -1903,4 +1903,128 @@ EOF
   assert_lacks "$T/state/mailroom.tsv" thread-unhealthy
 }
 
+r2_helper() {
+  /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-fence.py" "$@" --dir "$MR/codex" \
+    --codex-home "$CODEX_HOME" >"$T/r2-out" 2>"$T/r2-err"
+  R2_RC=$?
+}
+
+test_r2_watcher_claim_does_not_persist_unknown_during_reconcile_all() {
+  has_node || return 0
+  mr_setup
+  mkdir -p "$MR/codex/.watcher/sending"
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  put_ring "$q1" "live watcher claim"
+  mv "$MR/codex/$q1" "$MR/codex/.watcher/sending/$q1"
+  r2_helper reconcile-all
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_has "$T/r2-out" 'BLOCKED'
+  assert_no_file "$FAKE_LOG"
+  mv "$MR/codex/.watcher/sending/$q1" "$MR/codex/$q1"
+  watcher
+  wait_for 'grep -q "$q1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  kill "$WPID"
+  wait "$WPID"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log" 2>/dev/null || true)" 1 "returned live claim dispatches once"
+  assert_lacks "$MR/codex/delivered/log.tsv" "${TAB}unknown${TAB}"
+}
+
+test_r2_cli_claim_temporarily_blocks_watcher_then_allows_its_owner() {
+  has_node || return 0
+  mr_setup
+  mkdir -p "$MR/codex/.claimed"
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  put_ring "$q1" "live fallback claim"
+  mv "$MR/codex/$q1" "$MR/codex/.claimed/$q1"
+  r2_helper reconcile --target thread-gamma
+  assert_eq "$R2_RC" 10 "watcher observation temporarily blocks"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  r2_helper reserve --target thread-gamma --ring "$q1" --ring-file "$MR/codex//.claimed/$q1" --transport t3-cli-queue
+  assert_eq "$R2_RC" 0 "claim owner can reserve its canonical excluded file"
+  ID=$(awk -F '\t' '$1=="RESERVED" { print $2 }' "$T/r2-out")
+  mv "$MR/codex/.claimed/$q1" "$MR/codex/$q1"
+  r2_helper release-refused --target thread-gamma --attempt "$ID"
+  assert_eq "$R2_RC" 0 "local refusal releases only after claim return"
+  watcher
+  wait_for 'grep -q "$q1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  kill "$WPID"
+  wait "$WPID"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log" 2>/dev/null || true)" 1 "no invented unknown survives the returned fallback claim"
+}
+
+test_r2_two_live_claims_return_without_inventing_a_durable_unknown() {
+  has_node || return 0
+  mr_setup
+  mkdir -p "$MR/codex/.claimed" "$MR/codex/.watcher/sending"
+  rollout thread-gamma
+  RG=$ROLLOUT
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  q2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  put_ring "$q1" "watcher candidate"
+  put_ring "$q2" "fallback candidate"
+  mv "$MR/codex/$q1" "$MR/codex/.watcher/sending/$q1"
+  mv "$MR/codex/$q2" "$MR/codex/.claimed/$q2"
+  r2_helper reserve --target thread-gamma --ring "$q1" --ring-file "$MR/codex/.watcher/sending/$q1" --transport t1-native
+  assert_eq "$R2_RC" 10 "first owner waits for competing live claim"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  r2_helper reserve --target thread-gamma --ring "$q2" --ring-file "$MR/codex/.claimed/$q2" --transport t3-cli-queue
+  assert_eq "$R2_RC" 10 "second owner also blocks without persistent adoption"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  mv "$MR/codex/.watcher/sending/$q1" "$MR/codex/$q1"
+  mv "$MR/codex/.claimed/$q2" "$MR/codex/$q2"
+  watcher
+  wait_for 'grep -q "$q1" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  assert_file "$MR/codex/$q2"
+  receipt_input "$RG" "$q1" "watcher candidate"
+  wait_for 'grep -q "$q2" "$MR/codex/delivered/log.tsv" 2>/dev/null'
+  kill "$WPID"
+  wait "$WPID"
+  assert_eq "$(grep -c send_message_to_thread "$T/app.log" 2>/dev/null || true)" 2 "both returned candidates eventually dispatch exactly once"
+  assert_lacks "$MR/codex/delivered/log.tsv" "${TAB}unknown${TAB}"
+}
+
+test_r2_refusal_reclaim_window_stays_transient_and_stranded_claim_is_durable() {
+  mr_setup
+  mkdir -p "$MR/codex/.watcher/sending" "$MR/codex/.claimed"
+  q1=thread-gamma--gamma-20261128T120001-000001--queue.md
+  q2=thread-gamma--gamma-20261128T120002-000002--queue.md
+  put_ring "$q1" "local refusal candidate"
+  mv "$MR/codex/$q1" "$MR/codex/.watcher/sending/$q1"
+  r2_helper reserve --target thread-gamma --ring "$q1" --ring-file "$MR/codex/.watcher/sending/$q1" --transport t1-native
+  assert_eq "$R2_RC" 0 "owner reserves before local final gate"
+  ID=$(awk -F '\t' '$1=="RESERVED" { print $2 }' "$T/r2-out")
+  # A known refusal returns first. A new owner may reclaim the same ring
+  # before that exact old reservation is released; this is not an old send.
+  mv "$MR/codex/.watcher/sending/$q1" "$MR/codex/$q1"
+  mv "$MR/codex/$q1" "$MR/codex/.claimed/$q1"
+  r2_helper release-refused --target thread-gamma --attempt "$ID"
+  assert_eq "$R2_RC" 0 "reclaim cannot strand the old refused reservation"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  # This is also the old release-before-unclaim window: observation must
+  # block transiently rather than persist an unknown with no possible input.
+  r2_helper reconcile-all
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_has "$T/r2-out" BLOCKED
+  r2_helper reserve --target thread-gamma --ring "$q1" --ring-file "$MR/codex/.claimed/$q1" --transport t3-cli-queue
+  assert_eq "$R2_RC" 0 "new owner can reserve after refusal cleanup"
+  ID=$(awk -F '\t' '$1=="RESERVED" { print $2 }' "$T/r2-out")
+  mv "$MR/codex/.claimed/$q1" "$MR/codex/$q1"
+  r2_helper release-refused --target thread-gamma --attempt "$ID"
+  assert_eq "$R2_RC" 0 "returned refusal releases exact reserved item"
+  assert_no_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  # Explicit recovery durably adopts the exact crash, not an unrelated
+  # live actor's claim. Ordinary receipt-less observation never clears it.
+  mv "$MR/codex/$q1" "$MR/codex/.watcher/sending/$q1"
+  put_ring "$q2" "another live actor"
+  mv "$MR/codex/$q2" "$MR/codex/.claimed/$q2"
+  r2_helper mark-interrupted --target thread-gamma --ring "$q1" --transport t1-native
+  assert_eq "$R2_RC" 0 "explicit interrupted adoption protects real custody"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" '"state":"unknown"'
+  assert_lacks "$MR/codex/.watcher/fence/thread-gamma.json" "$q2"
+  r2_helper reconcile --target thread-gamma
+  assert_eq "$R2_RC" 10 "genuine unknown remains fenced without exact receipt"
+  assert_file "$MR/codex/.watcher/fence/thread-gamma.json"
+  assert_no_file "$FAKE_LOG"
+}
+
 ao_test_main "$0"

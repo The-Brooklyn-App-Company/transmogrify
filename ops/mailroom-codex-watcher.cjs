@@ -541,9 +541,9 @@ async function handle(name, heldTargets, fencedTargets) {
   // Final pre-dispatch route/hold guard at the actual send point.
   const rc2 = routeCheck(name);
   if (!rc2.ok) {
-    if (attemptId) runFence('release-refused', ['--target', thread, '--attempt', attemptId]);
+    const returned = returnClaimed(claimed, file);
+    if (returned && attemptId) runFence('release-refused', ['--target', thread, '--attempt', attemptId]);
     if (rc2.kind === 'rerouted') dropHold(name);
-    returnClaimed(claimed, file);
     log(`blocked ${name} at send point: ${rc2.detail}`);
     return true;
   }

@@ -13,7 +13,9 @@
   Exact-ring interrupted custody and urgent late receipts preserve truthful
   health/transport accounting. Canonical payload/path preflight, independent
   target reconciliation and push-driven watch cleanup cover local refusal
-  and restart races without replaying ambiguous sends.
+  and restart races without replaying ambiguous sends. Live claims block
+  temporarily; only explicit interrupted-owner recovery adopts them durably.
+  Refusal returns the claim before releasing its reservation.
 
 - **Working-practice documentation refresh** (K-07, K-08, K-09, K-19, K-21,
   K-36): require cross-family independent review at the exact head for

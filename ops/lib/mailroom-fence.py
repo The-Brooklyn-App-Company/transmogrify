@@ -323,17 +323,29 @@ class Fence:
             if receipt(self.home, self.target, item):
                 self.resolve_ring(item, 'per-ring')
 
-    def legacy(self, exclude=None):
+    def transient(self, exclude=None):
+        # A live actor has not established an outcome. Wait without converting
+        # its claim into an unknown send; only explicit interruption may do so.
+        for sub in ('.watcher/sending', '.claimed'):
+            for path in sorted((self.directory / sub).glob('*.md')):
+                if (valid_ring(path.name) and path.name.startswith(self.target + '--')
+                        and (sub != '.watcher/sending' or path.name.endswith('--queue.md'))
+                        and (exclude is None or canonical_file(path) != canonical_file(exclude))):
+                    return dict(state='transient', outcome='live-claim', ring=path.name, attempt_id='-')
+        return None
+
+    def legacy(self, interrupted=None):
         # Only actual queued in-flight custody is pending work. Historical
         # successes and native steer outcomes do not invent a queue hold.
         found = {}
         transports = {}
-        origins = (('.watcher/sending', 't1-native'), ('.claimed', 't3-cli-queue'),
-                   ('.watcher/unknown', 'legacy'), ('.watcher/escalating', 'legacy'))
+        origins = (('.watcher/unknown', 'legacy'), ('.watcher/escalating', 'legacy'))
+        if interrupted is not None:
+            origins += (('.watcher/sending', 't1-native'), ('.claimed', 't3-cli-queue'))
         candidates = [(sub, transport, path) for sub, transport in origins
                       for path in (self.directory / sub).glob('*.md')
                       if valid_ring(path.name) and path.name.startswith(self.target + '--')
-                      and (exclude is None or canonical_file(path) != canonical_file(exclude))
+                      and (sub not in ('.watcher/sending', '.claimed') or path.name == interrupted)
                       and (sub != '.watcher/sending' or path.name.endswith('--queue.md'))]
         if not candidates:
             return []  # Closed history alone never becomes a migration gate.
@@ -371,9 +383,9 @@ class Fence:
     def reconcile(self, exclude=None):
         record = self.load()
         if record is None:
-            items = self.legacy(exclude)
+            items = self.legacy()
             if not items:
-                return None
+                return self.transient(exclude)
             record = self.make(items)
             write_record(self.path, record)
         items = self.items(record)
@@ -388,7 +400,7 @@ class Fence:
         received_record['attempt_id'] = record['attempt_id']
         self.settle(received_record, remove=not remaining)
         if not remaining:
-            return None
+            return self.transient(exclude)
         # Exact receipts settle only their own records. Every unproved legacy
         # attempt remains in the barrier; no age or absence removes one.
         pending = self.make(remaining)
@@ -400,9 +412,10 @@ def report(record, target):
     if record is None:
         print('CLEAR\t' + target)
         return 0
-    print('BLOCKED\t%s\t%s\t%s\t%s\t%s\tawaiting-exact-receipt' % (
+    waiting = 'awaiting-claim-return' if record['state'] == 'transient' else 'awaiting-exact-receipt'
+    print('BLOCKED\t%s\t%s\t%s\t%s\t%s\t%s' % (
         target, record['state'], record.get('outcome', record['state']),
-        Fence.items(record)[0]['ring'], record['attempt_id']))
+        Fence.items(record)[0]['ring'], record['attempt_id'], waiting))
     return 10
 
 
@@ -442,7 +455,7 @@ def operate(args, target):
             if not valid_ring(args.ring) or not args.ring.startswith(target + '--'):
                 raise ValueError('invalid interrupted ring')
             existing = [dict(item) for item in fence.items(record)] if record else []
-            incoming = fence.legacy()
+            incoming = fence.legacy(interrupted=args.ring)
             if not any(item['ring'] == args.ring for item in incoming):
                 raise ValueError('interrupted custody not found')
             for item in incoming:

@@ -678,11 +678,16 @@ _ao_mr_unknowns() {
       ao_mr_event unknown codex "$_mr_b" "outcome unknown with no input/terminal evidence; kept and not sent again"
       if _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: Codex ring $_mr_b has an unconfirmed outcome with no input/terminal evidence; it is kept and is not sent again. Queued reservations appear in mailroom.sh fence status (docs/operations/mailroom.md)."; then
         _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
-        rm -f "$_mr_u"
+      else
+        continue
       fi
-    else
-      rm -f "$_mr_u"
     fi
+    # Native urgent sends have no queued fence: their per-ring marker is
+    # the custody needed to discover an exact receipt after the alarm.
+    case $_mr_b:$_mr_latest_tier in
+      *--steer.md:t1-native | *--steer.md:t2-bridge) ;;
+      *) rm -f "$_mr_u" ;;
+    esac
   done
   return "$_mr_uf"
 }

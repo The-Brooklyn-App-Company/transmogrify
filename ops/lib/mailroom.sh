@@ -677,7 +677,7 @@ _ao_mr_unknowns() {
     if [ ! -e "$_mr_am" ]; then
       ao_mr_event unknown codex "$_mr_b" "outcome unknown with no input/terminal evidence; kept and not sent again"
       if _ao_mr_alarm "mailroom-unknown-codex" "Mailroom: Codex ring $_mr_b has an unconfirmed outcome with no input/terminal evidence; it is kept and is not sent again. Queued reservations appear in mailroom.sh fence status (docs/operations/mailroom.md)."; then
-        _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
+        _ao_mr_touch "$_mr_am" "$AO_T_EPOCH" || _mr_uf=1
       else
         continue
       fi

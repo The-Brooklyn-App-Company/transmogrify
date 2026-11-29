@@ -18,6 +18,8 @@
   Refusal returns the claim before releasing its reservation. Native urgent
   unknown markers survive the one-time absence alarm so exact late input
   and same-turn terminal evidence still reconcile before thread health.
+  Alarm-marker write failures warn and fail the supervisor pass with custody
+  retained.
 
 - **Working-practice documentation refresh** (K-07, K-08, K-09, K-19, K-21,
   K-36): require cross-family independent review at the exact head for

@@ -1759,6 +1759,74 @@ test_native_steer_post_alarm_receipts_resolve_before_thread_health() {
   assert_no_file "$FAKE_LOG"
 }
 
+test_unknown_custody_survives_unreadable_delivery_provenance() {
+  mr_setup
+  rollout thread-gamma
+  RG=$ROLLOUT
+  r=thread-gamma--gamma-20261128T120001-000001--steer.md
+  unknown_ring "$r"
+  later 400
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_eq "$(notes_named mailroom-unknown-codex)" 1 "native absence alarm precedes read failure"
+  assert_file "$MR/codex/.watcher/unknown/$r"
+  q=thread-queued--queued-20261128T120002-000002--queue.md
+  unknown_ring "$q"
+  chmod 000 "$MR/codex/delivered/log.tsv"
+  run mailroom.sh supervise
+  assert_rc 1
+  assert_has "$T/err" "cannot read Codex delivery provenance"
+  assert_file "$MR/codex/.watcher/unknown/$r"
+  assert_file "$MR/codex/.watcher/unknown/$q"
+  assert_file "$T/state/mailroom/alarmed/unknown-$r"
+  assert_no_file "$MR/codex/.watcher/fence/thread-queued.json"
+  chmod 600 "$MR/codex/delivered/log.tsv"
+  receipt_input "$RG" "$r" "$(cat "$MR/codex/delivered/$r")"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$MR/codex/delivered/log.tsv" "$r${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_no_file "$MR/codex/.watcher/unknown/$r"
+  assert_no_file "$T/state/mailroom/alarmed/unknown-$r"
+  assert_has "$MR/codex/.watcher/fence/thread-queued.json" "$q"
+  assert_no_file "$MR/codex/.watcher/unknown/$q"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 2 "native alarm is not repeated after readability returns"
+  assert_no_file "$FAKE_LOG"
+}
+
+test_unknown_missing_ring_row_does_not_borrow_another_rings_fence() {
+  mr_setup
+  rollout thread-gamma
+  RG=$ROLLOUT
+  mkdir -p "$MR/codex"
+  q=thread-gamma--gamma-20261128T120001-000001--queue.md
+  put_ring "$q" "unrelated queued custody"
+  queue_attempt thread-gamma "$q" "$MR/codex/$q"
+  queue_accepted thread-gamma
+  run mailroom.sh file codex "$q" --tier t1-native --mode queue --status accepted
+  assert_rc 0
+  r=thread-gamma--gamma-20261128T120002-000002--steer.md
+  unknown_ring "$r"
+  cp "$MR/codex/delivered/log.tsv" "$T/full-log"
+  awk -F "$TAB" -v r="$r" '$3 != r' "$T/full-log" >"$MR/codex/delivered/log.tsv"
+  later 400
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_file "$MR/codex/.watcher/unknown/$r"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q"
+  assert_lacks "$MR/codex/.watcher/fence/thread-gamma.json" "$r"
+  assert_lacks "$MR/codex/delivered/log.tsv" "$r${TAB}t1-native${TAB}resolve${TAB}ok"
+  cp "$T/full-log" "$MR/codex/delivered/log.tsv"
+  receipt_input "$RG" "$r" "$(cat "$MR/codex/delivered/$r")"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$MR/codex/delivered/log.tsv" "$r${TAB}t1-native${TAB}resolve${TAB}ok${TAB}-${TAB}late-receipt"
+  assert_no_file "$MR/codex/.watcher/unknown/$r"
+  assert_has "$MR/codex/.watcher/fence/thread-gamma.json" "$q"
+  assert_lacks "$MR/codex/.watcher/fence/thread-gamma.json" "$r"
+  assert_eq "$(notes_named mailroom-unknown-codex)" 1 "missing-row alarm is not repeated after provenance returns"
+  assert_no_file "$FAKE_LOG"
+}
+
 test_hygiene_preserves_pending_mailroom_provenance_before_log_rotation() {
   mr_setup
   mkdir -p "$MR/codex/.watcher/unknown"

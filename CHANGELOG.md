@@ -2,6 +2,21 @@
 
 ## 2.0.2 (in progress)
 
+- **Per-recipient Codex queued-handoff fence** (K-28, K-37): native queue
+  and CLI fallback share a durable slot; urgent native steer remains immediate
+  with its per-ring no-replay guard. Re-arm requires exact target input and a
+  later same-turn completion or abort. Stable snapshots and pre-effect lineage
+  prevent old input clearing a new attempt. Migration adopts actual active
+  queued custody, without inventing holds over settled history or adding a
+  reconciliation ledger. Synthetic tests follow the native input contract;
+  native version/build compatibility remains unverified.
+  Exact-ring interrupted custody and urgent late receipts preserve truthful
+  health/transport accounting. Canonical payload/path preflight, independent
+  target reconciliation and push-driven watch cleanup cover local refusal
+  and restart races without replaying ambiguous sends. Live claims block
+  temporarily; only explicit interrupted-owner recovery adopts them durably.
+  Refusal returns the claim before releasing its reservation.
+
 - **Working-practice documentation refresh** (K-07, K-08, K-09, K-19, K-21,
   K-36): require cross-family independent review at the exact head for
   shipping while labelling same-family evidence as non-clearing and keeping
@@ -11,8 +26,8 @@
   policy decides, relay remains pointers-only); tighten inbox routing to
   decision-only traffic; prefer simple forward repair over speculative
   toggles or rollback-only builds while keeping operator switches, leases
-  and project-required recovery; and preserve delivery honesty with no
-  claimed per-recipient durable doorbell fence.
+  and project-required recovery; and distinguish transport submission from
+  measured recipient delivery.
 - **Missing-skill troubleshooting:** the guide routes bundled operations
   skills through the existing index and records the caller and installed
   release needed to resolve an absent prerequisite. It explains when the

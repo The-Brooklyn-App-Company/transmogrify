@@ -142,10 +142,22 @@ ao_mr_ring() {
   mkdir -p "$_mr_dir" || return 1
   _mr_rand=$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')
   _mr_tmp=$(mktemp "$_mr_dir/.tmp.XXXXXX") || return 1
-  if ! cat >"$_mr_tmp" || ! ao_place "$_mr_tmp" "$_mr_dir/$2--$3-$AO_T_STAMP-$_mr_rand" "$_mr_ext"; then
+  if [ "$1" = agy ]; then
+    if ! cat >"$_mr_tmp" ||
+      ! _mr_placed=$(_ao_mr_fence_py publish-ring --dir "$_mr_dir" \
+        --ring-file "$_mr_tmp" --ring "$2--$3-$AO_T_STAMP-$_mr_rand" \
+        --ext="$_mr_ext" --epoch-ms "$((AO_T_EPOCH * 1000))" 2>/dev/null); then
+      rm -f "$_mr_tmp"
+      return 1
+    fi
+    printf '%s\n' "$_mr_placed"
+    return 0
+  fi
+  if ! cat >"$_mr_tmp" || ! _mr_placed=$(ao_place "$_mr_tmp" "$_mr_dir/$2--$3-$AO_T_STAMP-$_mr_rand" "$_mr_ext"); then
     rm -f "$_mr_tmp"
     return 1
   fi
+  printf '%s\n' "$_mr_placed"
 }
 
 # ao_mr_file SIDE RING TIER MODE [STATUS [FROM [STEP]]]  Move a ring
@@ -158,8 +170,8 @@ ao_mr_file() {
   _mr_src=${6:-$AO_MR_DIR/$1}/$2
   [ -f "$_mr_src" ] || return 1
   _mr_meta=$AO_MR_DIR/$1/.watcher/meta/$2
-  _mr_pub='' _mr_mstep=''
-  [ ! -f "$_mr_meta" ] || IFS="$AO_TAB" read -r _mr_pub _mr_mstep <"$_mr_meta"
+  _mr_pub='' _mr_mstep='' _mr_mrest=''
+  [ ! -f "$_mr_meta" ] || IFS="$AO_TAB" read -r _mr_pub _mr_mstep _mr_mrest <"$_mr_meta"
   if ao_is_uint "${_mr_pub:-x}"; then
     _mr_lat=$((AO_T_EPOCH * 1000 - _mr_pub))
   else
@@ -617,6 +629,63 @@ _ao_mr_rings() {
     # recipient input/terminal evidence only; never replayed on absence (K-28).
     # Claude rings the bridge's watcher claimed (handing/) count from the
     # claim: a bridge that does not file one is stuck, or its send failed.
+    if [ "$_mr_side" = agy ]; then
+      _mr_alist=$(ao_tmp mr-agy-order)
+      if [ -d "$AO_MR_DIR/agy" ]; then
+        _ao_mr_fence_py order-rings --dir "$AO_MR_DIR/agy" >"$_mr_alist" 2>/dev/null || _mr_rf=1
+      fi
+      _mr_agy_blocked=' '
+      while IFS= read -r _mr_r; do
+        case $_mr_r in
+          AMBIGUOUS"$AO_TAB"*)
+            IFS="$AO_TAB" read -r _ _mr_asid _mr_areason <<EOF
+$_mr_r
+EOF
+            _mr_agy_blocked="$_mr_agy_blocked$_mr_asid "
+            if [ -n "$_mr_dry" ]; then
+              printf 'ring order ambiguous: agy/%s (%s)\n' "$_mr_asid" "$_mr_areason"
+            else
+              ao_mr_event agy-order-ambiguous agy - "target=$_mr_asid held: publication order ambiguous ($_mr_areason)"
+              _mr_rf=1
+            fi
+            continue ;;
+        esac
+        [ -f "$_mr_r" ] || continue
+        _mr_b=${_mr_r##*/}
+        _mr_sid=${_mr_b%%--*}
+        [ "$_mr_sid" != echo ] || continue
+        _mr_age=$(ao_mr_age "$_mr_r")
+        if [ -n "$_mr_dry" ]; then
+          printf 'ring waiting %ss: %s/%s\n' "$_mr_age" "$_mr_side" "$_mr_b"
+          continue
+        fi
+        case $_mr_agy_blocked in
+          *" $_mr_sid "*)
+            _ao_mr_owner "$_mr_b" >/dev/null 2>&1 || true ;;
+          *)
+            _ao_mr_route
+            case $? in
+              1) _mr_agy_blocked="$_mr_agy_blocked$_mr_sid " ;;
+              2) continue ;;
+              *)
+                _ao_mr_ring_agy || _mr_rf=1
+                # Any still-waiting head (refused, malformed, steer-refused, or fenced)
+                # or newly fenced attempt bars later rings for the SAME target.
+                _mr_agy_blocked="$_mr_agy_blocked$_mr_sid " ;;
+            esac ;;
+        esac
+        [ -f "$_mr_r" ] || continue
+        [ "$_mr_key" != "$AO_ORACLE_KEY" ] || continue
+        _mr_am=$(_ao_mr_marker alarmed "$_mr_b")
+        if [ "$_mr_age" -ge "$AO_MR_ALARM" ] && [ ! -e "$_mr_am" ]; then
+          if _ao_mr_alarm "mailroom-ring-waiting-$_mr_side" "Mailroom: $_mr_side ring $_mr_b has waited ${_mr_age}s and is not delivered. Check that the $_mr_side desktop app is running and its mailroom bridge is armed (docs/operations/mailroom.md). Events: $AO_MR_LOG"; then
+            _ao_mr_touch "$_mr_am"
+            ao_mr_event alarm "$_mr_side" "$_mr_b" "waited ${_mr_age}s"
+          fi
+        fi
+      done <"$_mr_alist"
+      continue
+    fi
     for _mr_r in "$AO_MR_DIR/$_mr_side"/*.md "$AO_MR_DIR/$_mr_side/.watcher/handing"/*.md; do
       [ -f "$_mr_r" ] || continue
       _mr_b=${_mr_r##*/}
@@ -640,7 +709,6 @@ _ao_mr_rings() {
         case $_mr_side in
           claude) _ao_mr_ring_claude || _mr_rf=1 ;;
           codex) _ao_mr_ring_codex || _mr_rf=1 ;;
-          agy) _ao_mr_ring_agy || _mr_rf=1 ;;
         esac ;;
       esac
       [ -f "$_mr_r" ] || continue
@@ -943,11 +1011,14 @@ EOF
   _ao_mr_fence_handle_releases "$_mr_fout" agy
   if [ "$_mr_frc" -ne 0 ]; then
     _ao_mr_unclaim
-    return 0
+    [ "$_mr_frc" -eq 10 ] && return 0
+    ao_mr_event agy-reserve-refused agy "$_mr_b" "cannot reserve AGY ring (malformed or invalid source); kept as queue head"
+    return 1
   fi
   _mr_aid=$(awk -F'\t' '$1 == "RESERVED" { print $2; exit }' "$_mr_fout")
   _mr_adig=$(awk -F'\t' '$1 == "RESERVED" { print $3; exit }' "$_mr_fout")
-  if [ -z "$_mr_aid" ] || [ -z "$_mr_adig" ]; then
+  _mr_apins=$(awk -F'\t' '$1 == "RESERVED" { print $4; exit }' "$_mr_fout")
+  if [ -z "$_mr_aid" ] || [ -z "$_mr_adig" ] || [ -z "$_mr_apins" ]; then
     _ao_mr_unclaim
     return 1
   fi
@@ -968,7 +1039,8 @@ EOF
   : >"$_mr_out"
   _ao_mr_agy_py queue --workspace "$_mr_aw" --mailbox "$_mr_am" \
     --conversation "$_mr_sid" --project "$_mr_ap" \
-    --attempt "$_mr_aid" --message-file "$_mr_msg" --digest "$_mr_adig" --mode queue >"$_mr_out" 2>&1
+    --attempt "$_mr_aid" --message-file "$_mr_msg" --digest "$_mr_adig" \
+    --pins-json "$_mr_apins" --mode queue >"$_mr_out" 2>&1
   _mr_qrc=$?
   if [ "$_mr_qrc" -eq 0 ]; then
     _ao_mr_fence_py record-outcome --dir "$AO_MR_DIR/agy" --target "$_mr_sid" \

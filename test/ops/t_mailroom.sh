@@ -2232,19 +2232,18 @@ test_agy_ordinary_host_queue_fifo_and_terminal_settlement() {
   mr_setup
   agy_setup delta conv-delta proj-synth-1
   _ws=$T/proj/delta _mb=$T/proj/delta/mailbox
-  note delta 001-first.md "first body"
-  run relay.sh
-  assert_rc 0
-  r1=$(rings agy)
-  case $r1 in conv-delta--delta-*--queue.md) ;; *) _fail "unexpected agy ring: $r1" ;; esac
-  later 2
-  note delta 002-second.md "second body"
-  run relay.sh
-  assert_rc 0
-  assert_eq "$(rings agy | wc -l | tr -d ' ')" 2 "two rings queued in mailroom/agy"
+  # Same-second reverse-sorting suffix arrival must still preserve publication FIFO.
+  mkdir -p "$MR/agy"
+  r1=conv-delta--delta-20261130T120000-ffffff--queue.md
+  r2=conv-delta--delta-20261130T120000-000001--queue.md
+  printf 'first body\n' >"$MR/agy/$r1"
+  sleep 0.05
+  printf 'second body\n' >"$MR/agy/$r2"
+  assert_eq "$(rings agy | wc -l | tr -d ' ')" 2 "two same-second rings waiting"
   run mailroom.sh supervise
   assert_rc 0
   assert_eq "$(rings agy | wc -l | tr -d ' ')" 1 "second ring waits for first attempt FIFO"
+  assert_file "$MR/agy/$r2"
   assert_file "$MR/agy/.watcher/fence/conv-delta.json"
   assert_has "$MR/agy/delivered/log.tsv" "$r1${TAB}t1-agy-file${TAB}queue${TAB}accepted"
   run mailroom.sh fence status --side agy conv-delta
@@ -2253,6 +2252,7 @@ test_agy_ordinary_host_queue_fifo_and_terminal_settlement() {
   _aid=$(awk -F '\t' '{ print $4 }' "$T/out")
   _in="input-$_aid.md"
   assert_file "$_mb/inbox/$_in"
+  assert_has "$_mb/inbox/$_in" "first body"
   _dig=$(jq -r '.payloadSha256' "$_mb/inbox/$_in")
   # Receiver validates, creates exclusive started marker (second start refuses replay), then publishes terminal receipt.
   /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-agy-adapter.py" receiver-start \
@@ -2267,10 +2267,26 @@ test_agy_ordinary_host_queue_fifo_and_terminal_settlement() {
     --input "$_in" --attempt "$_aid" --digest "$_dig" --status completed --result "done-1" --model "synth-model" >"$T/rrec"
   assert_eq $? 0 "receiver-receipt publishes terminal receipt"
   assert_file "$_mb/outbox/$_in"
-  # Supervise settles attempt 1 and advances FIFO to attempt 2.
+  # Seed a historical resolve row for a reused ring name with a DIFFERENT attempt ID (>24h old).
+  _old_ep=$((AO_T_EPOCH - 90000))
+  printf '2026-11-29T00:00:00Z\t%s\t%s\tt1-agy-file\tresolve\tok\t-\tterminal-receipt\tprior-attempt-id\n' \
+    "$_old_ep" "$r1" >>"$MR/agy/delivered/log.tsv"
+  # Simulate crash after durable resolve append before fence unlink: re-reconciling must not double-count.
+  cp "$MR/agy/.watcher/fence/conv-delta.json" "$T/saved-fence.json"
+  mv "$MR/agy/$r2" "$T/held-r2.md"
   run mailroom.sh supervise
   assert_rc 0
-  assert_has "$MR/agy/delivered/log.tsv" "$r1${TAB}t1-agy-file${TAB}resolve${TAB}ok${TAB}-${TAB}terminal-receipt"
+  assert_has "$MR/agy/delivered/log.tsv" "$r1${TAB}t1-agy-file${TAB}resolve${TAB}ok${TAB}-${TAB}terminal-receipt${TAB}$_aid"
+  assert_no_file "$MR/agy/.watcher/fence/conv-delta.json"
+  cp "$T/saved-fence.json" "$MR/agy/.watcher/fence/conv-delta.json"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_no_file "$MR/agy/.watcher/fence/conv-delta.json"
+  assert_eq "$(grep -c "$r1${TAB}t1-agy-file${TAB}resolve${TAB}ok${TAB}-${TAB}terminal-receipt${TAB}$_aid" "$MR/agy/delivered/log.tsv")" 1 "exact-attempt idempotence records new attempt and never double-counts retry"
+  # Now restore r2 and verify FIFO advances cleanly to second ring.
+  mv "$T/held-r2.md" "$MR/agy/$r2"
+  run mailroom.sh supervise
+  assert_rc 0
   assert_has "$T/state/mailroom.tsv" "agy-settled"
   assert_has "$T/state/mailroom.tsv" "nativeInputConfirmed=false"
   assert_eq "$(rings agy | wc -l | tr -d ' ')" 0 "second ring advanced after attempt 1 settled"
@@ -2280,14 +2296,61 @@ test_agy_ordinary_host_queue_fifo_and_terminal_settlement() {
   assert_has "$T/out" "agy: receiver-owned waiter; first tier t1-agy-file"
   run mailroom.sh metrics 24
   assert_rc 0
-  assert_has "$T/out" "AGY: rings 2; queued 2; settled 1 (failed 0); outcome unknown 0; waiting 0."
+  assert_has "$T/out" "AGY: rings 0; queued 2; settled 1 (failed 0); outcome unknown 0; waiting 0."
   assert_no_file "$FAKE_LOG"
+  # Two same-second relay.sh calls also preserve publication order via sequence metadata.
+  agy_setup eta conv-eta proj-synth-3
+  AO_NOW=1764504000
+  export AO_NOW
+  note eta 001-first.md "alpha"
+  run relay.sh
+  assert_rc 0
+  note eta 002-second.md "beta"
+  run relay.sh
+  assert_rc 0
+  run mailroom.sh supervise
+  assert_rc 0
+  _ef=$(find "$T/proj/eta/mailbox/inbox" -maxdepth 1 -name 'input-*.md')
+  assert_has "$_ef" "001-first.md"
+  assert_lacks "$_ef" "002-second.md"
+  # An older ring lacking publication meta must NEVER be overtaken by a newer sequenced ring.
+  _ord_dir=$T/ord-mixed
+  mkdir -p "$_ord_dir/.watcher/meta"
+  _old_r=conv-mix--mix-20261130T120000-ffffff--queue.md
+  _new_r=conv-mix--mix-20261130T120001-000001--queue.md
+  printf 'older unsequenced\n' >"$_ord_dir/$_old_r"
+  printf 'newer sequenced\n' >"$_ord_dir/$_new_r"
+  printf '2000\t-\t1\n' >"$_ord_dir/.watcher/meta/$_new_r"
+  /usr/bin/python3 -I -c 'import os, sys; os.utime(sys.argv[1], (1, 1)); os.utime(sys.argv[2], (2, 2))' \
+    "$_ord_dir/$_old_r" "$_ord_dir/$_new_r"
+  /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-fence.py" order-rings --dir "$_ord_dir" >"$T/ord-mixed.out"
+  assert_eq $? 0 "order-rings succeeds for older unsequenced + newer sequenced"
+  assert_eq "$(sed -n '1p' "$T/ord-mixed.out")" "$_ord_dir/$_old_r" "older unsequenced ring precedes newer sequenced ring"
+  assert_eq "$(sed -n '2p' "$T/ord-mixed.out")" "$_ord_dir/$_new_r" "newer sequenced ring follows older unsequenced ring"
 }
 
 test_agy_blocked_mismatch_and_unconfigured_refuse_without_advancing_fifo() {
   mr_setup
   agy_setup delta conv-delta proj-synth-1
+  agy_setup zeta conv-zeta proj-synth-2
   _ws=$T/proj/delta _mb=$T/proj/delta/mailbox
+  # Malformed/empty queue head bars later ring for the SAME target while OTHER target progresses.
+  mkdir -p "$MR/agy"
+  bad_head=conv-delta--delta-20261130T120000-000001--queue.md
+  good_tail=conv-delta--delta-20261130T120001-000002--queue.md
+  other_ring=conv-zeta--zeta-20261130T120001-000003--queue.md
+  : >"$MR/agy/$bad_head"
+  printf 'valid second body\n' >"$MR/agy/$good_tail"
+  printf 'other target body\n' >"$MR/agy/$other_ring"
+  run mailroom.sh supervise
+  assert_rc 1
+  assert_file "$MR/agy/$bad_head"
+  assert_file "$MR/agy/$good_tail"
+  assert_count "$_mb/inbox" 0
+  assert_no_file "$MR/agy/$other_ring"
+  assert_eq "$(find "$T/proj/zeta/mailbox/inbox" -maxdepth 1 -name 'input-*.md' | wc -l | tr -d ' ')" 1 "other target still progresses"
+  rm -f "$MR/agy/$bad_head" "$MR/agy/$good_tail"
+  # Receiver blocked observation never advances FIFO or duplicates submission.
   note delta 001-a.md "a"
   run relay.sh
   later 2
@@ -2308,6 +2371,194 @@ test_agy_blocked_mismatch_and_unconfigured_refuse_without_advancing_fifo() {
   assert_file "$MR/agy/.watcher/fence/conv-delta.json"
   assert_eq "$(rings agy | wc -l | tr -d ' ')" 1 "blocked receipt never advances FIFO"
   assert_eq "$(find "$_mb/inbox" -maxdepth 1 -name 'input-*.md' | wc -l | tr -d ' ')" 1 "no duplicate submission"
+  # Directory replacement after queue must be rejected even by a NEW receiver adapter constructor.
+  /usr/bin/python3 -I - "$SCRIPTS/lib/mailroom-agy-adapter.py" "$T" <<'PYEOF'
+import hashlib, importlib.util, json, os, shutil, sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("agy", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+base = Path(sys.argv[2]).resolve() / "swapcheck"
+ws = base / "ws"
+mb = ws / "mailbox"
+alt = ws / "mailbox-alt"
+for d in (mb / "inbox", mb / "outbox", alt / "inbox", alt / "outbox"):
+    d.mkdir(parents=True)
+adapter = mod.AGYFileClientAdapter(str(ws), str(mb), "conv-swap", "proj-swap")
+text = "swap check"
+dig = hashlib.sha256(text.encode()).hexdigest()
+ev = adapter.queue("att-swap", text, dig)
+assert ev["queued"] is True
+orig_in = mb / "inbox" / "input-att-swap.md"
+orig_env = json.loads(orig_in.read_text(encoding="utf-8"))
+assert orig_env.get("directoryPins") == [[d, i] for d, i in adapter.pins], "input must carry host directoryPins"
+
+# Swap mailbox and copy ONLY the original immutable input into the replacement mailbox.
+os.rename(mb, ws / "mailbox-orig")
+os.rename(alt, mb)
+shutil.copyfile(ws / "mailbox-orig" / "inbox" / "input-att-swap.md", mb / "inbox" / "input-att-swap.md")
+
+# Existing pinned adapter refuses swapped directory.
+try:
+    mod.receiver_start(str(ws), str(mb), "conv-swap", "proj-swap", "input-att-swap.md", adapter=adapter)
+    raise AssertionError("pinned adapter must not start in swapped directory")
+except ValueError as err:
+    assert "mailbox identity changed" in str(err)
+
+# A brand-new receiver adapter constructor MUST ALSO block on mismatched directoryPins (no marker written).
+fresh_swapped = mod.AGYFileClientAdapter(str(ws), str(mb), "conv-swap", "proj-swap")
+rc, res = fresh_swapped.receiver_start("input-att-swap.md")
+assert rc == 12 and res.get("status") == "blocked" and res.get("reason") == "directory-pin-mismatch", (rc, res)
+assert not (mb / "inbox" / "input-att-swap.md.started.json").exists()
+
+# Restore original mailbox: a brand-new receiver adapter constructor starts ONCE and publishes pinned receipt.
+os.rename(mb, alt)
+os.rename(ws / "mailbox-orig", mb)
+fresh_orig = mod.AGYFileClientAdapter(str(ws), str(mb), "conv-swap", "proj-swap")
+rc, res = fresh_orig.receiver_start("input-att-swap.md")
+assert rc == 0 and res.get("status") == "started", (rc, res)
+assert (mb / "inbox" / "input-att-swap.md.started.json").exists()
+
+# Missing directoryPins in an input must block, never silently rebind.
+no_pin_env = dict(orig_env)
+no_pin_env.pop("directoryPins", None)
+no_pin_env["attemptId"] = "att-nopin"
+(mb / "inbox" / "input-att-nopin.md").write_text(json.dumps(no_pin_env) + "\n", encoding="utf-8")
+rc_np, res_np = fresh_orig.receiver_start("input-att-nopin.md")
+assert rc_np == 12 and res_np.get("reason") == "directory-pin-mismatch", (rc_np, res_np)
+assert not (mb / "inbox" / "input-att-nopin.md.started.json").exists()
+
+# Receipt preserves directoryPins and observe rejects missing/mismatched directoryPins.
+rc_pub, res_pub = fresh_orig.receiver_publish_receipt(
+    "input-att-swap.md", "att-swap", dig, "completed", "ok-swap", model="synth"
+)
+assert rc_pub == 0 and res_pub["receipt"].get("directoryPins") == [[d, i] for d, i in adapter.pins], (rc_pub, res_pub)
+obs = adapter.observe("att-swap", text, dig)
+assert obs["reason"] == "terminal-receipt" and obs["handling"]["status"] == "completed", obs
+bad_rec = dict(res_pub["receipt"])
+bad_rec["directoryPins"] = [[0, 0], [0, 0], [0, 0], [0, 0]]
+(mb / "outbox" / "input-att-swap.md").write_text(json.dumps(bad_rec) + "\n", encoding="utf-8")
+obs_bad = adapter.observe("att-swap", text, dig)
+assert obs_bad["reason"] == "receipt-mismatch" and obs_bad["handling"] is None, obs_bad
+
+# P2: Terminal completed/failed receipt MUST require a valid matching started marker.
+text_nm = "no started marker"
+dig_nm = hashlib.sha256(text_nm.encode()).hexdigest()
+ev_nm = adapter.queue("att-nomark", text_nm, dig_nm)
+assert ev_nm["queued"] is True
+for term_st in ("completed", "failed"):
+    rc_nm, res_nm = fresh_orig.receiver_publish_receipt(
+        "input-att-nomark.md", "att-nomark", dig_nm, term_st, "should-refuse", model="synth"
+    )
+    assert rc_nm == 3 and res_nm.get("status") == "receipt-publication-failed", (term_st, rc_nm, res_nm)
+    assert not (mb / "outbox" / "input-att-nomark.md").exists()
+# Marker-free blocked observation remains allowed and never settles/clears fence.
+rc_blk, res_blk = fresh_orig.receiver_publish_receipt(
+    "input-att-nomark.md", "att-nomark", dig_nm, "blocked", reason="guard-unmet", model="synth"
+)
+assert rc_blk == 0 and res_blk["receipt"]["status"] == "blocked", (rc_blk, res_blk)
+obs_blk = adapter.observe("att-nomark", text_nm, dig_nm)
+assert obs_blk["reason"] == "receiver-blocked" and obs_blk["handling"] is None, obs_blk
+
+# P2: Mismatched started marker fields and mismatched supplied args MUST be refused for terminal receipts.
+text_bm = "bad marker check"
+dig_bm = hashlib.sha256(text_bm.encode()).hexdigest()
+ev_bm = adapter.queue("att-badmark", text_bm, dig_bm)
+assert ev_bm["queued"] is True
+rc_bms, _ = fresh_orig.receiver_start("input-att-badmark.md")
+assert rc_bms == 0
+bm_path = mb / "inbox" / "input-att-badmark.md.started.json"
+good_marker = json.loads(bm_path.read_text(encoding="utf-8"))
+for key, bad_val in (
+    ("schema", "wrong-schema"),
+    ("inputBasename", "input-other.md"),
+    ("attemptId", "att-other"),
+    ("payloadSha256", "0" * 64),
+    ("receiver", {"conversationId": "conv-other", "projectId": "proj-swap", "workspace": str(ws)}),
+):
+    mut = dict(good_marker)
+    mut[key] = bad_val
+    bm_path.write_text(json.dumps(mut) + "\n", encoding="utf-8")
+    rc_m, res_m = fresh_orig.receiver_publish_receipt(
+        "input-att-badmark.md", "att-badmark", dig_bm, "completed", "must-refuse", model="synth"
+    )
+    assert rc_m == 3 and res_m.get("status") == "receipt-publication-failed", (key, rc_m, res_m)
+    assert not (mb / "outbox" / "input-att-badmark.md").exists()
+bm_path.write_text(json.dumps(good_marker) + "\n", encoding="utf-8")
+rc_wd, res_wd = fresh_orig.receiver_publish_receipt(
+    "input-att-badmark.md", "att-badmark", "0" * 64, "completed", "wrong-digest", model="synth"
+)
+assert rc_wd == 3 and res_wd.get("status") == "receipt-publication-failed", (rc_wd, res_wd)
+assert not (mb / "outbox" / "input-att-badmark.md").exists()
+rc_okbm, _ = fresh_orig.receiver_publish_receipt(
+    "input-att-badmark.md", "att-badmark", dig_bm, "failed", "bounded-err", model="synth"
+)
+assert rc_okbm == 0 and (mb / "outbox" / "input-att-badmark.md").exists()
+PYEOF
+  assert_eq $? 0 "receiver and observe enforce directoryPins and started-marker binding across queue, start, and receipt"
+  # P1: Corrupt .watcher/seq fails closed BEFORE ring visibility even under a concurrent supervisor (no duplicate delivery on retry).
+  agy_setup theta conv-theta proj-synth-4
+  mkdir -p "$MR/agy/.watcher"
+  printf 'corrupt-seq\n' >"$MR/agy/.watcher/seq"
+  cat >"$T/bin/ln" <<EOF
+#!/bin/sh
+/bin/ln "\$@" || exit \$?
+for _a in "\$@"; do
+  case \$_a in
+    "$MR/agy/conv-theta--"*.md)
+      "$AO_TEST_SHELL" "$SCRIPTS/mailroom.sh" supervise >/dev/null 2>&1 || true ;;
+  esac
+done
+EOF
+  chmod +x "$T/bin/ln"
+  note theta 001-seqfail.md "should not publish"
+  run relay.sh
+  rm -f "$T/bin/ln"
+  assert_rc 1
+  assert_eq "$(cat "$MR/agy/.watcher/seq")" "corrupt-seq" "corrupt seq file is not silently reset"
+  assert_eq "$(find "$MR/agy" -maxdepth 1 -name 'conv-theta--*.md' | wc -l | tr -d ' ')" 0 "failed ring publication leaves no unsequenced ring"
+  assert_count "$T/proj/theta/mailbox/inbox" 0
+  assert_no_file "$MR/agy/.watcher/fence/conv-theta.json"
+  # Metadata directory failure (non-directory .watcher/meta) also fails before ring exposure.
+  rm -f "$MR/agy/.watcher/seq"
+  rm -rf "$MR/agy/.watcher/meta"
+  : >"$MR/agy/.watcher/meta"
+  run relay.sh
+  assert_rc 1
+  assert_eq "$(find "$MR/agy" -maxdepth 1 -name 'conv-theta--*.md' | wc -l | tr -d ' ')" 0 "unwritable meta exposes no ring"
+  assert_count "$T/proj/theta/mailbox/inbox" 0
+  rm -f "$MR/agy/.watcher/meta"
+  # After repairing metadata, retrying the retained pending note publishes and queues exactly once.
+  run relay.sh
+  assert_rc 0
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_eq "$(find "$T/proj/theta/mailbox/inbox" -maxdepth 1 -name 'input-*.md' | wc -l | tr -d ' ')" 1 "repaired retry queues exactly once with no duplicate"
+  rm -f "$MR/agy/.watcher/fence/conv-theta.json" "$MR/agy/.watcher/seq"
+  rm -rf "$T/proj/theta/mailbox/inbox" "$T/proj/theta/mailbox/outbox"
+  mkdir -p "$T/proj/theta/mailbox/inbox" "$T/proj/theta/mailbox/outbox"
+  # Ambiguous same-mtime unsequenced rings hold ONLY that target while another target still progresses.
+  rm -f "$MR/agy/.watcher/fence/conv-zeta.json"
+  rm -rf "$T/proj/zeta/mailbox/inbox" "$T/proj/zeta/mailbox/outbox"
+  mkdir -p "$T/proj/zeta/mailbox/inbox" "$T/proj/zeta/mailbox/outbox"
+  amb1=conv-theta--theta-20261130T120000-aaaaaa--queue.md
+  amb2=conv-theta--theta-20261130T120000-bbbbbb--queue.md
+  okz=conv-zeta--zeta-20261130T120001-cccccc--queue.md
+  printf 'amb one\n' >"$MR/agy/$amb1"
+  printf 'amb two\n' >"$MR/agy/$amb2"
+  /usr/bin/python3 -I -c 'import os, sys; os.utime(sys.argv[1], (5, 5)); os.utime(sys.argv[2], (5, 5))' \
+    "$MR/agy/$amb1" "$MR/agy/$amb2"
+  printf 'healthy zeta\n' >"$MR/agy/$okz"
+  run mailroom.sh supervise
+  assert_rc 1
+  assert_file "$MR/agy/$amb1"
+  assert_file "$MR/agy/$amb2"
+  assert_count "$T/proj/theta/mailbox/inbox" 0
+  assert_has "$T/state/mailroom.tsv" "agy-order-ambiguous"
+  assert_no_file "$MR/agy/$okz"
+  assert_eq "$(find "$T/proj/zeta/mailbox/inbox" -maxdepth 1 -name 'input-*.md' | wc -l | tr -d ' ')" 1 "healthy target progresses despite ambiguous sibling target"
   # Unconfigured agy row (missing operator.conf) refuses before claiming notes.
   mkdir -p "$T/proj/epsilon"
   printf 'epsilon\tEpsilon Op\t%s\tconv-epsilon\tagy\n' "$T/proj/epsilon" >>"$T/home/operators/REGISTRY.tsv"
@@ -2328,14 +2579,17 @@ test_agy_steer_is_explicitly_refused_and_never_silently_queued() {
   assert_has "$T/state/relay.log" "unsupported operation: agy does not support steer mode"
   assert_no_file "$MR/agy"
   assert_count "$_mb/inbox" 0
-  # Direct steer ring in mailroom/agy is also refused without queueing.
+  # Direct steer ring in mailroom/agy is also refused without queueing and bars later same-target queue ring.
   mkdir -p "$MR/agy"
   sr=conv-delta--delta-20261130T120000-abcdef--steer.md
+  qr=conv-delta--delta-20261130T120001-abcdef--queue.md
   printf 'pointer body\n' >"$MR/agy/$sr"
+  printf 'later queue body\n' >"$MR/agy/$qr"
   run mailroom.sh supervise
   assert_rc 1
   assert_has "$T/state/mailroom.tsv" "unsupported-steer"
   assert_file "$MR/agy/$sr"
+  assert_file "$MR/agy/$qr"
   assert_count "$_mb/inbox" 0
 }
 
@@ -2351,6 +2605,35 @@ test_agy_waiter_wakes_on_pending_dedups_outbox_and_stops_on_stop_or_expiry() {
   assert_eq $? 0 "waiter exits 0 on pending inbox file"
   assert_has "$T/w1.out" '"event": "pending_inbox"'
   assert_has "$T/w1.out" '"input-w1.md"'
+  # Pending input MUST NOT preempt expired budget, nonzero spend, hard expiry, or STOP during settle.
+  printf '{"valid_until":"2000-01-01T00:00:00Z","new_spend":0}\n' >"$_mb/budget.json"
+  run mailroom.sh wait agy --mailbox "$_mb" --require-budget --max-seconds 5 --settle-ms 20
+  assert_rc 0
+  assert_has "$T/out" '"event": "budget_expired"'
+  assert_lacks "$T/out" '"pending_inbox"'
+  printf '{"valid_until":"2099-01-01T00:00:00Z","new_spend":1}\n' >"$_mb/budget.json"
+  run mailroom.sh wait agy --mailbox "$_mb" --require-budget --max-seconds 5 --settle-ms 20
+  assert_rc 0
+  assert_has "$T/out" '"event": "budget_nonzero_spend"'
+  assert_lacks "$T/out" '"pending_inbox"'
+  rm -f "$_mb/budget.json"
+  run mailroom.sh wait agy --mailbox "$_mb" --no-budget --max-seconds 0 --settle-ms 20
+  assert_rc 0
+  assert_has "$T/out" '"event": "waiter_expired"'
+  assert_lacks "$T/out" '"pending_inbox"'
+  # STOP arriving during settle sleep preempts pending_inbox.
+  rm -f "$_mb/inbox/input-w1.md"
+  "$AO_TEST_SHELL" "$SCRIPTS/mailroom.sh" wait agy --mailbox "$_mb" --no-budget --max-seconds 5 --settle-ms 400 </dev/null >"$T/ws.out" 2>"$T/ws.err" &
+  _wp=$!
+  sleep 0.2
+  printf '{"test":2}\n' >"$_mb/inbox/input-w1.md"
+  sleep 0.1
+  printf 'stop\n' >"$_mb/STOP"
+  wait "$_wp"
+  assert_eq $? 0 "STOP during settle exits 0"
+  assert_has "$T/ws.out" '"event": "stop"'
+  assert_lacks "$T/ws.out" '"pending_inbox"'
+  rm -f "$_mb/STOP"
   # Exact same basename in outbox deduplicates, and .started.json is ignored; STOP wakes cleanly.
   printf '{"done":1}\n' >"$_mb/outbox/input-w1.md"
   printf '{"started":1}\n' >"$_mb/inbox/input-w1.md.started.json"
@@ -2361,11 +2644,6 @@ test_agy_waiter_wakes_on_pending_dedups_outbox_and_stops_on_stop_or_expiry() {
   wait "$_wp"
   assert_eq $? 0 "waiter exits 0 on STOP"
   assert_has "$T/w2.out" '"event": "stop"'
-  rm -f "$_mb/STOP"
-  printf '{"valid_until":"2000-01-01T00:00:00Z","new_spend":0}\n' >"$_mb/budget.json"
-  run mailroom.sh wait agy --mailbox "$_mb" --require-budget --max-seconds 5
-  assert_rc 0
-  assert_has "$T/out" '"event": "budget_expired"'
 }
 
 ao_test_main "$0"

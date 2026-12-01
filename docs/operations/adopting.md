@@ -2,8 +2,11 @@
 
 For a second person who joins someone already running Transmogrify: a
 teammate who will run their **own** Oracle on their **own** always-on Mac,
-with both Claude Code and Codex (the "both clients" profile). The first
-adopter is called the maintainer here; the second, you. The examples are
+with Claude Code and Codex (the "both clients" profile). Antigravity is an
+optional operations client in the unreleased 2.1 candidate; after sections
+1–2, use the [Mailroom extension](mailroom.md#release-pinned-adoption) for
+its setup and limits. The first adopter is called the maintainer here;
+the second, you. The examples are
 fictional: the team `acme`, the people `alex` (maintainer) and `sam` (you).
 
 ## What is shared, and what never is
@@ -60,6 +63,15 @@ node "$SKILL_ROOT/scripts/doctor.js" --repo-root "$REPO_ROOT" --target all --ope
 node "$SKILL_ROOT/scripts/setup.js" --repo-root "$REPO_ROOT"   # worker lanes, one consent at a time
 sh "$SKILL_ROOT/ops/bootstrap.sh" --example both
 ```
+
+The installer has two shared roots: `~/.agents/skills/transmogrify` and
+`~/.claude/skills/transmogrify`. Claude-only installs use the latter as
+`SKILL_ROOT`. Optional AGY operations use this same installed ops path;
+there is no established AGY-specific skill root, and `lane.js` workers
+remain Claude Code and Codex. Follow the
+[AGY/multi-client extension](mailroom.md#release-pinned-adoption) only after
+this pinned installation and first run. Its installed acceptance remains
+open; these steps do not certify a working three-client host.
 
 `--example both` starts your profile from `ops/profiles/both.profile`: an
 Oracle that can run on either app, a bridge ("Mailroom") in each, and a

@@ -22,12 +22,42 @@ and recorded exceptions"). Still owed from the 2.0 gate:
 
 Next:
 
-- **Antigravity** as a third client, through the client-capabilities
-  contract ([client capabilities](docs/operations/client-capabilities.md)),
-  only once its mechanisms are measured.
-- 2.1 removes the deprecated `ops/lane.sh` alias.
+- Complete the [2.1 three-client candidate](#21-three-client-mailroom-candidate)
+  and its measured adoption journey.
+- Remove the deprecated `ops/lane.sh` alias in a separately announced
+  compatibility change; its removal is not bundled into the 2.1 candidate.
 - Linux hosts for the operations layer (systemd units) move from best effort
   to supported only after a live run.
+
+## 2.1: three-client Mailroom candidate
+
+**Unreleased, 2026-11-30.** The 2.1 candidate adds Antigravity as a
+first-class operations transport/client through the existing Mailroom;
+`lane.js` worker targets remain Codex and Claude Code. Its durable project
+file queue supports queued work and matching terminal receipts. Active
+steering, native history/interrupt, automatic App restart or context
+bootstrap, and native AGY grants parity are unavailable or unproven.
+AGY activation with a configured grants file stays refused. The selected
+transport and the model's family/data destination remain separate decisions.
+See [capabilities](docs/operations/client-capabilities.md) and the
+[release-pinned adoption journey](docs/operations/mailroom.md#release-pinned-adoption).
+
+A maintainer CLI configuration canary on `0.171.0-alpha.13` read one
+project's strict configuration and completed one harmless command with
+stdin closed. That is narrower than adoption by an existing Desktop chat
+or proof that every approval category runs without a dialog. Standalone
+supervisor submission and CLI resume exit status do not prove owner wake,
+a native turn, or watcher re-arm.
+
+Before calling this release working and consumable, retain these open
+measurements: the actual installed path for all six directed cross-client
+pairs and each same-app path; AGY FIFO and unaffected-target progress;
+crash/unknown/receipt-failure and owner recovery; exact installed versions,
+hashes and effective settings; clean installation/upgrade; exact-head CI,
+privacy checks and independent review; publication/deployment readback and
+an actual second-adopter journey. None is cleared by this candidate entry.
+The inherited fresh-machine and live-operations gaps below remain open;
+this is no release exception.
 
 ## Direction
 

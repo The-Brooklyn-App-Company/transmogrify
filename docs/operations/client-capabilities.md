@@ -1,10 +1,9 @@
 # Client capabilities
 
 The rules ([kit/KIT.md](../../kit/KIT.md)) say what must happen, in words that
-fit both clients. This page says how each client does it: one row per
-operation, so a routine written for one client has a known counterpart in
-the other. Each client keeps its own column current; when a client changes,
-fix the row here, not the rules.
+fit the configured clients. This page records each supported operation and
+its evidence; a client without a measured counterpart remains a gap. When
+a client changes, fix its row here, not the rules.
 
 **Evidence levels.** *Used*: the kit's scripts or tests exercise it.
 *Schema*: seen in the client's tool schemas or documentation on the date
@@ -29,6 +28,29 @@ so instead of guessing.
 | Timed jobs | OS timers; the app's scheduled tasks; session crons (gone with the session) | OS timers; automations: a thread heartbeat or a standalone cron with its own model and effort, inspected with `automation_update` in view mode | Schema; OS timers used |
 | Permissions | `permissions` allow, ask, deny in settings | Sandbox mode, approval policy, separate approval reviewer and rules | Existing patterns used; see dated configuration limits below |
 
+## Antigravity operations client
+
+**2.1 candidate, 2026-11-30; installed acceptance pending.** Client `agy`
+uses a project file queue within the existing Mailroom. This is an
+operations transport, not an additional Node worker-lane provider.
+
+| Operation | Antigravity | Evidence / limit |
+| --- | --- | --- |
+| Receive queued work | Bound project/workspace/mailbox, exact conversation, immutable request, exclusive started marker and matching terminal receipt | Source and synthetic fixtures; full installed route remains open |
+| Same-app native create/send | App-owned helper in its injected native context | Bounded maintainer cases only; no arbitrary busy-target guarantee or unattended-approval claim |
+| Active steering, native history, interrupt | Unsupported by the file transport | Refuse; never silently convert a steer into queue |
+| Create/select a model and effort | Owner selects a known model and records it in `operator.conf` | No reliable native model-name readback; opaque identifiers and ACKs do not establish a model |
+| Switch/activate or take a lease with grants configured | Refused | No AGY grants renderer or supported effective-policy parity readback; see [grants](grants.md#antigravity-boundary) |
+| Recover receiver or restart App | Owner restores the exact conversation, re-reads duty/context and re-arms one waiter after reconciling custody | Automatic native context bootstrap/restart and standalone supervisor wake unproven |
+| Read back pins, approval mode or compaction hook | Gap | Owner-observed evidence remains distinct from registration/configuration |
+
+File `queued` proves publication. A matching terminal receipt proves the
+receiver's reported handling, not native input or human approval. A result
+must still be checked against the requested outcome. A supervisor submission
+or CLI resume returning zero does not prove owner wake, a new native turn,
+or watcher re-arm. Use the [adoption journey](mailroom.md#release-pinned-adoption)
+to test the configured host instead of inferring readiness from these rows.
+
 ## Approval routing and native consent
 
 [K-08](../../kit/KIT.md) supplies the operator behavior in every client:
@@ -39,9 +61,11 @@ permission override ([grants](grants.md#standing-release-authority-and-one-off-a
 
 The [Codex configuration example](../../ops/templates/home/settings/README.md#codex)
 uses documented granular approval categories with Auto-review and
-`workspace-write` (documentation basis, 2026-11-30; live acceptance by the
-kit **unverified**). Its rejected categories do not become authorized by
-routing an ask to the Oracle. Existing generated reviewer policy and
+`workspace-write` (documentation basis, 2026-11-30). One maintainer
+CLI `0.171.0-alpha.13` canary read one project's strict configuration and
+completed one harmless command with stdin closed. Existing Desktop-chat
+adoption and behavior across every dialog category remain **unverified**.
+Rejected categories do not become authorized by routing an ask to the Oracle. Existing generated reviewer policy and
 command rules remain separate from those category settings. `never`
 disables approval requests rather than preserving Auto-review.
 
@@ -54,24 +78,32 @@ following a refusal ([K-02](../../kit/KIT.md)).
 ## Recovery on both clients
 
 One renderer, `ops/recover-context.sh`, prints the same bounded digest
-on either client: the read-first order, the rule titles, and the
+for the configured client: the read-first order, the rule titles, and the
 operator's `## Current state` block of `NOTES.md` (never a tail of the
-history). Each client registers it its own way
+history). Claude and Codex register it their own way
 ([settings patterns](../../ops/templates/home/settings/README.md)). A registered
-hook is not proof: until the live recovery test passes on a client
+hook is not proof; AGY has no measured automatic hook. Until the live
+recovery test passes on a client
 ([docs/operations/testing.md](testing.md#mailroom-live-acceptance)), the session re-reads
 the read-first files itself after every compaction or resume.
 
 ## Models
 
 The model and effort of an operator are decided once, at creation, with the
-human, for both clients, and recorded in its `operator.conf`
+human, for every configured client, and recorded in its `operator.conf`
 (`model.<client>`, `effort.<client>`); the profile's `implementer_*` values
 are only the defaults offered then. The registry is the one routing source
 (which client and session run an operator); `operator.conf` holds the
 models. An operator spawns cheaper or stronger subagents as its work needs
 but never changes its own model; the one path to change it is
 `operator.sh model`, on the human's words ([K-26](../../kit/KIT.md)).
+
+For AGY, record `model.agy` and `effort.agy` from the owner's known selection,
+and `family.agy` separately for review/audit policy. Client `agy` describes
+the transport; it is not itself a model family. Do not infer family from a
+model-name substring or treat a Google-hosted Claude model as an
+Anthropic-only data destination. Data-specific provider restrictions stay
+with the host's policy, independently of cross-family review eligibility.
 
 ## Evidence for app settings
 

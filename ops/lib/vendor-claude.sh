@@ -69,11 +69,6 @@ vendor_claude_deliver() {
   client_claude_headless "$@"
 }
 
-# Kept for callers that inspect the recorded stream directly.
-_vendor_claude_receipt() {
-  client_claude_receipt "$@"
-}
-
 vendor_claude_activity() {
   _vc_dir=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$1" | sed 's/[^A-Za-z0-9]/-/g')
   if [ -n "$2" ] && ao_is_name "$2" && [ -f "$_vc_dir/$2.jsonl" ]; then

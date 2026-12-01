@@ -69,7 +69,7 @@ drift() {
 # client, operator.conf session.<client> lines, lease providers).
 drift_clients_row() {
   for _c in "$OP_PROVIDER" $(sed -n 's/^[[:space:]]*session\.\([a-z]*\)=.*/\1/p' "$OP_DIR/operator.conf" 2>/dev/null); do
-    ao_is_family "$_c" || continue
+    case $_c in claude | codex | agy) ;; *) continue ;; esac
     case " $clients " in *" $_c "*) ;; *) clients="$clients $_c" ;; esac
   done
 }

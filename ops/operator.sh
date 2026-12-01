@@ -470,6 +470,9 @@ op_session() {
   # The existing registry and operator.conf remain the only identity sources.
   op_row "$_key" || ao_die "$AO_E_USAGE" "no registry row for '$_key'"
   _target_client=${_c:-$R_CLIENT}
+  if [ "$_target_client" = agy ] && [ -f "$(ao_cfg_path grants_file operators/GRANTS.md)" ]; then
+    refuse "Antigravity approval-policy verification is unavailable; no grants renderer or parity is assumed"
+  fi
   _mr=$(op_state "$_key")
   if [ "$R_CLIENT" = agy ] && [ -n "$(ao_st_get "$_mr" family_change)" ] && op_sid_set "$R_SID" && [ "$_id" != "$R_SID" ]; then
     refuse "a family change uses switch.sh switch with a new session and audit, never direct session reassignment"
@@ -685,6 +688,10 @@ op_mark() {
   _st=$(op_state "$_key")
   [ -f "$_st" ] || ao_die "$AO_E_USAGE" "no open routine for $_key"
   op_row "$_key" || ao_die "$AO_E_USAGE" "no registry row for '$_key'"
+  if [ "$_step" = model-readback ] && [ -n "$(ao_st_get "$_st" family_change)" ] &&
+    [ "$R_SID" = "$(ao_st_get "$_st" from_sid)" ]; then
+    refuse "a family change requires model evidence from a new conversation, never the running old conversation"
+  fi
   if [ "${R_CLIENT:-$(ao_st_get "$_st" client)}" = agy ] && [ "$_step" != handoff ]; then
     if [ "${1-}" != --evidence ] || ! ao_is_line "${2-}"; then
       ao_die "$AO_E_USAGE" "Antigravity marks need --evidence with the owner's observed app state; no native readback is assumed"

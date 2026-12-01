@@ -1,6 +1,37 @@
 # Changelog
 
-## 2.0.2 (in progress)
+## 2.1.0
+
+Unreleased candidate. Source support and synthetic tests do not establish
+an installed three-client journey, automatic recovery, or second-adopter
+acceptance. Remaining measurements are recorded in
+[ROADMAP](ROADMAP.md#21-three-client-mailroom-candidate).
+
+- **Three-client operations Mailroom** (K-13, K-28, K-37): add Antigravity
+  (`agy`) as an explicit client beside Claude Code and Codex, using the
+  existing registry, routing, holds, per-recipient custody and telemetry.
+  The project file queue is queue-only: publication, receiver handling,
+  native input and task completion remain separate evidence stages. No
+  active steering, native history, interrupt or automatic wake is claimed.
+- **Configured-client adoption** (K-10, K-26, K-36): document one pinned
+  install, bootstrap, owner-confirmed recipient/model, configured clients,
+  and a test note with its returned result. Transport client and model
+  family are separate; an Antigravity-hosted model does not establish its
+  family or an approved data destination by its name alone. The Node worker
+  lifecycle remains Codex and Claude Code.
+- **Antigravity approval limits** (K-02, K-08): retain refusal of AGY
+  activation when a grants file is configured. Native grant-policy parity
+  has no supported effective-policy contract yet; installation and delivery
+  do not copy approval rules or override native consent. Existing two-client
+  grants behavior remains separate.
+
+- **Switch alias compatibility:** retain the deprecated `ops/lane.sh`
+  alias in 2.1.0. Removal moves to a future, separately announced
+  compatibility release; its warning now reflects that plan. Arguments,
+  behavior and exit codes are unchanged.
+
+The following changes were prepared under the earlier 2.0.2 working heading
+and are included in this candidate; 2.0.2 was not a separate release.
 
 - **Per-recipient Codex queued-handoff fence** (K-28, K-37): native queue
   and CLI fallback share a durable slot; urgent native steer remains immediate

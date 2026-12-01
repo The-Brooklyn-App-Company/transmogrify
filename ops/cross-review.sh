@@ -87,20 +87,33 @@ cr_opposite() { case $1 in claude) echo codex ;; codex) echo claude ;; gemini) e
 
 cr_role_family() {
   _cr_role=$1
+  # Match review-run.sh's effective fixed client before any profile override.
+  case $_cr_role in *_claude) echo claude; return 0 ;; *_codex) echo codex; return 0 ;; esac
   _cr_client=$(ao_cfg "${_cr_role}_client" '')
-  if [ -z "$_cr_client" ]; then
-    case $_cr_role in reviewer_claude) _cr_client=claude ;; reviewer_codex) _cr_client=codex ;; esac
-  fi
   case $_cr_client in claude | codex) printf '%s\n' "$_cr_client" ;;
     *) return 1 ;;
   esac
+}
+
+# Preserve a configured generic weekly diagnostic when its family is unknown.
+# Profile strings cannot turn that diagnostic into cross/incoming evidence.
+cr_generic_diagnostic() {
+  [ -n "$(ao_cfg reviewer_model '')" ] || return 1
+  case $(ao_cfg reviewer_client none) in '' | none) return 1 ;; esac
+  role=reviewer family=$(ao_cfg review_family single-model)
+  case $family in cross | incoming | same-family) family=single-model ;; esac
+  return 0
 }
 
 cr_has() { [ -n "$1" ] && [ -n "$(ao_cfg "reviewer_$1_model" '')" ]; }
 
 cr_pick() {
   _fam=$OP_FAMILY
-  ao_is_family "$_fam" || return 1
+  if ! ao_is_family "$_fam"; then
+    [ "$1" != switch ] || return 1
+    cr_generic_diagnostic
+    return $?
+  fi
   _preferred=$(cr_opposite "$_fam")
   if [ "$1" = switch ]; then
     # Only an actually configured incoming-family role can write this report.
@@ -127,7 +140,7 @@ cr_pick() {
     [ "$_rf" = "$_fam" ] || continue
     role=$_candidate family=same-family; return 0
   done
-  return 1
+  cr_generic_diagnostic
 }
 
 # cr_tries TAG  Count one failed attempt for TAG (a week or a switch) and

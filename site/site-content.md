@@ -134,7 +134,7 @@ connections from any program running there.
 | macOS | Supported |
 | Linux | Codex worker lanes supported (CI); Claude worker lanes need an Apple Silicon Mac; operations layer best effort (CI only) |
 | Windows | Not supported |
-| Antigravity | On the roadmap |
+| Antigravity operations | Queue-only 2.1 candidate; native grants parity and installed host acceptance unverified |
 
 **Footnote:** Much of the operations layer is proven against the test
 suite's fakes, not yet on a fresh machine; each piece's highest proven

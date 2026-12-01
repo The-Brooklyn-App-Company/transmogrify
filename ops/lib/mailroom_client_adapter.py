@@ -11,9 +11,6 @@ import socket
 import time
 import uuid
 
-CAPABILITIES = {"nativeSend": True, "status": False, "queue": False,
-                "create": False, "list": False, "history": False, "interrupt": False}
-
 
 class Miss(Exception):
     pass
@@ -36,7 +33,6 @@ def alive(pid):
 
 
 class ClaudeClientAdapter:
-    capabilities = CAPABILITIES
     def __init__(self, sessions, projects):
         self.sessions, self.projects = sessions, projects
     def resolve(self, target):

@@ -1,21 +1,25 @@
 # Mailroom
 
-**Experimental since 0.3.1.** How messages reach sessions across the two
-desktop apps without any model polling, how delivery degrades instead of
-stopping, and how the system recovers after an app restart or a reboot.
+**Experimental since 0.3.1; three-client support is a 2.1 candidate.**
+Messages reach configured Claude Code, Codex and Antigravity sessions
+through the existing registry and Mailroom. This guide distinguishes
+submission, handling and returned results, including the recovery steps
+that still need live verification.
 Commands: `ops/mailroom.sh --help`. Conventions (titles, pins, one
 active side): [conventions](conventions.md). Which tool does what on each
 client: [client capabilities](client-capabilities.md).
 
 ## One rule
 
-**The relay routes, the bridges deliver, and one model-free supervisor
-keeps both bridges armed.**
+**The relay routes, client transports deliver, and one model-free
+supervisor observes delivery and requests recovery.** A recovery request
+is not proof that a bridge woke or re-armed.
 
 | Sender and recipient | Path |
 | --- | --- |
-| Same app (Claude to Claude, Codex to Codex) | Direct, in real time, with the app's own tool (Claude Code `SendMessage`; Codex `send_message_to_thread`). No file, no bridge |
-| Different apps, or a script, hook or timer as the sender | A note in the recipient's inbox (`inbox-put.sh`), then the relay, a ring, and the receiving app's bridge |
+| Same app | Use the supported native tool: Claude Code `SendMessage`, Codex `send_message_to_thread`, or Antigravity's App-owned helper only in its native injected context. Actual delivery still needs recipient evidence |
+| Different apps, or a script, hook or timer as the sender | A note in the recipient's inbox (`inbox-put.sh`), then the relay, a ring, and the configured receiving transport |
+| Antigravity recipient | Durable, queue-only project mailbox through the same host custody; see [AGY delivery](#antigravity-delivery) |
 
 Ordinary relayed messages remain pointers only by default: `relay.sh` writes
 a fixed-shape pointer naming the archived note files and a relay id, never
@@ -28,14 +32,17 @@ message store is implemented
 ([grants](grants.md#standing-release-authority-and-one-off-approvals)).
 A Codex ring is `steer` when a note's file name says `urgent` or `steer`,
 otherwise `queue`. Operators are never pre-woken: a message is an operator's
-first wake. Only the two bridges, both titled **Mailroom**, are kept warm.
+first wake. Configured bridges are titled **Mailroom**; warm or re-armed
+status must be measured, including after an app restart.
 
 ## Degradation ladders
 
-Every ring walks its side's ladder ([K-37](../../kit/KIT.md)). A broken tier
-never stops delivery: the ring drops to the next tier, which is slower,
-and the drop is logged on the delivery's row and flagged once per cause
-([degradation reporting](#degradation-reporting)).
+Claude and Codex rings use the ladders below ([K-37](../../kit/KIT.md)).
+A broken tier can fall back to the next tier; a possible dispatch with an
+unknown outcome retains custody instead of being replayed. Degradation
+is logged and flagged once per cause ([reporting](#degradation-reporting)).
+AGY has the separate queue-only path below, with no invented native/CLI
+fallback.
 
 | Tier | Claude target | Codex target | Drops to the next tier when |
 | --- | --- | --- | --- |
@@ -166,6 +173,43 @@ the next tier, and an unreadable transcript alarms once and preserves it.
 An alarm counts as received only when the ring listing its note is delivered
 (`ok`, not bare CLI acceptance).
 
+## Antigravity delivery
+
+The 2.1 operations client `agy` uses a canonical project/workspace/mailbox
+binding from `operator.conf` and an exact registry conversation. It reuses
+the host's per-recipient reservation and route/hold checks. The receiver
+runs one model-free waiter in its own App conversation; no extra spool
+consumer or polling model is needed. Instructions are installed in
+`ops/templates/mailroom/agy-AGENTS.md`; installation does not start that
+conversation or copy its native runtime context.
+
+A file submission is `accepted`/queued at tier `t1-agy-file`. It is not
+native input. Before effects, the receiver validates identity and digest
+and exclusively records that the request started. It returns a matching
+terminal receipt under the exact input basename, preserving input and
+existing output. The host observes the same attempt and records a separate
+settlement. A `completed` receipt reports receiver handling; verify the
+requested result before calling the task successful.
+
+Only queue is supported. Active steering, native history and interrupt are
+unavailable; a steer request refuses instead of silently becoming queue.
+Timeout, observer loss, App restart or an ambiguous/partial receipt does
+not authorize replay or unblock a later request. Preserve the original
+attempt and diagnose it with `mailroom.sh fence status --side agy`.
+A started request without a conclusive receipt remains unresolved for the
+owner. Receipt publication failure stops automatic waiter re-arm. The
+owner restores the exact receiver, reads its duty and current state,
+reconciles custody, then re-arms one waiter without repeating uncertain
+work. Automatic native context bootstrap/restart and standalone supervisor
+wake have not passed live acceptance.
+
+STOP, expiry, provider limits, required human consent and paid-overage
+limits apply before starting work. Native helpers run only inside their
+App's injected context; never copy authentication or environment into a
+host-side proxy. Model/family and native approvals remain separate from
+transport ([capabilities](client-capabilities.md#antigravity-operations-client),
+[grants](grants.md#antigravity-boundary)).
+
 ## Moving parts
 
 | Part | What it is |
@@ -176,19 +220,20 @@ An alarm counts as received only when the ring listing its note is delivered
 | Claude Mailroom | A session on the cheapest model in its own home (`install.sh bridge claude`), whose whole duty is its short `AGENTS.md`. It keeps `mailroom.sh wait claude` running as a background task: a kqueue push watch, zero CPU, one watcher per folder. With tier 1 on, the watcher delivers warm targets itself and exits only with the rings it leaves; the bridge sends each remaining ordinary ring once. One command files successful sends and canaries, logs and re-arms; failed sends stay for tier 3. Canary rings need no send. With no eligible rings to file, re-arm without ring paths |
 | Codex Mailroom | A chat in its own home (`install.sh bridge codex`) that only keeps the Codex watcher armed. No model turn per message |
 | Codex watcher | `mailroom-codex-watcher.cjs`, started by the bridge chat with `mailroom.sh arm-codex` from its own command session (not detached), run by the app's bundled node under a kernel lock. Opens an MCP connection to the app's bundled `codex-app-tools` server, checks it, records a fingerprint of its tool list, then watches the ring folder. Queued handoffs to one target share the input/terminal fence; urgent native steer stays immediate; queue rings also wait for idle state after a turn completes |
-| Supervisor | `mailroom.sh supervise`, every minute and from the tick: the timed tiers, re-arms, the version fingerprint and canaries, degradation alarms, tier 4. A model runs only when something is down, and then once |
-| Registry rows | The bridges are rows with the reserved keys `mailroom-claude` and `mailroom-codex`: the one file every script reads for their ids. Never relayed to, watched for stalls or cross-reviewed |
+| AGY Mailroom | Configured receiver duty and one App-owned model-free waiter; queued project-mailbox requests and matching terminal receipts. Native history/interrupt/active steering are unavailable |
+| Supervisor | `mailroom.sh supervise`, every minute and from the tick: timed tiers, recovery requests, fingerprint/canaries, alarms and AGY same-attempt observations. Submission alone does not prove bridge wake |
+| Registry rows | Reserved keys `mailroom-claude`, `mailroom-codex`, `mailroom-agy` identify configured bridges. One registry supplies routes; AGY's extra binding stays in its `operator.conf`. Bridge rows are never ordinary relay, stall or cross-review targets |
 
 ## Telemetry
 
-Both `delivered/log.tsv` files share one row format, written by whatever
-delivered the ring:
+Configured clients' `delivered/log.tsv` files share one row format,
+written by the transport that delivered the ring:
 
 ```
 ISO-time  epoch  ring  tier  mode  status  latency-ms  step
 ```
 
-`tier` is `t1-socket`, `t1-native`, `t2-bridge`, `t3-headless` or
+`tier` is `t1-socket`, `t1-native`, `t1-agy-file`, `t2-bridge`, `t3-headless` or
 `t3-cli-queue` (`none` for a reroute or an unattributed legacy receipt); `mode` is `send`, `steer`, `queue`,
 `canary`, or `resolve` (a later row settling an `unknown` one, counted
 apart from deliveries); `status` is `ok`, `accepted` or `unknown`; `latency-ms` runs
@@ -239,6 +284,12 @@ a flag." No hourly model probes: these checks cost nothing.
 
 ## Restart recovery
 
+The following table describes implemented Claude/Codex recovery paths,
+covered by fakes; their live recovery acceptance remains open. AGY uses the
+owner recovery above. In particular, a CLI queue/resume exit status of zero
+is submission evidence, not Desktop wake, a new native turn or watcher
+re-arm. Test that whole path on the configured host before relying on it.
+
 | Failure | Detection | Recovery |
 | --- | --- | --- |
 | Claude desktop app restart | The Claude watcher's pid is dead and was not renewed for 2 min | Once per app process (its pid, from `lsappinfo`): relaunch if needed; warm the bridge session by deep link (`hooks/wake`, else `wake_link`); 2 s later open the Oracle's own session link, so the window lands back on the Oracle; then one confined headless "Re-arm" to the bridge (no mail). Still down 2 min later: one alarm |
@@ -269,8 +320,9 @@ writes one note to the Oracle and opens the operator's recovery routine,
 5. **Switch:** the routine opens `switch.sh switch` to the new thread with a
    cold handoff; `switch.sh verify` finishes it as for any switch.
 
-A closed recovery writes a `resolve` row, so the old unknown sends no longer
-count against the thread. Prevention: models are set only at creation or
+A closed recovery writes a `resolve` row for thread health. It does not
+settle an original unknown attempt without its matching receipt or authorize
+replaying it. Prevention: models are set only at creation or
 through the app's own setting, never by a message to an idle thread
 ([K-26](../../kit/KIT.md)); the mailroom sends only pointers, never
 configuration.
@@ -292,7 +344,7 @@ supervisor, the fingerprint, the canaries and both tier-1 watchers run no
 model. With tier 1 working, the Claude Mailroom takes a turn only for cold
 targets and misses; the Codex Mailroom only to re-arm. A headless model run
 happens only at tier 3. The largest cost left is the recipients' own turns:
-every note wakes a full session, so follow the decision-only inbox
+a delivered note can start a recipient turn, so follow the decision-only inbox
 convention ([K-09](../../kit/KIT.md), [conventions](conventions.md#messages))—batch
 routine script alerts and keep routine plans, progress, ACKs and readbacks
 in operator notes or task records while preserving explicit delivery
@@ -300,8 +352,10 @@ promises and urgent safety events.
 
 ## Set it up
 
-On a new host, `bootstrap.sh` does all of this and walks you through the
-in-app steps ([first run](hosts-and-ci.md#first-run)). By hand:
+On a new host, `bootstrap.sh` prepares the configured paths and lists
+remaining in-app steps; completed checklist rows do not replace delivery
+and result acceptance ([first run](hosts-and-ci.md#first-run)). For
+Claude/Codex, by hand:
 
 1. `install.sh host --apply`: App Nap, folders, both launchd units
    (generated and loaded), both bridge homes with their duty files, then a
@@ -320,9 +374,76 @@ in-app steps ([first run](hosts-and-ci.md#first-run)). By hand:
 5. Check: `install.sh host` again (all rows done), `mailroom.sh status`,
    then drop a test note with `inbox-put.sh` and watch it arrive.
 
-`relay_bridge=off` turns the mailroom off: the relay then delivers through
-the transports directly, as tier 3 does. Rows on `custom` clients and rows
-without a session id always do.
+For Claude/Codex, `relay_bridge=off` bypasses the bridges and uses the
+direct transports, as tier 3 does. It does not add an AGY native fallback.
+Rows on `custom` clients and rows without a session id always use direct
+transport.
+
+## Release-pinned adoption
+
+**2.1.0 is an unreleased candidate.** Use this journey once its tag and
+served `/start` pin have been published and checked; do not substitute a
+working branch for a release. On an existing host, inspect the dry run
+first and preserve foreign configuration, current routes and open attempts.
+
+Start with the canonical [pinned installation](adopting.md#1-install-the-pinned-release)
+and [first run](adopting.md#2-run-the-first-run-with-the-both-clients-profile).
+Those steps define `SKILL_ROOT` and the two shared installation roots.
+Continue below only for the AGY and multi-client extensions to that flow;
+AGY uses the installed ops path directly, with no assumed AGY skill root.
+
+1. **Confirm recipient and model.** Create/select each conversation with
+   your chosen known model and effort. Confirm the exact project, workspace
+   and conversation in the App. For an AGY operator, create its home with
+   the explicit model, effort and family you chose:
+
+   ```sh
+   sh "$SKILL_ROOT/ops/operator.sh" create KEY --client agy --model-agy MODEL --effort-agy EFFORT --family-agy FAMILY
+   ```
+
+   This records `model.agy`, `effort.agy` and `family.agy`; do not derive
+   family from a model name. Configure `agy.project` and the canonical
+   workspace/mailbox binding in that home's `operator.conf` before
+   recording its session. The mailbox and its `inbox/` and `outbox/`
+   directories must already exist; optional `agy.conversation` must match
+   the exact conversation. After the binding and native-policy guard pass:
+
+   ```sh
+   sh "$SKILL_ROOT/ops/operator.sh" session KEY ID --client agy
+   ```
+
+   An id or bootstrap ACK proves neither activation nor model selection.
+   Shared instructions grant no native App consent. These commands require
+   the integrated 2.1 client/family contract; earlier installs lack it.
+2. **Prepare configured clients.** Follow the checklist for the bridges
+   you use. `install.sh sync agy` prepares shared AGY home files and
+   `install.sh bridge agy` prepares its receiver duty; the owner reads the
+   duty in the exact App conversation and arms one waiter there. With a
+   grants file configured, AGY activation, switch and lease/takeover
+   admission stay refused because native policy parity is unsupported;
+   retain the supported route. Do not remove
+   grants or relax policy to complete setup.
+3. **Send a harmless test note and inspect the result.** For a synthetic
+   operator key `web`, publish:
+
+   ```sh
+   printf '%s\n' 'Return the test phrase: orchard ready.' |
+     sh "$SKILL_ROOT/ops/inbox-put.sh" web adoption-test
+   ```
+
+   Check `mailroom.sh status` and `mailroom.sh metrics`, then verify the
+   exact recipient handled the note and returned `orchard ready` through
+   the configured return path. Record version/build, transport and outcome.
+   Queued/accepted alone is incomplete. For AGY, check the matching
+   terminal receipt and actual returned result; do not label them native
+   input. Repeat for each configured directed cross-client pair and
+   same-app path before claiming that host's complete journey works.
+
+If a step remains open, retain its exact attempt and report that gap.
+Recovery and FIFO/failure acceptance are separate from a successful test
+note. Maintainer rehearsal does not establish another adopter's acceptance;
+the [roadmap](../../ROADMAP.md#21-three-client-mailroom-candidate) retains
+release-wide open checks.
 
 ## What is proven
 
@@ -330,5 +451,7 @@ without a session id always do.
 | --- | --- |
 | Relay rings, ladders, telemetry rows, metrics, supervisor (re-arm per app process, relaunch, deep-link wake and return, fingerprint, canary, degradation alarm, tier 4, unknown-send reconciliation, thread recovery), both watchers, installer, first run | Test suite (`test/ops/t_mailroom.sh`, `t_operator.sh`, `t_switch.sh`, `t_install.sh`, `t_bootstrap.sh`) against fakes: a fake peer socket, a fake app tool server, fake rollouts, `lsappinfo`, `open`, `launchctl`; macOS, 2026-11-19 |
 | Codex queued-handoff fence, additive state v2, input/terminal matching and conservative legacy adoption | Synthetic app/CLI/rollout fixtures in `test/ops/t_mailroom.sh`; native receipt compatibility **UNVERIFIED** |
+| 2.1 AGY routing, queue/receipt, FIFO and failure guards | Candidate source and synthetic fixtures; real installed host route, all cross-client pairs, crash/recovery, owner wake and second-adopter acceptance **OPEN** |
+| AGY App-native helper primitives | Bounded maintainer create/send/file-result observations, 2026-11-30; not proof of arbitrary busy delivery, no-prompt operation or installed Mailroom handling |
 | Live restart recovery, `SendMessage` to a cold session, deep-link wake, Codex queue on a real turn-complete event, thread recovery on a real thread | **Unverified**: the live acceptance tests in [docs/operations/testing.md](testing.md#mailroom-live-acceptance) |
 | Linux | No push watch (kqueue is macOS); the relay timer runs every minute. **Untested** |

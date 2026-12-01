@@ -73,15 +73,19 @@ PROJ = os.path.join(CONF, "projects")
 
 # -I omits the script directory from sys.path. Load only this installed
 # sibling module by its explicit path, never an environment search path.
-_adapter_spec = importlib.util.spec_from_file_location(
-    "mailroom_client_adapter", os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                          "lib", "mailroom_client_adapter.py"))
-_adapter = importlib.util.module_from_spec(_adapter_spec)
-_adapter_spec.loader.exec_module(_adapter)
-Miss = _adapter.Miss
-_client = _adapter.ClaudeClientAdapter(SESS, PROJ)
-resolve, transcript, send, receipt = _client.resolve, _client.transcript, _client.send, _client.receipt
-load_json, alive = _adapter.load_json, _adapter.alive
+try:
+    _adapter_spec = importlib.util.spec_from_file_location(
+        "mailroom_client_adapter", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                              "lib", "mailroom_client_adapter.py"))
+    _adapter = importlib.util.module_from_spec(_adapter_spec)
+    _adapter_spec.loader.exec_module(_adapter)
+    Miss = _adapter.Miss
+    _client = _adapter.ClaudeClientAdapter(SESS, PROJ)
+    resolve, transcript, send, receipt = _client.resolve, _client.transcript, _client.send, _client.receipt
+    load_json, alive = _adapter.load_json, _adapter.alive
+except Exception as exc:
+    print("mailroom-wait: preflight failed: adapter: " + type(exc).__name__, file=sys.stderr)
+    sys.exit(3 if sys.argv[1:2] == ["--receipt"] else 2)
 
 
 def iso():

@@ -79,8 +79,9 @@ same-family moves. With no incoming-family headless driver, use the existing
 `lease.sh audit-brief` → incoming session's committed report → `audit-done`
 procedure; a missing/unknown family never counts as a same-family success.
 
-Grants-enabled AGY switches, lease acquire/takeover and active dispatch refuse
-unsupported native approval-policy parity using the same configured grants file.
+Grants-enabled AGY switches, registry session assignments (operators, Oracle and
+bridges), lease acquire/takeover and active dispatch refuse unsupported native
+approval-policy parity using the same configured grants file.
 Model evidence cannot clear that gate. Closure/status remain available. No AGY
 renderer, policy installation or grants bypass is provided.
 

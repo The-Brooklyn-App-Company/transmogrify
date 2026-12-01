@@ -54,7 +54,14 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
-const { CodexClientAdapter } = require('./lib/mailroom-client-adapter.cjs');
+let CodexClientAdapter;
+try {
+  ({ CodexClientAdapter } = require('./lib/mailroom-client-adapter.cjs'));
+  if (typeof CodexClientAdapter !== 'function') throw new Error('missing adapter export');
+} catch (e) {
+  process.stderr.write(`preflight failed: adapter: ${e instanceof Error ? e.name : 'Error'}\n`);
+  process.exit(2);
+}
 
 const ms = (name, dflt) => {
   const v = Number(process.env[name]);

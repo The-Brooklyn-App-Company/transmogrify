@@ -560,12 +560,38 @@ test_receipt_reads_recorded_client_streams() {
   _fx=$TESTS_DIR/fixtures
   "$AO_TEST_SHELL" -c '
     AO_SCRIPTS=$1; . "$AO_SCRIPTS/lib/core.sh"; . "$AO_SCRIPTS/lib/vendor-claude.sh"
-    echo "ok=$(_vendor_claude_receipt "$2/claude-sendmessage-ok.jsonl" "Example Oracle" "$2/claude-sendmessage.msg")"
-    echo "bad=$(_vendor_claude_receipt "$2/claude-sendmessage-unknown.jsonl" "Nobody Here" "$2/claude-sendmessage.msg")"
+    echo "ok=$(client_claude_receipt "$2/claude-sendmessage-ok.jsonl" "Example Oracle" "$2/claude-sendmessage.msg")"
+    echo "bad=$(client_claude_receipt "$2/claude-sendmessage-unknown.jsonl" "Nobody Here" "$2/claude-sendmessage.msg")"
   ' sh "$SCRIPTS" "$_fx" >"$T/out" 2>"$T/err"
   assert_has "$T/out" "ok=ok"
   assert_lacks "$T/out" "bad=ok"
   assert_has "$T/out" "bad=SendMessage"
+}
+
+test_transport_import_failures_preserve_unknown_receipts() {
+  mkdir -p "$T/broken/lib"
+  cp "$SCRIPTS/mailroom-wait.py" "$T/broken/mailroom-wait.py"
+  cp "$SCRIPTS/mailroom-codex-watcher.cjs" "$T/broken/mailroom-codex-watcher.cjs"
+  : >"$T/transcript"
+  for _mode in missing broken; do
+    if [ "$_mode" = broken ]; then
+      printf 'raise RuntimeError("fixture adapter failure")\n' >"$T/broken/lib/mailroom_client_adapter.py"
+      printf 'throw new Error("fixture adapter failure");\n' >"$T/broken/lib/mailroom-client-adapter.cjs"
+    fi
+    /usr/bin/python3 -I "$T/broken/mailroom-wait.py" --receipt "$T/transcript" example-ring.md >"$T/out" 2>"$T/err"
+    rc=$?
+    assert_rc 3
+    assert_has "$T/err" "preflight failed: adapter:"
+    /usr/bin/python3 -I "$T/broken/mailroom-wait.py" --fingerprint >"$T/out" 2>"$T/err"
+    rc=$?
+    assert_rc 2
+    if command -v node >/dev/null 2>&1; then
+      node "$T/broken/mailroom-codex-watcher.cjs" >"$T/out" 2>"$T/err"
+      rc=$?
+      assert_rc 2
+      assert_has "$T/err" "preflight failed: adapter:"
+    fi
+  done
 }
 
 ao_test_main "$0"

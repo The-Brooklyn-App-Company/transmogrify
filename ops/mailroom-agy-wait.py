@@ -3,12 +3,14 @@
 
 Watches one bound project mailbox (inbox/ and mailbox root) using kernel kqueue
 on macOS (bounded poll fallback where kqueue is unavailable). Emits one startup
-JSON line and exits with one wake event JSON line on:
-  - pending_inbox: regular non-hidden inbox/*.md lacking an exact same-basename outbox file
-  - stop:          <mailbox>/STOP present
-  - budget_*:      <mailbox>/budget.json missing/unreadable/expired/over-spend/warning (when enabled)
+JSON line and exits with one wake event JSON line. Guards (STOP, hard expiry,
+budget expiry / nonzero spend / hard limit) are checked BEFORE pending input
+and RE-CHECKED after the settle window before emitting pending_inbox:
+  - stop:           <mailbox>/STOP present
   - waiter_expired: --max-seconds reached
-  - terminated:    SIGTERM/SIGINT
+  - budget_*:       <mailbox>/budget.json missing/unreadable/expired/nonzero-spend/hard-limit (when enabled)
+  - pending_inbox:  regular non-hidden inbox/*.md lacking an exact same-basename outbox file
+  - terminated:     SIGTERM/SIGINT
 
 Zero model turns while empty; no daemon, cron, or extra watchers.
 """
@@ -41,10 +43,10 @@ def _check_budget(budget_file, now):
         data = json.loads(budget_file.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return True, "budget_invalid", None
-        if data.get("new_spend", 0) != 0:
+        if data.get("new_spend", 0) != 0 or data.get("paid_overage", 0) != 0:
             return True, "budget_nonzero_spend", data.get("valid_until")
-        if data.get("quota_warning"):
-            return True, "budget_quota_warning", data.get("valid_until")
+        if data.get("provider_hard_limit_reached"):
+            return True, "budget_provider_hard_limit", data.get("valid_until")
         vu_raw = data.get("valid_until")
         if not isinstance(vu_raw, str) or not vu_raw.strip():
             return True, "budget_missing_expiry", None
@@ -54,6 +56,18 @@ def _check_budget(budget_file, now):
         return (now >= vu), ("budget_expired" if now >= vu else None), vu.isoformat()
     except (OSError, ValueError, UnicodeError, TypeError) as err:
         return True, "budget_unreadable:" + type(err).__name__, None
+
+
+def _check_guards(stop_file, budget_file, hard_expiry, now):
+    """Evaluate STOP, hard expiry, and budget guards before allowing a work wake."""
+    if stop_file.exists():
+        return {"event": "stop", "seen": now.isoformat(), "pid": os.getpid()}, None
+    if hard_expiry is not None and now >= hard_expiry:
+        return {"event": "waiter_expired", "seen": now.isoformat(), "pid": os.getpid()}, None
+    expired, reason, vu = _check_budget(budget_file, now)
+    if expired:
+        return {"event": reason, "valid_until": vu, "seen": now.isoformat(), "pid": os.getpid()}, vu
+    return None, vu
 
 
 def _pending_files(inbox, outbox, ignore):
@@ -156,14 +170,19 @@ def main():
     try:
         while True:
             now = _now()
-            if stop_file.exists():
-                _emit({"event": "stop", "seen": now.isoformat(), "pid": os.getpid()})
+            guard_ev, vu = _check_guards(stop_file, budget_file, hard_expiry, now)
+            if guard_ev is not None:
+                _emit(guard_ev)
                 return 0
             pending = _pending_files(inbox, outbox, ignore)
             if pending:
                 detected = now.isoformat()
                 if settle_sec > 0:
                     time.sleep(settle_sec)
+                guard_after, _ = _check_guards(stop_file, budget_file, hard_expiry, _now())
+                if guard_after is not None:
+                    _emit(guard_after)
+                    return 0
                 pending = _pending_files(inbox, outbox, ignore)
                 if pending:
                     _emit({
@@ -174,13 +193,6 @@ def main():
                         "pid": os.getpid(),
                     })
                     return 0
-            if hard_expiry is not None and now >= hard_expiry:
-                _emit({"event": "waiter_expired", "seen": now.isoformat(), "pid": os.getpid()})
-                return 0
-            expired, reason, vu = _check_budget(budget_file, now)
-            if expired:
-                _emit({"event": reason, "valid_until": vu, "seen": now.isoformat(), "pid": os.getpid()})
-                return 0
             rem = 5.0 if use_kqueue else 0.5
             if hard_expiry is not None:
                 rem = min(rem, max(0.05, (hard_expiry - now).total_seconds()))

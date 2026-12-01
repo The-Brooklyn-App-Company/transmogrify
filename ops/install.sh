@@ -489,10 +489,12 @@ inst_sync_row() {
     # The Oracle home has none from install.sh oracle; the lease layer and
     # the drift check read the session names from it.
     v_client=$OP_PROVIDER
-    ao_is_family "$v_client" || v_client=$v_sync
+    case $v_client in claude | codex | agy) ;; *) v_client=$v_sync ;; esac
     inst_render "$TPL/home/operator.conf" "$_conf"
     v_client=$v_sync
-    [ "$OP_PROVIDER" = "$v_sync" ] || ! ao_is_family "$OP_PROVIDER" || inst_append "$_conf" "session.$v_sync=$v_name"
+    if [ "$OP_PROVIDER" != "$v_sync" ]; then
+      case $OP_PROVIDER in claude | codex | agy) inst_append "$_conf" "session.$v_sync=$v_name" ;; esac
+    fi
   else
     _have=$(ao_conf_get "$_rh" "session.$v_sync") || _have=
     if [ -n "$_have" ]; then

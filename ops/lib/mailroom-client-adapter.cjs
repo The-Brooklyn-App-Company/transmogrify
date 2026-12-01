@@ -4,10 +4,7 @@
 // original form; transport acceptance never proves recipient completion.
 const { spawn } = require('node:child_process');
 const readline = require('node:readline');
-const CAPABILITIES = Object.freeze({nativeSend: true, status: true, queue: false,
-  create: false, list: false, history: false, interrupt: false});
 const BUSY = /progress|running|active|started|pending/i;
-class Unknown extends Error {}
 
 class CodexClientAdapter {
   constructor({serverPath, callerThread, timeoutMs, diagnostic = () => {}}) {
@@ -32,7 +29,6 @@ class CodexClientAdapter {
     this.child.on('exit', () => this.lost(new Error('app tools server exited (app pipe closed?)')));
     this.child.stdin.on('error', (e) => this.lost(e));
   }
-  get capabilities() { return CAPABILITIES; }
   lost(err) {
     if (this.closed) return;
     this.closed = true;
@@ -46,7 +42,7 @@ class CodexClientAdapter {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Unknown(`${method} timed out; outcome unknown`));
+        reject(new Error(`${method} timed out; outcome unknown`));
       }, this.timeoutMs);
       this.pending.set(id, { resolve, reject, timer });
       this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
@@ -94,4 +90,4 @@ class CodexClientAdapter {
   }
 }
 
-module.exports = { CodexClientAdapter, Unknown };
+module.exports = { CodexClientAdapter };

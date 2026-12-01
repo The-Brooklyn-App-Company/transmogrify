@@ -316,4 +316,63 @@ test_family_owner_model_choice_requires_family_and_new_session() {
   assert_file "$T/state/routine/alpha"
 }
 
+test_r1_old_conversation_cannot_mark_changed_family_readback() {
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque-old\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  sed "s/sid-alpha$/conversation-old${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy conversation-old claude opaque-old high\ndone_model-readback=1 owner evidence: old exact tuple\n' >"$T/state/routine/done/alpha.fixture"
+  run operator.sh model alpha --client agy --family gemini --model opaque-new --effort high --words "choose the new family in a new conversation"
+  assert_rc 1
+  cp "$T/state/routine/alpha" "$T/routine-before"
+  run operator.sh mark alpha model-readback --evidence "ACK from the old conversation"
+  assert_rc 5
+  assert_has "$T/err" "family change requires model evidence from a new conversation"
+  cmp -s "$T/routine-before" "$T/state/routine/alpha" || _fail "refused old conversation wrote new model evidence"
+  "$AO_TEST_SHELL" -c 'AO_SCRIPTS=$1; . "$1/lib/core.sh"; . "$1/lib/registry.sh"; ao_load; ao_operator_resolve alpha Alpha "$2" conversation-old agy; printf "%s\n" "$OP_FAMILY"' sh "$SCRIPTS" "$T/proj/alpha" >"$T/resolved"
+  assert_lacks "$T/resolved" gemini
+  run lease.sh --home "$T/proj/alpha" acquire --provider agy --session Alpha --session-id conversation-old
+  assert_rc 5
+  assert_no_file "$T/proj/alpha/.operator/lease"
+}
+
+r1_bind_home() {
+  mkdir -p "$1/mailbox/inbox" "$1/mailbox/outbox"
+  printf 'key=%s\nagy.project=fixture-project\nfamily.agy=gemini\nmodel.agy=opaque\neffort.agy=high\n' "$2" >"$1/operator.conf"
+}
+
+test_r1_session_grants_gate_covers_pending_oracle_and_bridge() {
+  r1_bind_home "$T/proj/alpha" alpha
+  r1_bind_home "$T/home" oracle
+  r1_bind_home "$T/proj/beta" mailroom-agy
+  printf 'mailroom-agy\tMailroom\t%s\tpending\tagy\n' "$T/proj/beta" >>"$T/home/operators/REGISTRY.tsv"
+  profile_set grants_file "$T/configured-grants.md"
+  printf '# configured owner grants\n' >"$T/configured-grants.md"
+  mkdir -p "$T/state/routine/done"
+  for tuple in 'alpha pending' 'alpha -' 'oracle pending' 'mailroom-agy pending'; do
+    # shellcheck disable=SC2086 # fixed synthetic key/session fields
+    set -- $tuple
+    key=$1 old=$2
+    awk -F'\t' -v OFS='\t' -v k="$key" -v s="$old" '$1 == k { $4 = s } { print }' "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+    cp "$T/home/operators/REGISTRY.tsv" "$T/registry-before"
+    printf 'done_model-readback_context=agy conversation-%s gemini opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' "$key" >"$T/state/routine/done/$key.fixture"
+    run operator.sh session "$key" "conversation-$key" --client agy
+    assert_rc 5
+    assert_has "$T/err" "Antigravity approval-policy verification is unavailable"
+    cmp -s "$T/registry-before" "$T/home/operators/REGISTRY.tsv" || _fail "grants refusal changed $key registry row"
+  done
+}
+
+test_r1_grants_free_initial_sessions_remain_allowed() {
+  r1_bind_home "$T/proj/alpha" alpha
+  r1_bind_home "$T/home" oracle
+  r1_bind_home "$T/proj/beta" mailroom-agy
+  printf 'mailroom-agy\tMailroom\t%s\tpending\tagy\n' "$T/proj/beta" >>"$T/home/operators/REGISTRY.tsv"
+  for key in alpha oracle mailroom-agy; do
+    awk -F'\t' -v OFS='\t' -v k="$key" '$1 == k { $4 = "pending" } { print }' "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+    run operator.sh session "$key" "conversation-$key" --client agy
+    assert_rc 0
+    assert_has "$T/home/operators/REGISTRY.tsv" "conversation-$key${TAB}agy"
+  done
+}
+
 ao_test_main "$0"

@@ -611,4 +611,19 @@ test_agy_creation_and_sync_are_additive_and_explicit() {
   assert_no_file "$T/ops/mailroom-agy"
 }
 
+test_r1_agy_sync_missing_conf_and_drift_use_client_identity() {
+  oracle_home
+  home=$T/ops/studio
+  mkdir -p "$home"
+  printf 'studio\tStudio\t%s\tpending\tagy\n' "$home" >>"$T/ops/oracle/operators/REGISTRY.tsv"
+  run install.sh sync codex
+  assert_rc 0
+  assert_has "$home/operator.conf" "session.agy=Studio"
+  assert_has "$home/operator.conf" "session.codex=Studio"
+  sed '/^session.agy=/d' "$home/operator.conf" >"$T/conf" && mv "$T/conf" "$home/operator.conf"
+  run status.sh --drift
+  assert_rc 1
+  assert_has "$T/out" "studio: client: no session name for agy"
+}
+
 ao_test_main "$0"

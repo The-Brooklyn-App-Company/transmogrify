@@ -341,18 +341,61 @@ test_family_gemini_uses_different_configured_reviewer_and_unknown_waits() {
   assert_has "$T/out" "reviewer_claude (cross)"
   sed 's/family.agy=gemini/family.agy=agy/' "$T/proj/alpha/operator.conf" >"$T/conf" && mv "$T/conf" "$T/proj/alpha/operator.conf"
   FAKE_MODE=nothing run cross-review.sh --key alpha --dry-run
-  assert_has "$T/out" "no reviewer role configured"
+  assert_has "$T/out" "reviewer (single-model)"
   assert_lacks "$T/out" "(cross)"
 }
 
 test_family_reviewer_label_cannot_claim_wrong_family() {
-  both_families
   friday
+  profile_set reviewer_codex_model strong-codex
   profile_set reviewer_codex_client claude
-  profile_set reviewer_client claude
+  profile_set reviewer_client codex
+  set_client alpha codex
   run cross-review.sh --key alpha --dry-run
   assert_has "$T/out" "(same-family)"
   assert_lacks "$T/out" "(cross)"
+}
+
+test_r1_fixed_reviewer_suffix_matches_actual_executing_client() {
+  unset CLAUDE_CODE_OAUTH_TOKEN
+  friday
+  profile_set cross_review_per_run 10
+  profile_set reviewer_codex_model fixed-codex
+  profile_set reviewer_codex_client claude
+  set_client alpha codex
+  FAKE_OUTPUT='P2 - fixture - inspect - record' run cross-review.sh --key alpha
+  assert_rc 0
+  assert_has "$FAKE_LOG" "== codex"
+  assert_eq "$(calls claude)" 0 "the suffix pins the actual client"
+  assert_has "$(ls "$T/home/inbox/alpha"/*cross-weekly.md)" "reviewer_codex (same-family)"
+  assert_lacks "$(ls "$T/home/inbox/alpha"/*cross-weekly.md)" "(cross)"
+}
+
+test_r1_generic_custom_weekly_diagnostics_do_not_claim_family() {
+  unset CLAUDE_CODE_OAUTH_TOKEN
+  friday
+  profile_set cross_review_per_run 10
+  profile_set reviewer_client custom
+  profile_set reviewer_cmd "$T/bin/agent"
+  profile_set reviewer_model custom-fixture
+  profile_set review_family legacy-diagnostic
+  FAKE_OUTPUT='P2 - notes - fixture - inspect' run cross-review.sh --key alpha
+  assert_rc 0
+  assert_eq "$(calls agent)" 1 "configured custom weekly reviewer executed"
+  assert_has "$(ls "$T/home/inbox/alpha"/*cross-weekly.md)" "reviewer (legacy-diagnostic)"
+  # Unknown implementer family still gets a diagnostic, never a switch report
+  # or a cross/incoming label requested through the legacy profile string.
+  set_client beta agy
+  mkdir -p "$T/state/audit"
+  printf 'provider=codex\nfrom=claude\nto=codex\nchange=1\nsince=2026-11-19T00:00:00Z\n' >"$T/state/audit/beta"
+  cp "$T/state/audit/beta" "$T/audit-before"
+  profile_set review_family cross
+  FAKE_OUTPUT='P2 - notes - unknown family fixture - inspect' run cross-review.sh --key beta
+  assert_rc 0
+  assert_eq "$(calls agent)" 2 "unknown family diagnostic executed"
+  assert_has "$(ls "$T/home/inbox/beta"/*cross-weekly.md)" "reviewer (single-model)"
+  assert_no_file "$T/proj/beta/audits"
+  cmp -s "$T/audit-before" "$T/state/audit/beta" || _fail "diagnostic cleared or replaced the pending audit"
 }
 
 ao_test_main "$0"

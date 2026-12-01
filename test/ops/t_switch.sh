@@ -231,4 +231,103 @@ test_agy_switch_never_infers_model_family_or_grants_parity() {
   assert_no_file "$T/state/switch/beta"
 }
 
+test_family_switch_matrix_separates_client_and_family() {
+  # Every case has a clean existing registry/audit state; model identities are
+  # deliberately opaque and cannot determine their family.
+  for tuple in 'claude claude same' 'codex codex same' 'claude gemini cross' 'codex gemini cross'; do
+    # shellcheck disable=SC2086 # fixed synthetic tuple fields
+    set -- $tuple
+    old=$1 incoming=$2 expected=$3
+    printf 'key=alpha\nfamily.agy=%s\nmodel.agy=opaque-model\neffort.agy=high\n' "$incoming" >"$T/proj/alpha/operator.conf"
+    printf 'oracle\tOracle\t%s\tsid-oracle\tclaude\nalpha\tAlpha Op\t%s\tsid-alpha\t%s\n' "$T/home" "$T/proj/alpha" "$old" >"$T/home/operators/REGISTRY.tsv"
+    rm -f "$T/state/switch/alpha" "$T/state/audit/alpha" "$T/state/audit/alpha.done"
+    run switch.sh switch alpha --to agy --session conversation-new
+    assert_rc 0
+    run switch.sh mark alpha handoff --cold "synthetic outgoing unavailable"
+    run switch.sh mark alpha models --evidence "owner observed opaque-model high family $incoming in conversation-new"
+    assert_rc 0
+    run switch.sh verify alpha
+    assert_rc 1
+    assert_has "$T/out" "PASS  family"
+    assert_has "$T/out" "registry updated: agy conversation-new"
+    if [ "$expected" = same ]; then
+      assert_has "$T/out" "same model family: no new audit"
+      assert_no_file "$T/state/audit/alpha"
+    else
+      assert_has "$T/state/audit/alpha" "from=$old"
+      assert_has "$T/state/audit/alpha" "to=gemini"
+      assert_has "$T/out" "WAIT  switch-in"
+    fi
+  done
+}
+
+test_family_switch_stale_context_and_pending_audit_stay_blocked() {
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  run switch.sh switch alpha --to agy --session conversation-new
+  run switch.sh mark alpha handoff --cold "old session gone"
+  run switch.sh mark alpha models --evidence "owner observed exact model family and session"
+  sed 's/family.agy=claude/family.agy=gemini/' "$T/proj/alpha/operator.conf" >"$T/conf" && mv "$T/conf" "$T/proj/alpha/operator.conf"
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "missing or stale"
+  assert_has "$T/out" "WAIT  routing"
+  run switch.sh mark alpha models --evidence "ACK"
+  assert_rc 5
+  assert_has "$T/err" "context changed since switch opened"
+  # A completed model mark does not remove the independent grants refusal.
+  printf '# real configured grants\n' >"$T/home/operators/GRANTS.md"
+  run switch.sh verify alpha
+  assert_has "$T/out" "Antigravity approval-policy verification is unavailable"
+}
+
+test_family_reverse_switches_and_same_agy_family_change() {
+  mkdir -p "$T/state/routine/done"
+  for tuple in 'claude claude same' 'codex codex same' 'gemini claude cross' 'gemini codex cross'; do
+    # shellcheck disable=SC2086 # fixed synthetic tuple fields
+    set -- $tuple
+    outgoing=$1 target=$2 expected=$3
+    printf 'key=alpha\nfamily.agy=%s\nmodel.agy=opaque\neffort.agy=high\n' "$outgoing" >"$T/proj/alpha/operator.conf"
+    printf 'oracle\tOracle\t%s\tsid-oracle\tclaude\nalpha\tAlpha Op\t%s\tconversation-old\tagy\n' "$T/home" "$T/proj/alpha" >"$T/home/operators/REGISTRY.tsv"
+    printf 'done_model-readback_context=agy conversation-old %s opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' "$outgoing" >"$T/state/routine/done/alpha.fixture"
+    rm -f "$T/state/switch/alpha" "$T/state/audit/alpha" "$T/state/audit/alpha.done"
+    run switch.sh switch alpha --to "$target" --session session-new
+    assert_rc 0
+    run switch.sh mark alpha handoff --cold "fixture outgoing gone"
+    run switch.sh verify alpha
+    assert_has "$T/out" "registry updated: $target session-new"
+    if [ "$expected" = same ]; then assert_no_file "$T/state/audit/alpha"
+    else assert_has "$T/state/audit/alpha" "from=gemini"; assert_has "$T/state/audit/alpha" "to=$target"; fi
+  done
+  # Same client, different family still takes the existing new-session audit.
+  rm -f "$T/state/switch/alpha" "$T/state/audit/alpha" "$T/state/audit/alpha.done"
+  printf 'alpha\tAlpha Op\t%s\tconversation-old\tagy\n' "$T/proj/alpha" >"$T/home/operators/REGISTRY.tsv"
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  printf 'done_model-readback_context=agy conversation-old claude opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/alpha.fixture"
+  run operator.sh model alpha --client agy --family gemini --model opaque-new --effort high --words "choose a different family in a new conversation"
+  assert_rc 1
+  run switch.sh switch alpha --to agy --session conversation-new
+  assert_rc 0
+  assert_has "$T/state/switch/alpha" "from_context=agy conversation-old claude opaque high"
+  run switch.sh mark alpha handoff --cold "old conversation stopped"
+  run switch.sh mark alpha models --evidence "owner observed gemini opaque-new high in conversation-new"
+  run switch.sh verify alpha
+  assert_has "$T/state/audit/alpha" "from=claude"
+  assert_has "$T/state/audit/alpha" "to=gemini"
+  assert_has "$T/out" "WAIT  switch-in"
+}
+
+test_family_same_family_switch_preserves_existing_pending_audit() {
+  mkdir -p "$T/state/audit"
+  printf 'provider=claude\nfrom=codex\nto=claude\nchange=7\nsince=2026-11-19T00:00:00Z\n' >"$T/state/audit/alpha"
+  cp "$T/state/audit/alpha" "$T/audit-before"
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  run switch.sh switch alpha --to agy --session conversation-new
+  run switch.sh mark alpha handoff --cold "old conversation unavailable"
+  run switch.sh mark alpha models --evidence "owner observed claude opaque high in conversation-new"
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "WAIT  switch-in"
+  cmp -s "$T/audit-before" "$T/state/audit/alpha" || _fail "same-family move replaced pending audit"
+}
+
 ao_test_main "$0"

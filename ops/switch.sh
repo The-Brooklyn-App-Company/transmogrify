@@ -82,7 +82,9 @@ refuse() {
 # registry (lease and audit included); fails when KEY has no row.
 _sw_row_cb() {
   [ "$OP_KEY" = "$_sw_want" ] || return 0
-  R_FOUND=1 R_NAME=$OP_NAME R_DIR=$OP_DIR R_SID=$OP_SID R_CLIENT=$OP_CLIENT R_AUDIT=${OP_AUDIT:--}
+  R_FOUND=1 R_NAME=$OP_NAME R_DIR=$OP_DIR R_SID=$OP_SID R_CLIENT=$OP_CLIENT R_AUDIT=${OP_AUDIT:--} R_FAMILY=$OP_FAMILY R_LEASE=$OP_LEASE R_AUDIT_FROM=$OP_AUDIT_FROM
+  R_MODEL=$(ao_model_value "$OP_DIR" "model.$OP_CLIENT") R_EFFORT=$(ao_model_value "$OP_DIR" "effort.$OP_CLIENT")
+  if [ "$OP_LEASE" = held ] && [ "$OP_CLIENT" = agy ]; then R_MODEL=$L_model R_EFFORT=$L_effort; fi
 }
 sw_row() {
   _sw_want=$1 R_FOUND='' R_NAME='' R_DIR='' R_SID='' R_CLIENT='' R_AUDIT=-
@@ -124,7 +126,6 @@ sw_grants_gate() {
 
 # Clients are routing identities; Antigravity does not identify a model family.
 sw_client() { case $1 in claude | codex | agy) return 0 ;; esac; return 1; }
-sw_family() { case $1 in claude | codex) return 0 ;; esac; return 1; }
 
 # ---------------------------------------------------------------- switch
 
@@ -155,10 +156,24 @@ sw_switch() {
   [ -z "$_other" ] || refuse "session $_sid already leads '$_other': one session per operator"
   _st=$(sw_state "$_key")
   [ ! -f "$_st" ] || refuse "a switch of $_key is open since $(ao_utc "$(st_get "$_st" started)"); finish it with switch.sh verify $_key, or remove $_st"
+  _from_family=$R_FAMILY
+  _to_family=$(ao_client_family "$R_DIR" "$_to") || _to_family=unknown
+  # The owner model command retains the old exact registry identity while a
+  # desired same-client family change waits for its ordinary new-session switch.
+  if [ "$_from_family" = unknown ] && [ "$R_CLIENT" = agy ]; then
+    _mr=$AO_STATE/routine/$_key
+    if [ "$(st_get "$_mr" from_sid)" = "$R_SID" ] && ao_is_family "$(st_get "$_mr" from_family)"; then
+      _from_family=$(st_get "$_mr" from_family)
+      R_MODEL=$(st_get "$_mr" from_model) R_EFFORT=$(st_get "$_mr" from_effort)
+    fi
+  fi
+  _to_context=$(ao_model_context "$R_DIR" "$_to" "$_sid") || _to_context=''
+  [ -z "$_to_context" ] || _to_family=$(printf '%s\n' "$_to_context" | cut -d ' ' -f 3)
   _tok=$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')
   {
     printf 'from_client=%s\nfrom_sid=%s\nto_client=%s\nto_sid=%s\nname=%s\n' "$R_CLIENT" "$R_SID" "$_to" "$_sid" "${_name:-$R_NAME}"
     printf 'started=%s\ntoken=%s\n' "$AO_T_EPOCH" "$_tok"
+    printf 'from_family=%s\nto_family=%s\nto_context=%s\nfrom_context=%s %s %s %s %s\n' "$_from_family" "$_to_family" "$_to_context" "$R_CLIENT" "$R_SID" "$_from_family" "${R_MODEL:--}" "${R_EFFORT:--}"
   } | ao_write_atomic "$_st" || ao_die "$AO_E_FAIL" "cannot write $_st"
   # shellcheck disable=SC2016 # backticks are Markdown in the note
   printf 'Operator switch (the Oracle, by switch.sh; automated, not from the human): %s moves from %s to %s.\nBefore anything else: write a warm HANDOFF.md in your home (in flight, next steps, open asks; `lease.sh note` prints a template), commit it, and take no new work for this operator. The incoming session takes over from your HANDOFF.md.\n' \
@@ -203,13 +218,27 @@ sw_verify() {
   if sw_grants_gate "$_key" "$_tc"; then sw_say PASS approvals "$_gate"
   elif [ "$_tc" = agy ]; then sw_say TODO approvals "$_gate; preserve the current route until the owner verifies its approval policy"
   else sw_say TODO approvals "$_gate (grants.sh render-$_tc, then verify again)"; fi
-  # An AGY client is not a model-family proof. The existing family/audit
-  # contract must resolve it before routing; never fall through to Claude.
-  if [ "$_fc" = agy ] || [ "$_tc" = agy ]; then
-    sw_say WAIT family "Antigravity model family and cross-family audit are not resolved; owner must verify the selected model before routing"
+  _ff=$(st_get "$_st" from_family) _tf=$(st_get "$_st" to_family)
+  if [ -z "$_ff" ]; then case $_fc in claude | codex) _ff=$_fc ;; *) _ff=unknown ;; esac; fi
+  if [ -z "$_tf" ]; then case $_tc in claude | codex) _tf=$_tc ;; *) _tf=unknown ;; esac; fi
+  if ! ao_is_family "$_ff" || ! ao_is_family "$_tf"; then
+    sw_say WAIT family "unknown outgoing/incoming family; explicit owner evidence is required"
+  elif [ "$_tc" = agy ]; then
+    _ctx=$(ao_model_context "$R_DIR" agy "$_ts") || _ctx=''
+    if [ -z "$_ctx" ] || [ "$_ctx" != "$(st_get "$_st" to_context)" ] ||
+      [ "$_ctx" != "$(st_get "$_st" done_models_context)" ] || ! sw_marked models; then
+      sw_say WAIT family "exact incoming session/family/model/effort owner evidence missing or stale"
+    else sw_say PASS family "owner-confirmed $_tf; native model API readback remains unavailable"; fi
+  fi
+  if { [ "$_fc" = agy ] || [ "$_tc" = agy ]; } && [ "$R_LEASE" = held ] &&
+    { [ "$R_CLIENT" != "$_tc" ] || [ "$R_SID" != "$_ts" ]; }; then
+    sw_say WAIT holder "the outgoing lease still owns routing; finish the ordinary lease handoff before this switch"
   fi
   # routing
   if [ "$R_CLIENT" = "$_tc" ] && [ "$R_SID" = "$_ts" ]; then
+    if { [ "$_fc" = agy ] || [ "$_tc" = agy ]; } && [ "$R_LEASE" = held ] && [ "$_left" -eq 0 ]; then
+      sw_registry_set "$_key" "$_tc" "$_ts" "$_nm" || ao_die "$AO_E_FAIL" "cannot update $AO_REGISTRY"
+    fi
     sw_say PASS routing "registry: $_tc $_ts"
   elif [ "$_left" -eq 0 ] && _dup=$(awk -F'\t' -v k="$_key" -v s="$_ts" '$1 !~ /^#/ && $1 != k && $4 == s { print $1; exit }' "$AO_REGISTRY") && [ -n "$_dup" ]; then
     sw_say TODO routing "session $_ts now leads '$_dup': one session per operator; fix the registry or switch to another session"
@@ -219,8 +248,10 @@ sw_verify() {
     # audit is pending at once instead of the new client becoming the
     # baseline (K-22).
     ao_audit_read "$_key"
-    if [ $? -eq 1 ] && sw_family "$_fc" && sw_family "$_tc" && [ "$_fc" != "$_tc" ]; then
-      A_provider=$_tc A_from=$_fc A_to=$_tc A_change=1 A_since=$(ao_utc "$AO_T_EPOCH")
+    _ar=$?
+    if [ "$_ar" -eq 2 ]; then ao_die "$AO_E_FAIL" "existing audit record is invalid; preserve it for owner reconciliation"; fi
+    if [ "$R_AUDIT_FROM" != lease ] && [ "$_ff" != "$_tf" ] && { [ "$_ar" -eq 1 ] || [ -z "$A_change" ] || [ "$A_change" = "$A_done" ]; }; then
+      A_provider=$_tf A_from=$_ff A_to=$_tf A_change=$((${A_change:-0} + 1)) A_since=$(ao_utc "$AO_T_EPOCH")
       _ao_audit_put "$(ao_audit_file "$_key")" || ao_die "$AO_E_FAIL" "cannot record the switch-in audit for $_key"
     fi
     sw_registry_set "$_key" "$_tc" "$_ts" "$_nm" || ao_die "$AO_E_FAIL" "cannot update $AO_REGISTRY"
@@ -264,11 +295,11 @@ sw_verify() {
     esac
     sw_say TODO "$_m" "$_do, then: switch.sh mark $_key $_m --evidence '<the app's readback, or gap: ...>'"
   done
-  # switch-in
-  if [ "$_fc" = agy ] || [ "$_tc" = agy ]; then sw_say WAIT switch-in "Antigravity client alone cannot establish a model family or satisfy cross-family review; preserve any pending audit"
-  elif [ "$_fc" = "$_tc" ] || ! sw_family "$_fc"; then sw_say PASS switch-in "same model family: no audit"
+  # An existing pending/invalid audit always wins over a same-family move.
+  if [ "$R_AUDIT" = pending ] || [ "$R_AUDIT" = invalid ]; then sw_say WAIT switch-in "audit $R_AUDIT: cross-review.sh or the incoming session writes it; record the committed report with lease.sh audit-done"
+  elif ao_is_family "$_ff" && ao_is_family "$_tf" && [ "$_ff" = "$_tf" ]; then sw_say PASS switch-in "same model family: no new audit"
   elif [ "$R_AUDIT" = "done" ]; then sw_say PASS switch-in "audit recorded"
-  else sw_say WAIT switch-in "audit $R_AUDIT: cross-review.sh writes it, the incoming session records it with lease.sh audit-done"; fi
+  else sw_say WAIT switch-in "unknown or changed family requires the ordinary switch-in audit"; fi
   # ack
   _ack=$(st_get "$_st" ack)
   if [ -n "$_ack" ]; then sw_say PASS ack "$(printf '%s' "$_ack" | cut -d ' ' -f 2-)"
@@ -313,6 +344,12 @@ sw_mark() {
   _st=$(sw_state "$_key")
   [ -f "$_st" ] || ao_die "$AO_E_USAGE" "no open switch for $_key"
   ao_lock registry || ao_die "$AO_E_BUSY" "the registry is being changed by another command; try again"
+  if [ "$_step" = models ] && [ "$(st_get "$_st" to_client)" = agy ]; then
+    _ctx=$(ao_model_context "$R_DIR" agy "$(st_get "$_st" to_sid)") || refuse "explicit family/model/effort and exact incoming session are required"
+    [ "$_ctx" = "$(st_get "$_st" to_context)" ] || refuse "desired model context changed since switch opened; preserve the switch for owner reconciliation"
+    case $_note in *'gap:'*) refuse "a model evidence gap cannot confirm a family" ;; esac
+    st_set "$_st" done_models_context "$_ctx"
+  fi
   st_set "$_st" "done_$_step" "$AO_T_EPOCH $_note"
   echo "marked $_step for $_key"
 }

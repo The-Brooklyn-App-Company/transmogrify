@@ -134,10 +134,34 @@ check_text() {
   ao_text_ok "$2" || ao_die "$AO_E_USAGE" "$1 must be one line with no tab or '|'"
 }
 
+# Same configured grants-file gate as switch.sh: model evidence is not
+# native approval-policy parity. Closure/status verbs remain available.
+agy_grants_gate() {
+  [ "$1" = agy ] || return 0
+  [ -n "${AO_HOME:-}" ] || refuse "Antigravity admission needs the configured Oracle home to verify its existing grants policy"
+  _agf=$(ao_cfg_path grants_file operators/GRANTS.md)
+  if [ -f "$_agf" ]; then
+    refuse "Antigravity approval-policy verification is unavailable; configured grants prohibit AGY admission/effects until native parity is verified"
+  fi
+}
+
 check_provider() {
   ao_is_name "$o_provider" || ao_die "$AO_E_USAGE" "$verb needs --provider (claude, codex, ...)"
   check_text --session "$o_session"
+  agy_grants_gate "$o_provider"
   [ -z "$o_session_id" ] || ao_is_name "$o_session_id" || ao_die "$AO_E_USAGE" "--session-id must be [A-Za-z0-9._-]"
+  o_family=$(ao_client_family "$H_HOME" "$o_provider") || o_family=unknown
+  o_model=$(ao_model_value "$H_HOME" "model.$o_provider") o_effort=$(ao_model_value "$H_HOME" "effort.$o_provider")
+  if [ "$o_provider" = agy ]; then
+    if ! ao_model_evidence "$H_HOME" agy "$o_session_id"; then
+      refuse "Antigravity acquire/takeover requires exact session, explicit family/model/effort and matching owner evidence in the existing routine or switch record"
+    fi
+    # Snapshot the very tuple whose owner evidence matched, never a mixture
+    # of independent desired-config reads around a concurrent owner edit.
+    o_family=$(printf '%s\n' "$_ao_ctx" | cut -d ' ' -f 3)
+    o_model=$(printf '%s\n' "$_ao_ctx" | cut -d ' ' -f 4)
+    o_effort=$(printf '%s\n' "$_ao_ctx" | cut -d ' ' -f 5)
+  fi
 }
 
 # confirm_tty PHRASE  The human types PHRASE on the controlling terminal.
@@ -273,7 +297,7 @@ build_note() {
 # switch_audit OLD_PROVIDER NEW_PROVIDER  Print the audit state for a new
 # holder: pending on a client change; an unfinished audit carries over.
 switch_audit() {
-  if [ "$1" != "$2" ] || [ "$L_audit" = pending ]; then echo pending; else echo -; fi
+  if ! ao_is_family "$1" || ! ao_is_family "$2" || [ "$1" != "$2" ] || [ "$L_audit" = pending ]; then echo pending; else echo -; fi
 }
 
 # audit_pending  Set a_kind (lease or registry), a_header, a_tag and
@@ -283,7 +307,7 @@ switch_audit() {
 audit_pending() {
   if [ -n "$L_PRESENT" ] && [ "$L_audit" = pending ]; then
     a_kind=lease a_header=$(ao_audit_header "$H_KEY") a_tag=lease-$L_generation-$L_epoch
-    a_trans="$L_prev_provider -> $L_provider"
+    a_trans="$(ao_lease_prev_family || echo unknown) -> $(ao_lease_family || echo unknown)"
   elif ao_audit_registry_pending "$H_KEY"; then
     if [ -n "$A_invalid" ]; then
       a_kind=invalid a_header='' a_tag=''
@@ -303,6 +327,8 @@ audit_reminder() {
 }
 
 audit_gate() {
+  agy_grants_gate "$L_provider"
+  [ "$L_provider" != agy ] || ao_lease_family >/dev/null || refuse "Antigravity holder family is unresolved; no new work"
   audit_pending || return 0
   ao_lease_unlock
   [ "$a_kind" != invalid ] || refuse "switch-in audit $a_trans"
@@ -312,12 +338,12 @@ audit_gate() {
 # audit_section KIND  The note's switch-in audit section.
 audit_section() {
   echo '## Switch-in audit'
-  if [ "$1" = cold ] && [ -n "$o_provider" ] && [ "$o_provider" != "$L_provider" ]; then
+  if [ "$1" = cold ] && [ -n "$o_provider" ] && [ "${o_family:-unknown}" != "$(ao_lease_family || echo unknown)" ]; then
     echo "REQUIRED FIRST STEP for the incoming $o_provider session, before any new work: a full adversarial audit of what the $L_provider session left (lease.sh audit-brief), committed, then lease.sh audit-done."
   elif [ "$L_audit" = pending ]; then
     echo "REQUIRED FIRST STEP: the switch-in audit from the previous move is still pending (lease.sh audit-brief)."
   else
-    echo "Required first step if the next holder runs on a different client than $L_provider: lease.sh audit-brief, then audit-done."
+    echo "Required first step if the next holder uses a different model family from $(ao_lease_family || echo unknown): lease.sh audit-brief, then audit-done."
   fi
   echo
 }
@@ -417,6 +443,13 @@ do_audit_done() {
     ao_lease_holder "$o_instance" "$o_epoch" || { ao_lease_unlock; standby; }
   fi
   audit_pending || { ao_lease_unlock; echo "no switch-in audit pending"; return 0; }
+  if [ -n "$L_PRESENT" ] && [ "$L_provider" = agy ] && ! ao_lease_family >/dev/null; then refuse "Antigravity audit family is unresolved; preserve the pending audit"; fi
+  if [ "$a_kind" = registry ] && [ -r "${AO_REGISTRY:-/nonexistent}" ]; then
+    _ac=$(awk -F'\t' -v k="$H_KEY" '$1 == k { print $5; exit }' "$AO_REGISTRY")
+    _as=$(awk -F'\t' -v k="$H_KEY" '$1 == k { print $4; exit }' "$AO_REGISTRY")
+    _ac=${_ac:-$(ao_cfg relay_default claude)}
+    if [ "$_ac" = agy ] && ! ao_model_evidence "$H_HOME" agy "$_as"; then refuse "Antigravity audit requires exact family/model/session owner evidence; preserve the pending audit"; fi
+  fi
   [ "$a_kind" != invalid ] || { ao_lease_unlock; refuse "switch-in audit $a_trans"; }
   # Everything is read from one committed revision, never the working tree.
   _head=$(git -C "$H_HOME" rev-parse -q --verify HEAD 2>/dev/null) || _head=
@@ -508,9 +541,15 @@ do_acquire() {
           refuse "$(ao_lease_describe); this is $o_provider \`$o_session\`"
         } ;;
       released)
+        _old_family=$(ao_lease_family) || _old_family=unknown
+        if [ "$L_provider" = agy ] && [ "$o_provider" = agy ] && [ "$_old_family" != "$o_family" ] && [ "$L_session_id" = "$o_session_id" ]; then refuse "an Antigravity family change requires a new exact session"; fi
         L_epoch=$((L_epoch + 1))
-        L_audit=$(switch_audit "$L_provider" "$o_provider")
-        L_prev_provider=$L_provider ;;
+        _new_audit=$(switch_audit "$_old_family" "$o_family")
+        if [ "$L_audit" != pending ]; then
+          L_prev_provider=$L_provider
+          if [ "$L_provider" = agy ] || [ "$o_provider" = agy ] || [ -n "$L_family" ]; then L_prev_family=$_old_family; ao_is_family "$L_prev_family" || L_prev_family=-; fi
+        fi
+        L_audit=$_new_audit ;;
     esac
   else
     L_operator=$H_KEY L_host=$(ao_host) L_generation=$(ao_hex 6) L_epoch=1
@@ -523,8 +562,10 @@ do_acquire() {
       0) _base=$A_provider ;;
       1) _base=$(ao_audit_legacy "$H_KEY") ;;
     esac
-    if ao_is_family "$_base" && ao_is_family "$o_provider" && [ "$_base" != "$o_provider" ]; then
+    if ao_is_family "$_base" && ao_is_family "$o_family" && [ "$_base" != "$o_family" ]; then
       L_audit=pending L_prev_provider=$_base
+      [ "$_base" != gemini ] || L_prev_provider=-
+      [ "$o_provider" != agy ] && [ "$_base" != gemini ] || L_prev_family=$_base
     fi
   fi
   if [ -n "$_replay" ]; then
@@ -536,6 +577,14 @@ do_acquire() {
   fi
   _token=$(ao_hex 16)
   L_instance=$(ao_token_hash "$_token") || ao_die "$AO_E_FAIL" "no SHA-256 tool (sha256sum, shasum or openssl)"
+  if [ "$o_provider" = agy ] || [ -n "$L_family" ] || [ -n "$L_prev_family" ]; then
+    if [ "$L_state" = assigned ] && [ "$L_provider" = agy ] &&
+      { [ "$L_family" != "$o_family" ] || [ "$L_model" != "$o_model" ] || [ "$L_effort" != "$o_effort" ] || [ "$L_session_id" != "$o_session_id" ]; }; then
+      refuse "assigned Antigravity model context changed; preserve the assigned lease for owner reconciliation"
+    fi
+    L_family=$o_family L_model=${o_model:--} L_effort=${o_effort:--}
+    ao_is_family "$L_family" || L_family=-
+  fi
   L_state=held L_provider=$o_provider L_session=$o_session L_session_id=${o_session_id:--}
   L_acquired=$(ao_utc "$AO_T_EPOCH")
   stamp_heartbeat
@@ -751,6 +800,9 @@ do_status() {
 # takeover_ok  Preconditions, checked before the prompt and again under
 # the lock.
 takeover_ok() {
+  check_provider
+  _tk_family=$(ao_lease_family) || _tk_family=unknown
+  if [ "$L_provider" = agy ] && [ "$o_provider" = agy ] && [ "$_tk_family" != "$o_family" ] && [ "$L_session_id" = "$o_session_id" ]; then refuse "an Antigravity family change requires a new exact session"; fi
   [ -n "$L_PRESENT" ] || refuse "no lease: a session can simply acquire it"
   [ "$L_state" != released ] || refuse "the lease is released: the standby can acquire it (warm), no takeover needed"
   [ "$o_expect_epoch" = "$L_epoch" ] || refuse "epoch is $L_epoch, not $o_expect_epoch: the lease changed; look again"
@@ -809,7 +861,15 @@ do_takeover() {
   _sha=$(git -C "$H_HOME" log -1 --format=%h -- HANDOFF.md)
   _ao_crash takeover-after-commit
   L_prev_epoch=$L_epoch L_epoch=$((L_epoch + 1)) L_prev_note=$_sha
-  L_audit=$(switch_audit "$L_provider" "$o_provider") L_prev_provider=$L_provider
+  _old_family=$(ao_lease_family) || _old_family=unknown
+  if [ "$L_provider" = agy ] && [ "$o_provider" = agy ] && [ "$_old_family" != "$o_family" ] && [ "$L_session_id" = "$o_session_id" ]; then refuse "an Antigravity family change requires a new exact session"; fi
+  _new_audit=$(switch_audit "$_old_family" "$o_family")
+  if [ "$L_audit" != pending ]; then
+    L_prev_provider=$L_provider
+    if [ "$L_provider" = agy ] || [ "$o_provider" = agy ] || [ -n "$L_family" ]; then L_prev_family=$_old_family; ao_is_family "$L_prev_family" || L_prev_family=-; fi
+  fi
+  L_audit=$_new_audit
+  if [ "$o_provider" = agy ] || [ -n "$L_family" ] || [ -n "$L_prev_family" ]; then L_family=$o_family L_model=${o_model:--} L_effort=${o_effort:--}; ao_is_family "$L_family" || L_family=-; fi
   L_state=assigned L_provider=$o_provider L_session=$o_session L_session_id=${o_session_id:--}
   L_instance=- L_acquired=- L_client_pid=- L_client_start=-
   ao_lease_write || ao_die "$AO_E_FAIL" "cannot write $H_LEASE"

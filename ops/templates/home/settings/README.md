@@ -107,10 +107,15 @@ removing existing denials are not part of this pattern.
 **Compatibility and proof.** The keys are documented in the
 [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
 and [Auto-review documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review)
-(documentation basis, 2026-11-30). This pattern has not been live-verified
-by the kit. Check support with the installed client's strict configuration
-validation and supported readback before effects; do not assume an older
-build accepts it. Project trust, managed requirements, configuration layers
+(documentation basis, 2026-11-30). A maintainer canary on CLI
+`0.171.0-alpha.13` passed strict configuration validation, supported
+`config/read` for one project, and one harmless command with stdin closed.
+The existing generated policy and global configuration remained unchanged.
+The command's automatic-review decision was not exposed. This measured case
+does not establish adoption by existing Desktop chats or suppression of
+every native dialog. Check support with the installed client's strict
+configuration validation and supported readback before effects; do not
+assume an older build accepts it. Project trust, managed requirements, configuration layers
 and saved per-chat settings can affect the result. A parsed file, renderer
 receipt or app restart does not prove that an existing chat adopted it;
 verify that exact chat's effective settings through a supported route.

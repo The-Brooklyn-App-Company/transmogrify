@@ -52,6 +52,38 @@ registry row, worktree folder and branch prefix. `session.<client>` is the
 display name of its session on each client. Each `work.<name>` line is a
 remote URL and this operator's role in it, `owner` or `contributor`.
 
+### Client and model family
+
+`agy` identifies Antigravity transport, not a model family. Record its owner's
+explicit choice as `family.agy=claude|codex|gemini`, `model.agy=<opaque-id>` and
+`effort.agy=<effort>`. These family tokens mean Anthropic, OpenAI and Google.
+Claude/Codex retain their legacy family defaults; no model name is inspected.
+`operator.sh create --client agy` requires `--family-agy`; the existing owner
+model command requires `--family` for an AGY choice and journals the owner's
+words. A family change within AGY requires a new exact conversation and the
+ordinary switch and audit, rather than an apply mark on the running session.
+
+AGY model observation uses the existing routine/switch marks and the exact
+(client, conversation, family, model, effort) tuple. A changed tuple invalidates
+its old mark. This is owner-confirmed App evidence, not native API model or
+approval-policy attestation. A model ACK cannot satisfy the grants gate.
+
+Lease `provider=` continues to mean client. New AGY leases additionally snapshot
+`family`, `model`, `effort` and `prev_family` against their existing session ID,
+generation and epoch. Desired configuration edits do not reclassify that holder.
+Legacy two-client leases retain their format; an old AGY lease without a valid
+snapshot is unresolved. Older kit readers reject the additive fields safely;
+do not rewrite installed leases just to add defaults. Registry audit
+`provider/from/to` fields continue to mean families. Pending audits survive
+same-family moves. With no incoming-family headless driver, use the existing
+`lease.sh audit-brief` → incoming session's committed report → `audit-done`
+procedure; a missing/unknown family never counts as a same-family success.
+
+Grants-enabled AGY switches, lease acquire/takeover and active dispatch refuse
+unsupported native approval-policy parity using the same configured grants file.
+Model evidence cannot clear that gate. Closure/status remain available. No AGY
+renderer, policy installation or grants bypass is provided.
+
 ## The Oracle's home
 
 The Oracle's home has the same layout, plus the records it owns. It declares

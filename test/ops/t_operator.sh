@@ -218,7 +218,7 @@ test_a_dead_thread_is_replaced_and_the_operator_switched() {
 
 test_agy_creation_records_only_explicit_model_choice_and_needs_owner_evidence() {
   run operator.sh --yes create studio --client agy --embedded \
-    --model-agy chosen-model --effort-agy high
+    --model-agy chosen-model --effort-agy high --family-agy gemini
   assert_rc 1
   conf=$T/home/operators/studio/operator.conf
   assert_has "$conf" "model.agy=chosen-model"
@@ -280,11 +280,40 @@ test_agy_create_cannot_change_a_previously_recorded_model() {
   printf 'key=alpha\nmodel.agy=original-model\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
   cp "$T/proj/alpha/operator.conf" "$T/conf-before"
   run operator.sh --yes create alpha --home "$T/proj/alpha" --client agy \
-    --model-agy changed-model --effort-agy high
+    --model-agy changed-model --effort-agy high --family-agy gemini
   assert_rc 5
   assert_has "$T/err" "recorded Antigravity model/effort differs"
   cmp -s "$T/conf-before" "$T/proj/alpha/operator.conf" || _fail "create rewrote an existing model"
   assert_no_file "$T/state/routine/alpha"
+}
+
+test_family_owner_model_choice_requires_family_and_new_session() {
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque-a\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  run operator.sh model alpha --client agy --model opaque-b --effort high --words "choose this model"
+  assert_rc 2
+  assert_has "$T/err" "requires --family"
+  run operator.sh model alpha --client agy --model opaque-b --family agy --words "choose this model"
+  assert_rc 2
+  sed "s/sid-alpha$/conversation-alpha${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh model alpha --client agy --model opaque-b --effort high --family gemini --words "select opaque-b on the Google family"
+  assert_rc 1
+  assert_has "$T/proj/alpha/operator.conf" "family.agy=gemini"
+  assert_has "$T/home/JOURNAL.md" "owner-confirmed family gemini"
+  assert_has "$T/out" "a family change needs a new model-known conversation"
+  run operator.sh mark alpha apply --evidence "model ACK"
+  assert_rc 0
+  run operator.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "a family change needs a new model-known conversation"
+  # A new registry id and matching model observation are insufficient when
+  # the actual completed switch/audit receipt is missing.
+  sed 's/conversation-alpha/conversation-new/' "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh mark alpha model-readback --evidence "owner observed gemini opaque-b high in conversation-new"
+  assert_rc 0
+  run operator.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "cannot replace its completed receipt"
+  assert_file "$T/state/routine/alpha"
 }
 
 ao_test_main "$0"

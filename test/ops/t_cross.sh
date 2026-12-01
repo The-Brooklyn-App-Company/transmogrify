@@ -102,6 +102,7 @@ test_cap_per_run_spreads_the_week() {
 }
 
 test_single_family_falls_back_and_status_warns() {
+  profile_set reviewer_client claude
   profile_set reviewer_claude_model strong-claude
   profile_set cross_review_per_run 10
   friday
@@ -326,6 +327,32 @@ test_off_and_dry_run() {
   assert_has "$T/out" "would review alpha (weekly, 7 days) with reviewer_codex (cross)"
   assert_no_file "$FAKE_LOG"
   assert_no_file "$T/state/cross-review/2026-W47"
+}
+
+test_family_gemini_uses_different_configured_reviewer_and_unknown_waits() {
+  both_families
+  friday
+  printf 'key=alpha\nfamily.agy=gemini\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  set_client alpha agy
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy sid-alpha gemini opaque high\ndone_model-readback=1 owner evidence: observed exact tuple\n' >"$T/state/routine/done/alpha.create.fixture"
+  FAKE_MODE=nothing run cross-review.sh --key alpha --dry-run
+  assert_rc 0
+  assert_has "$T/out" "reviewer_claude (cross)"
+  sed 's/family.agy=gemini/family.agy=agy/' "$T/proj/alpha/operator.conf" >"$T/conf" && mv "$T/conf" "$T/proj/alpha/operator.conf"
+  FAKE_MODE=nothing run cross-review.sh --key alpha --dry-run
+  assert_has "$T/out" "no reviewer role configured"
+  assert_lacks "$T/out" "(cross)"
+}
+
+test_family_reviewer_label_cannot_claim_wrong_family() {
+  both_families
+  friday
+  profile_set reviewer_codex_client claude
+  profile_set reviewer_client claude
+  run cross-review.sh --key alpha --dry-run
+  assert_has "$T/out" "(same-family)"
+  assert_lacks "$T/out" "(cross)"
 }
 
 ao_test_main "$0"

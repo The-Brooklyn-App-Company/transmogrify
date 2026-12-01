@@ -288,6 +288,7 @@ check_home() {
         session.claude | session.codex | session.agy | session.custom | session.file-only) ;;
         model.claude | model.codex | model.agy | effort.claude | effort.codex | effort.agy)
           case $_v in '' | *[!A-Za-z0-9._:-]*) printf '%s/operator.conf:%s: %s must be one word\n' "$_h" "$_n" "$_k"; _bad=1 ;; esac ;;
+        family.agy) case $_v in claude | codex | gemini) ;; *) { printf '%s/operator.conf:%s: family.agy must be claude, codex or gemini\n' "$_h" "$_n"; _bad=1; } ;; esac ;;
         agy.project | agy.conversation | agy.workspace | agy.mailbox) ;;
         archived) ;;
         work.*)

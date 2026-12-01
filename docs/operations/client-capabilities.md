@@ -27,7 +27,29 @@ so instead of guessing.
 | Recovery output limit | Output over about 10 KB becomes a short preview (observed, not documented) | Guide asks for about 2,500 tokens | The kit's digest is capped at 8000 bytes (about 2,000 tokens) |
 | Instructions loaded | `CLAUDE.md` (the kit's imports `AGENTS.md`) at session start | `AGENTS.md` discovered at run start, about 32 KiB combined by default; linked files are not imported | Schema |
 | Timed jobs | OS timers; the app's scheduled tasks; session crons (gone with the session) | OS timers; automations: a thread heartbeat or a standalone cron with its own model and effort, inspected with `automation_update` in view mode | Schema; OS timers used |
-| Permissions | `permissions` allow, ask, deny in settings | Sandbox mode, approval policy and rules | Used (settings patterns) |
+| Permissions | `permissions` allow, ask, deny in settings | Sandbox mode, approval policy, separate approval reviewer and rules | Existing patterns used; see dated configuration limits below |
+
+## Approval routing and native consent
+
+[K-08](../../kit/KIT.md) supplies the operator behavior in every client:
+needs go to the Oracle. The app still controls its own approval UI and can
+require direct human consent. The kit has no universal no-prompt switch.
+A Mailroom relay conveys an ask or an authorized answer, not a client
+permission override ([grants](grants.md#standing-release-authority-and-one-off-approvals)).
+
+The [Codex configuration example](../../ops/templates/home/settings/README.md#codex)
+uses documented granular approval categories with Auto-review and
+`workspace-write` (documentation basis, 2026-11-30; live acceptance by the
+kit **unverified**). Its rejected categories do not become authorized by
+routing an ask to the Oracle. Existing generated reviewer policy and
+command rules remain separate from those category settings. `never`
+disables approval requests rather than preserving Auto-review.
+
+Effective settings must be checked for the exact chat; file contents and
+app restart alone do not establish them. Computer Use app access can still
+need direct human approval. Stop and report such a requirement; do not
+trigger a native consent dialog as an operator or substitute another route
+following a refusal ([K-02](../../kit/KIT.md)).
 
 ## Recovery on both clients
 

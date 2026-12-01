@@ -85,6 +85,26 @@ resolves configuration when a session starts, and a managed policy wins
 over a local one. Accepted is recorded per policy hash, so any change makes
 the probe pending again.
 
+## Approval routing and client settings
+
+The operator's instruction path is [K-08](../../kit/KIT.md): approval needs
+and questions go to the Oracle, where the human's decisions are collected.
+A configuration pattern can reduce interactive request categories; it
+cannot make that instruction a guarantee about every app dialog. The
+[Codex settings example](../../ops/templates/home/settings/README.md#codex)
+keeps the workspace sandbox, Auto-review, the generated reviewer policy and
+existing rules. It is a manually applied example, not a renderer default or
+an installation step.
+
+The three states above describe grant-policy evidence. They do not certify
+that all approval categories are non-interactive or that an existing chat
+selected a new permission mode. Check the exact chat's effective settings
+separately. A direct native-consent requirement remains blocked for the
+Oracle to resolve through a supported path; neither a grant nor a Mailroom
+relay overrides client policy or the never-relayed limits in
+[K-03](../../kit/KIT.md). Application-access and authentication consent stay
+separate from release authority.
+
 ## Standing release authority and one-off approvals
 
 **Standing release authority** is an explicit opt-in written with its exact

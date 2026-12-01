@@ -84,7 +84,7 @@ ao_unlock() {
 }
 
 # Value checks for ao_ask.
-ao_is_client() { case $1 in claude | codex) return 0 ;; esac; return 1; }
+ao_is_client() { case $1 in claude | codex | agy) return 0 ;; esac; return 1; }
 ao_is_word() { case $1 in '' | *[!A-Za-z0-9._:-]*) return 1 ;; esac; return 0; }
 ao_is_effort() { case $1 in '' | *[!a-z]*) return 1 ;; esac; return 0; }
 ao_is_line() { case $1 in '' | *"$AO_TAB"* | *"$AO_NL"*) return 1 ;; esac; return 0; }

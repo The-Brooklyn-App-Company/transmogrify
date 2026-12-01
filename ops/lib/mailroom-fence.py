@@ -1,16 +1,19 @@
 #!/usr/bin/python3 -I
-"""Shared Codex doorbell reservation and fixture-backed receipt reconciliation.
+"""Shared per-target mailroom reservation and receipt reconciliation.
 
 Version 2 records live in .watcher/fence/<target>.json. A per-target kernel
-lock serializes reservation/reconciliation across the watcher and fallback.
+lock serializes reservation/reconciliation across watchers and fallbacks.
 Only actual queued in-flight artifacts are adopted; closed delivery history
-is not a new hold. Native steer keeps its separate per-ring journal. No clock value releases a reservation.
-Native version/build compatibility is UNVERIFIED; see mailroom.md.
+is not a new hold. Codex uses rollout receipt verification; AGY (`t1-agy-file`)
+observes bound project-mailbox terminal receipts via `mailroom-agy-adapter.py`
+without touching Codex rollouts or asserting native input. No clock value
+releases a reservation.
 """
 import argparse
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -21,8 +24,24 @@ import sys
 import time
 
 SAFE = re.compile(r'^[A-Za-z0-9._-]+$')
-TRANSPORTS = ('t1-native', 't2-bridge', 't3-cli-queue', 'legacy')
+RESERVABLE_TRANSPORTS = ('t1-native', 't2-bridge', 't3-cli-queue', 't1-agy-file')
+TRANSPORTS = RESERVABLE_TRANSPORTS + ('legacy',)
 LIMIT = 128 * 1024
+_AGY_ADAPTER_MOD = None
+
+
+def _load_agy_adapter():
+    """Load sibling mailroom-agy-adapter.py cleanly under isolated Python (-I)."""
+    global _AGY_ADAPTER_MOD
+    if _AGY_ADAPTER_MOD is None:
+        mod_path = Path(__file__).resolve().parent / 'mailroom-agy-adapter.py'
+        spec = importlib.util.spec_from_file_location('mailroom_agy_adapter', str(mod_path))
+        if spec is None or spec.loader is None:
+            raise ValueError('cannot load mailroom-agy-adapter.py')
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _AGY_ADAPTER_MOD = mod
+    return _AGY_ADAPTER_MOD
 
 
 def valid_target(value):
@@ -244,6 +263,43 @@ def receipt(home, target, item):
     return False
 
 
+def _valid_agy_binding(agy, target):
+    if not isinstance(agy, dict):
+        return False
+    return (all(isinstance(agy.get(k), str) and bool(agy.get(k).strip())
+                for k in ('workspace', 'mailbox', 'projectId', 'conversationId'))
+            and agy.get('conversationId') == target)
+
+
+def agy_receipt(target, item, attempt_id):
+    """Observe one bound AGY project-mailbox attempt; never assert native input."""
+    body = item.get('source_body')
+    source_digest = item.get('source_digest')
+    agy = item.get('agy')
+    if (not isinstance(body, str) or not body or not source_digest
+            or digest(body) != source_digest or not _valid_agy_binding(agy, target)
+            or not isinstance(attempt_id, str) or not attempt_id):
+        return False, None, 'binding-or-source-missing'
+    try:
+        mod = _load_agy_adapter()
+        adapter = mod.AGYFileClientAdapter(agy['workspace'], agy['mailbox'], target, agy['projectId'])
+        ev = adapter.observe(attempt_id, body, source_digest)
+    except (OSError, ValueError):
+        return False, None, 'observation-unknown'
+    handling = ev.get('handling')
+    if handling is not None and ev.get('reason') == 'terminal-receipt':
+        return True, handling, 'terminal-receipt'
+    return False, None, ev.get('reason') or 'observation-unknown'
+
+
+def observe_receipt(home, target, item, attempt_id):
+    """Dispatch receipt observation by transport without crossing client parsers."""
+    if item.get('transport') == 't1-agy-file':
+        return agy_receipt(target, item, attempt_id)
+    ok = receipt(home, target, item)
+    return ok, None, ('late-receipt' if ok else 'awaiting-exact-receipt')
+
+
 class Fence:
     def __init__(self, directory, target, home):
         self.directory, self.target, self.home = Path(directory).resolve(), target, home
@@ -264,6 +320,9 @@ class Fence:
                 raise ValueError('malformed ring identity')
             if item.get('transport') not in TRANSPORTS:
                 raise ValueError('malformed transport')
+            if item.get('transport') == 't1-agy-file' and item.get('agy') is not None:
+                if not _valid_agy_binding(item.get('agy'), self.target):
+                    raise ValueError('malformed agy binding')
         return record
 
     @staticmethod
@@ -273,14 +332,33 @@ class Fence:
             raise ValueError('malformed records')
         return items
 
-    def resolve_ring(self, item, attempt):
+    def resolve_ring(self, item, attempt, handling=None):
         """Persist truthful exact-ring telemetry before releasing its custody."""
         marker = self.directory / '.watcher' / 'unknown' / item['ring']
         unknown = item.get('state') == 'unknown' or os.path.lexists(marker)
+        if item['transport'] == 't1-agy-file':
+            hstatus = handling.get('status') if isinstance(handling, dict) else 'completed'
+            row_status = 'ok' if hstatus == 'completed' else 'failed'
+            step = 'terminal-receipt' if row_status == 'ok' else 'terminal-failed'
+            epoch = int(os.environ.get('AO_NOW', time.time()))
+            iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
+            row = '%s\t%d\t%s\tt1-agy-file\tresolve\t%s\t-\t%s\n' % (iso, epoch, item['ring'], row_status, step)
+            (self.directory / 'delivered').mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.directory / 'delivered' / 'log.tsv',
+                         os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, row.encode('utf-8'))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            marker.unlink(missing_ok=True)
+            print('RELEASED\t%s\t%s\tt1-agy-file\t%s\t%s\t%s' % (
+                self.target, 'unknown' if unknown else item['state'], item['ring'], attempt, hstatus))
+            return
         if unknown:
             latest = provenance(self.directory, {item['ring']}).get(item['ring'], {}).get('latest')
             if latest is None or latest[5] == 'unknown':
-                tier = item['transport'] if item['transport'] in TRANSPORTS[:3] else 'none'
+                tier = item['transport'] if item['transport'] in RESERVABLE_TRANSPORTS else 'none'
                 epoch = int(os.environ.get('AO_NOW', time.time()))
                 iso = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(epoch))
                 row = '%s\t%d\t%s\t%s\tresolve\tok\t-\tlate-receipt\n' % (iso, epoch, item['ring'], tier)
@@ -296,9 +374,11 @@ class Fence:
         print('RELEASED\t%s\t%s\t%s\t%s\t%s' % (
             self.target, 'unknown' if unknown else item['state'], item['transport'], item['ring'], attempt))
 
-    def settle(self, record, remove=True):
+    def settle(self, record, remove=True, handlings=None):
+        handlings = handlings or {}
         for item in self.items(record):
-            self.resolve_ring(item, item.get('attempt_id', record['attempt_id']))
+            attempt = item.get('attempt_id', record['attempt_id'])
+            self.resolve_ring(item, attempt, handlings.get(item['ring']))
         if remove and os.path.lexists(self.path):
             self.path.unlink()
             sync_dir(self.root)
@@ -334,14 +414,15 @@ class Fence:
                     return dict(state='transient', outcome='live-claim', ring=path.name, attempt_id='-')
         return None
 
-    def legacy(self, interrupted=None):
+    def legacy(self, interrupted=None, claimed_transport=None):
         # Only actual queued in-flight custody is pending work. Historical
         # successes and native steer outcomes do not invent a queue hold.
         found = {}
         transports = {}
         origins = (('.watcher/unknown', 'legacy'), ('.watcher/escalating', 'legacy'))
         if interrupted is not None:
-            origins += (('.watcher/sending', 't1-native'), ('.claimed', 't3-cli-queue'))
+            ct = claimed_transport if claimed_transport in RESERVABLE_TRANSPORTS else 't3-cli-queue'
+            origins += (('.watcher/sending', 't1-native'), ('.claimed', ct))
         candidates = [(sub, transport, path) for sub, transport in origins
                       for path in (self.directory / sub).glob('*.md')
                       if valid_ring(path.name) and path.name.startswith(self.target + '--')
@@ -389,16 +470,31 @@ class Fence:
             record = self.make(items)
             write_record(self.path, record)
         items = self.items(record)
-        received = [item for item in items
-                    if not any(os.path.lexists(self.directory / sub / item['ring'])
-                               for sub in ('.watcher/sending', '.claimed'))
-                    and receipt(self.home, self.target, item)]
+        received = []
+        handlings = {}
+        last_reason = None
+        for item in items:
+            if any(os.path.lexists(self.directory / sub / item['ring'])
+                   for sub in ('.watcher/sending', '.claimed')):
+                continue
+            item_attempt = item.get('attempt_id', record['attempt_id'])
+            ok, handling, reason = observe_receipt(self.home, self.target, item, item_attempt)
+            if ok:
+                received.append(item)
+                if handling is not None:
+                    handlings[item['ring']] = handling
+            elif item.get('transport') == 't1-agy-file':
+                last_reason = reason
         if not received:
+            if last_reason:
+                view = dict(record)
+                view['_wait_reason'] = 'awaiting-terminal-receipt:' + last_reason
+                return view
             return record
         remaining = [item for item in items if item not in received]
         received_record = self.make(received)
         received_record['attempt_id'] = record['attempt_id']
-        self.settle(received_record, remove=not remaining)
+        self.settle(received_record, remove=not remaining, handlings=handlings)
         if not remaining:
             return self.transient(exclude)
         # Exact receipts settle only their own records. Every unproved legacy
@@ -412,7 +508,9 @@ def report(record, target):
     if record is None:
         print('CLEAR\t' + target)
         return 0
-    waiting = 'awaiting-claim-return' if record['state'] == 'transient' else 'awaiting-exact-receipt'
+    waiting = record.get('_wait_reason') or (
+        'awaiting-claim-return' if record['state'] == 'transient' else 'awaiting-exact-receipt'
+    )
     print('BLOCKED\t%s\t%s\t%s\t%s\t%s\t%s' % (
         target, record['state'], record.get('outcome', record['state']),
         Fence.items(record)[0]['ring'], record['attempt_id'], waiting))
@@ -434,7 +532,7 @@ def operate(args, target):
                 fence.reconcile_steers()
             return report(fence.reconcile(), target)
         if args.command == 'reserve':
-            if not valid_ring(args.ring) or not args.ring.startswith(target + '--') or args.transport not in TRANSPORTS[:3]:
+            if not valid_ring(args.ring) or not args.ring.startswith(target + '--') or args.transport not in RESERVABLE_TRANSPORTS:
                 raise ValueError('invalid attempt identity')
             # This new per-ring claim is not an old send. All OTHER artifacts,
             # including same-ring delivered/unknown evidence, remain candidates.
@@ -444,8 +542,28 @@ def operate(args, target):
             if raw is None or not normalized(raw):
                 raise ValueError('missing source')
             body = normalized(raw)
-            item = dict(ring=args.ring, source_body=body, source_digest=digest(body),
-                        transport=args.transport, state='reserved', anchor=capture_anchor(args.codex_home, target))
+            if args.transport == 't1-agy-file':
+                if not all((args.agy_workspace, args.agy_mailbox, args.agy_project)):
+                    raise ValueError('agy binding flags required')
+                mod = _load_agy_adapter()
+                mod.AGYFileClientAdapter(args.agy_workspace, args.agy_mailbox, target, args.agy_project)
+                item = dict(
+                    ring=args.ring,
+                    source_body=body,
+                    source_digest=digest(body),
+                    transport='t1-agy-file',
+                    state='reserved',
+                    anchor=None,
+                    agy=dict(
+                        workspace=args.agy_workspace,
+                        mailbox=args.agy_mailbox,
+                        conversationId=target,
+                        projectId=args.agy_project,
+                    ),
+                )
+            else:
+                item = dict(ring=args.ring, source_body=body, source_digest=digest(body),
+                            transport=args.transport, state='reserved', anchor=capture_anchor(args.codex_home, target))
             record = fence.make([item], 'reserved')
             write_record(fence.path, record)
             print('RESERVED\t%s\t%s' % (record['attempt_id'], item['source_digest']))
@@ -455,7 +573,7 @@ def operate(args, target):
             if not valid_ring(args.ring) or not args.ring.startswith(target + '--'):
                 raise ValueError('invalid interrupted ring')
             existing = [dict(item) for item in fence.items(record)] if record else []
-            incoming = fence.legacy(interrupted=args.ring)
+            incoming = fence.legacy(interrupted=args.ring, claimed_transport=args.transport)
             if not any(item['ring'] == args.ring for item in incoming):
                 raise ValueError('interrupted custody not found')
             for item in incoming:
@@ -511,17 +629,21 @@ def operate(args, target):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('reconcile', 'reconcile-all', 'reserve', 'record-outcome', 'release-refused', 'mark-interrupted', 'status', 'message'))
+    parser.add_argument('command', choices=('reconcile', 'reconcile-all', 'reserve', 'record-outcome', 'release-refused', 'mark-interrupted', 'status', 'message', 'body'))
     parser.add_argument('--dir', required=True)
     parser.add_argument('--codex-home', default=os.environ.get('CODEX_HOME', str(Path.home() / '.codex')))
-    for name in ('target', 'ring', 'ring-file', 'transport', 'attempt', 'outcome'):
+    for name in ('target', 'ring', 'ring-file', 'transport', 'attempt', 'outcome',
+                 'agy-workspace', 'agy-mailbox', 'agy-project'):
         parser.add_argument('--' + name)
     args = parser.parse_args()
-    if args.command == 'message':
+    if args.command in ('message', 'body'):
         raw = read_file(args.ring_file) if args.ring_file else None
         if not valid_ring(args.ring) or raw is None or not normalized(raw):
             raise ValueError('invalid message source')
-        print('Doorbell [%s] (mailroom fallback, queued): %s' % (args.ring, normalized(raw)))
+        if args.command == 'body':
+            sys.stdout.write(normalized(raw))
+        else:
+            print('Doorbell [%s] (mailroom fallback, queued): %s' % (args.ring, normalized(raw)))
         return 0
     if args.target:
         return operate(args, args.target)

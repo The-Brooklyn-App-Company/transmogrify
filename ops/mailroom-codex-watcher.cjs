@@ -53,8 +53,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn, spawnSync } = require('node:child_process');
-const readline = require('node:readline');
+const { spawnSync } = require('node:child_process');
+const { CodexClientAdapter } = require('./lib/mailroom-client-adapter.cjs');
 
 const ms = (name, dflt) => {
   const v = Number(process.env[name]);
@@ -67,14 +67,11 @@ const CALL_TIMEOUT_MS = ms('AO_MR_CALL_TIMEOUT_MS', 30000);
 const RECHECK_MS = ms('AO_MR_RECHECK_MS', 5000);
 const DEBOUNCE_MS = 150;
 const MAX_LINE = 1 << 20;
-const BUSY = /progress|running|active|started|pending/i;
 const SAFE = /^[A-Za-z0-9._-]+$/;
 
 const PYTHON = '/usr/bin/python3';
 const FENCE_HELPER = path.join(__dirname, 'lib', 'mailroom-fence.py');
 const MAILROOM_SH = path.join(__dirname, 'mailroom.sh');
-
-class Unknown extends Error {}
 
 function parseArgs(argv) {
   const a = { dir: '', server: '', self: process.env.CODEX_THREAD_ID || '' };
@@ -164,65 +161,6 @@ function routeCheck(name) {
   if (res.status === 0 && line.startsWith('ALLOW')) return { ok: true, kind: 'allow', detail: line };
   if (res.status === 11 || line.startsWith('REROUTED')) return { ok: false, kind: 'rerouted', detail: line };
   return { ok: false, kind: 'hold', detail: line || (res.stderr || '').trim() || `exit-${res.status}` };
-}
-
-// ------------------------------------------------------------- MCP client
-
-class AppTools {
-  constructor(server) {
-    this.nextId = 1;
-    this.pending = new Map();
-    this.closed = false;
-    this.child = spawn(process.execPath, [server], { stdio: ['pipe', 'pipe', 'pipe'], env: process.env });
-    this.child.stderr.on('data', (b) => log(`server: ${String(b).trim().slice(0, 300)}`));
-    readline.createInterface({ input: this.child.stdout }).on('line', (line) => {
-      let msg;
-      try { msg = JSON.parse(line); } catch (_) { return; }
-      const p = this.pending.get(msg.id);
-      if (!p) return;
-      this.pending.delete(msg.id);
-      clearTimeout(p.timer);
-      if (msg.error) p.reject(new Error(JSON.stringify(msg.error)));
-      else p.resolve(msg.result);
-    });
-    this.child.on('error', (e) => this.lost(e));
-    this.child.on('exit', () => this.lost(new Error('app tools server exited (app pipe closed?)')));
-    this.child.stdin.on('error', (e) => this.lost(e));
-  }
-  lost(err) {
-    if (this.closed) return;
-    this.closed = true;
-    for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(err); }
-    this.pending.clear();
-    if (this.onLost) this.onLost(err);
-  }
-  request(method, params) {
-    if (this.closed) return Promise.reject(new Error('app tools connection closed'));
-    const id = this.nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Unknown(`${method} timed out; outcome unknown`));
-      }, CALL_TIMEOUT_MS);
-      this.pending.set(id, { resolve, reject, timer });
-      this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-    });
-  }
-  async initialize() {
-    const r = await this.request('initialize', {
-      protocolVersion: '2025-06-18', capabilities: {},
-      clientInfo: { name: 'agent-operations-mailroom', version: '0.3.1' },
-    });
-    this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-    return r || {};
-  }
-  call(name, a) {
-    return this.request('tools/call', { name, arguments: a, _meta: { threadId: args.self } });
-  }
-  close() {
-    this.closed = true;
-    try { this.child.kill(); } catch (_) { /* gone */ }
-  }
 }
 
 // ------------------------------------------------------------- state
@@ -317,27 +255,6 @@ function release(name, step) {
   dropHold(name);
   try { fs.mkdirSync(RELEASED, { recursive: true }); fs.writeFileSync(path.join(RELEASED, name), `${step}\n`); } catch (_) { /* best effort */ }
   log(`released ${name} to tier 3: ${step}`);
-}
-
-// threadState THREAD  'busy', 'idle' or 'unknown' from the target's latest
-// turn status as read_thread reports it (shape not documented: unverified).
-async function threadState(thread) {
-  let res;
-  try {
-    res = await app.call('read_thread', { threadId: thread, turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 0 });
-  } catch (e) {
-    if (app.closed) throw e;
-    return 'unknown';
-  }
-  if (!res || res.isError) return 'unknown';
-  let data;
-  try { data = JSON.parse(((res.content || []).find((c) => c.type === 'text') || {}).text || ''); }
-  catch (_) { return 'unknown'; }
-  const turns = (data && (data.turns || (data.thread && data.thread.turns))) || [];
-  const last = Array.isArray(turns) && turns.length ? turns[turns.length - 1] : null;
-  const st = last && (typeof last.status === 'string' ? last.status : last.status && last.status.type);
-  if (typeof st !== 'string') return 'unknown';
-  return BUSY.test(st) ? 'busy' : 'idle';
 }
 
 // findRollout THREAD  The target's rollout file (sessions/YYYY/MM/DD/
@@ -444,7 +361,7 @@ function hold(name, thread, state) {
 async function canary(name) {
   let ok = false;
   try {
-    const r = await app.call('read_thread', { threadId: args.self, turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 0 });
+    const r = await app.readThread(args.self);
     ok = Boolean(r && !r.isError);
   } catch (e) {
     if (app.closed) throw e;
@@ -490,7 +407,7 @@ async function handle(name, heldTargets, fencedTargets) {
     // FIFO per target: a later queue ring waits behind a held one.
     if (heldTargets.has(thread)) return false;
     if (watching.has(name)) { heldTargets.add(thread); return false; }
-    const state = await threadState(thread);
+    const state = await app.status(thread);
     // Unknown counts as busy: a queue ring is sent only to a thread seen idle.
     if (state !== 'idle') {
       hold(name, thread, state);
@@ -551,7 +468,7 @@ async function handle(name, heldTargets, fencedTargets) {
   const body = fs.readFileSync(claimed, 'utf8').replace(/\r\n/g, '\n').trim();
   let res;
   try {
-    res = await app.call('send_message_to_thread', { threadId: thread, hostId: 'local', prompt: `Doorbell [${name}]: ${body}` });
+    res = await app.send(thread, `Doorbell [${name}]: ${body}`);
   } catch (e) {
     // A timeout, a protocol error or a closed pipe may come after the app
     // took the message: record unknown on this exact attempt, keep fenced,
@@ -656,7 +573,8 @@ async function main() {
   process.on('SIGINT', () => shutdown(0, 'SIGINT'));
   process.on('SIGHUP', () => shutdown(0, 'SIGHUP'));
 
-  app = new AppTools(args.server);
+  app = new CodexClientAdapter({serverPath: args.server, callerThread: args.self,
+    timeoutMs: CALL_TIMEOUT_MS, diagnostic: log});
   app.onLost = (e) => shutdown(1, `connection lost: ${e.message}`);
   try {
     const info = await app.initialize();
@@ -664,7 +582,7 @@ async function main() {
     const tools = (list && list.tools) || [];
     const names = new Set(tools.map((t) => t.name));
     for (const t of ['send_message_to_thread', 'read_thread']) if (!names.has(t)) throw new Error(`tool ${t} missing`);
-    const pre = await app.call('read_thread', { threadId: args.self, turnLimit: 1, includeOutputs: false, maxOutputCharsPerItem: 0 });
+    const pre = await app.readThread(args.self);
     if (!pre || pre.isError) throw new Error('read_thread preflight on the bridge chat failed');
     const shape = JSON.stringify(tools.map((t) => [t.name, t.inputSchema || null]).sort((a, b) => (a[0] < b[0] ? -1 : 1)));
     const si = info.serverInfo || {};

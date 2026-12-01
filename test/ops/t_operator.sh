@@ -216,4 +216,75 @@ test_a_dead_thread_is_replaced_and_the_operator_switched() {
   assert_has "$T/out" "PASS  switch        registry names thread-new"
 }
 
+test_agy_creation_records_only_explicit_model_choice_and_needs_owner_evidence() {
+  run operator.sh --yes create studio --client agy --embedded \
+    --model-agy chosen-model --effort-agy high
+  assert_rc 1
+  conf=$T/home/operators/studio/operator.conf
+  assert_has "$conf" "model.agy=chosen-model"
+  assert_lacks "$conf" "model.claude="
+  assert_lacks "$conf" "model.codex="
+  printf 'agy.project=example-project\nagy.conversation=conversation-studio\nagy.workspace=%s\nagy.mailbox=mailbox\n' "$T/workspace" >>"$conf"
+  run check.sh home "$T/home/operators/studio"
+  assert_rc 0
+  run operator.sh verify studio
+  assert_rc 1
+  assert_has "$T/out" "native model readback unavailable"
+  assert_has "$T/out" "TODO  model-readback"
+  assert_has "$T/out" "TODO  agy-binding"
+  run operator.sh mark studio model-readback
+  assert_rc 2
+  run operator.sh mark studio model-readback --evidence "owner observed chosen-model, high, exact conversation"
+  assert_rc 5
+  assert_has "$T/err" "record the exact Antigravity conversation"
+  # The initial fixture is a recorded exact recipient; changing it invalidates
+  # the old owner's model observation, even when the client is unchanged.
+  sed "s/pending${TAB}agy/conversation-studio${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+  mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh mark studio model-readback --evidence "owner observed chosen-model, high, conversation-studio"
+  assert_rc 0
+  run operator.sh verify studio
+  assert_rc 1
+  assert_has "$T/out" "PASS  model-readback"
+  assert_has "$T/out" "TODO  agy-binding"
+  sed 's/conversation-studio/conversation-other/' "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+  mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh verify studio
+  assert_rc 1
+  assert_has "$T/out" "TODO  model-readback"
+}
+
+test_agy_creation_without_known_model_creates_no_home() {
+  run operator.sh --yes create studio --client agy --embedded
+  assert_rc 2
+  assert_has "$T/err" "Antigravity model"
+  assert_no_file "$T/home/operators/studio"
+}
+
+test_agy_active_client_assignment_requires_switch_and_preserves_same_client() {
+  run operator.sh session alpha sid-alpha-new --client claude
+  assert_rc 0
+  run operator.sh session alpha conversation-new --client agy
+  assert_rc 5
+  assert_has "$T/err" "use switch.sh switch for an active operator's client change"
+  assert_has "$T/home/operators/REGISTRY.tsv" "sid-alpha-new${TAB}claude"
+  # The outgoing AGY side cannot bypass the family audit by recording Codex.
+  printf 'studio\tStudio\t%s\tconversation-studio\tagy\n' "$T/proj/beta" >>"$T/home/operators/REGISTRY.tsv"
+  run operator.sh session studio thread-new --client codex
+  assert_rc 5
+  assert_has "$T/err" "use switch.sh switch for an active operator's client change"
+  assert_has "$T/home/operators/REGISTRY.tsv" "conversation-studio${TAB}agy"
+}
+
+test_agy_create_cannot_change_a_previously_recorded_model() {
+  printf 'key=alpha\nmodel.agy=original-model\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  cp "$T/proj/alpha/operator.conf" "$T/conf-before"
+  run operator.sh --yes create alpha --home "$T/proj/alpha" --client agy \
+    --model-agy changed-model --effort-agy high
+  assert_rc 5
+  assert_has "$T/err" "recorded Antigravity model/effort differs"
+  cmp -s "$T/conf-before" "$T/proj/alpha/operator.conf" || _fail "create rewrote an existing model"
+  assert_no_file "$T/state/routine/alpha"
+}
+
 ao_test_main "$0"

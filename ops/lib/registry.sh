@@ -7,7 +7,7 @@
 # key      inbox folder name and stable id: [A-Za-z0-9._-]+
 # name     the session's display name (what the relay addresses)
 # session  session id, or `pending` / `-` when not known yet
-# client   claude | codex | custom | file-only; empty = profile relay_default
+# client   claude | codex | agy | custom | file-only; empty = profile relay_default
 # Empty fields are not allowed (tabs collapse); use `-`.
 
 # EXPERIMENTAL provider handoff: a lease in <project-dir>/.operator/lease
@@ -37,7 +37,7 @@ ao_registry_each() {
 # ao_is_bridge_key KEY  True for the reserved mailroom bridge keys
 # (EXPERIMENTAL, lib/mailroom.sh): never relayed to, watched or reviewed.
 ao_is_bridge_key() {
-  case $1 in mailroom-claude | mailroom-codex) return 0 ;; esac
+  case $1 in mailroom-claude | mailroom-codex | mailroom-agy) return 0 ;; esac
   return 1
 }
 
@@ -89,6 +89,8 @@ ao_operator_resolve() {
 # .done file's change=. Both files are flat key=value, parsed literally.
 
 # ao_is_family CLIENT  True for a model family (claude, codex).
+# Client != model family: agy can host several model families and does not
+# satisfy cross-family review policy on its own.
 ao_is_family() {
   case $1 in claude | codex) return 0 ;; esac
   return 1

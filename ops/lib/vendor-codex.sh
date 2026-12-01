@@ -23,6 +23,9 @@
 #           doorbells remain fakes only; live unrun.
 # activity: newest $CODEX_HOME/sessions/**/*<session>*.jsonl.
 
+# shellcheck source=/dev/null
+. "$AO_SCRIPTS/lib/mailroom-client-adapter.sh"
+
 # Global switches for every Codex run: no plugins, no apps (connectors).
 _VX_OFF='--disable plugins --disable apps'
 
@@ -73,30 +76,7 @@ vendor_codex_run() {
 }
 
 vendor_codex_deliver() {
-  _vx_thread=$2 _vx_out=$4
-  ao_codex_thread_addressable "$_vx_thread" || {
-    echo "no addressable Codex thread" >"$_vx_out"; return 1
-  }
-  if ! [ "$R_TIMEOUT" -gt 0 ]; then
-    echo "relay_codex_timeout must be positive" >"$_vx_out"
-    return 1
-  fi
-  _vx_pointer=$(ao_prompt_text "$3") && [ -n "$_vx_pointer" ] &&
-    [ "$(wc -c <"$3")" -le "$AO_ARG_MAX_BYTES" ] || {
-    echo "invalid Codex pointer message" >"$_vx_out"
-    return 1
-  }
-  ao_timeout "$R_TIMEOUT" "$R_CMD" queue --thread "$_vx_thread" --message "$_vx_pointer" --resume \
-    >/dev/null 2>"$_vx_out.err"
-  _vx_rc=$?
-  if [ "$_vx_rc" -eq 0 ]; then
-    # Preserve queue/resume diagnostics separately from the acceptance stage.
-    tail -c 300 "$_vx_out.err" | tr '\n' ' ' >"$_vx_out"
-    return 0
-  fi
-  printf 'queue acceptance unconfirmed (Codex exit %s)\n' "$_vx_rc" >"$_vx_out"
-  tail -c 240 "$_vx_out.err" | tr '\n' ' ' >>"$_vx_out"
-  return 1
+  client_codex_queue "$@"
 }
 
 vendor_codex_activity() {

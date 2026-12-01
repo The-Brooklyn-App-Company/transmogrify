@@ -2,7 +2,7 @@
 # switch.sh - switch an operator between clients as a scripted checklist, and
 # keep one active side per operator and one active Oracle.
 #
-# Usage: switch.sh switch KEY --to claude|codex --session ID [--name NAME]
+# Usage: switch.sh switch KEY --to claude|codex|agy --session ID [--name NAME]
 #        switch.sh verify KEY
 #        switch.sh mark KEY STEP [--evidence TEXT | --cold REASON]
 #        switch.sh ack KEY TOKEN
@@ -70,7 +70,7 @@ AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$AO_SCRIPTS/lib/core.sh"
 . "$AO_SCRIPTS/lib/registry.sh"
 
-SW_MARKS='handoff labels pins-claude pins-codex models'
+SW_MARKS='handoff labels pins-claude pins-codex pins-agy models'
 E_REFUSED=5
 
 refuse() {
@@ -112,12 +112,18 @@ st_set() {
 sw_grants_gate() {
   _gf=$(ao_cfg_path grants_file operators/GRANTS.md)
   if [ ! -f "$_gf" ]; then _gate="no grants file"; return 0; fi
+  if [ "$2" = agy ]; then
+    _gate="Antigravity approval-policy verification is unavailable; no grants renderer or parity is assumed"
+    return 1
+  fi
   _grc=0
   _gate=$(sh "$AO_SCRIPTS/grants.sh" check --gate "$1" "$2" 2>&1) || _grc=$?
   _gate=$(printf '%s\n' "$_gate" | tail -n 1)
   [ "$_grc" -eq 0 ]
 }
 
+# Clients are routing identities; Antigravity does not identify a model family.
+sw_client() { case $1 in claude | codex | agy) return 0 ;; esac; return 1; }
 sw_family() { case $1 in claude | codex) return 0 ;; esac; return 1; }
 
 # ---------------------------------------------------------------- switch
@@ -128,7 +134,7 @@ sw_switch() {
   _to='' _sid='' _name=''
   while [ $# -gt 0 ]; do
     case $1 in
-      --to) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--to needs claude or codex"; _to=$2; shift ;;
+      --to) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--to needs claude, codex or agy"; _to=$2; shift ;;
       --session) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--session needs an id"; _sid=$2; shift ;;
       --name) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--name needs a value"; _name=$2; shift ;;
       *) ao_die "$AO_E_USAGE" "unknown option '$1'" ;;
@@ -136,12 +142,14 @@ sw_switch() {
     shift
   done
   sw_key "$_key"
-  sw_family "$_to" || ao_die "$AO_E_USAGE" "--to must be claude or codex"
+  sw_client "$_to" || ao_die "$AO_E_USAGE" "--to must be claude, codex or agy"
   ao_is_name "$_sid" && [ "$_sid" != pending ] && [ "$_sid" != - ] || ao_die "$AO_E_USAGE" "--session needs the incoming session or thread id"
   case $_name in *"$AO_TAB"* | *"$AO_NL"*) ao_die "$AO_E_USAGE" "--name must be one line without tabs" ;; esac
   [ "$_to" != "$R_CLIENT" ] || [ "$_sid" != "$R_SID" ] || refuse "$_key already runs on $_to in session $_sid"
-  sw_grants_gate "$_key" "$_to" ||
-    refuse "the standing grants on $_to do not match the grants file ($_gate); render them (grants.sh render-$_to), then switch"
+  if ! sw_grants_gate "$_key" "$_to"; then
+    if [ "$_to" = agy ]; then refuse "cannot switch to agy: $_gate; preserve the current route until the owner verifies its approval policy"
+    else refuse "the standing grants on $_to do not match the grants file ($_gate); render them (grants.sh render-$_to), then switch"; fi
+  fi
   ao_lock registry || ao_die "$AO_E_BUSY" "the registry is being changed by another command; try again"
   _other=$(awk -F'\t' -v k="$_key" -v s="$_sid" '$1 !~ /^#/ && $1 != k && $4 == s { print $1; exit }' "$AO_REGISTRY")
   [ -z "$_other" ] || refuse "session $_sid already leads '$_other': one session per operator"
@@ -193,7 +201,13 @@ sw_verify() {
   else sw_say WAIT handoff "the outgoing session has not committed HANDOFF.md in $R_DIR yet (gone? switch.sh mark $_key handoff --cold REASON)"; fi
   # approvals: the grants must follow the operator before it is routed
   if sw_grants_gate "$_key" "$_tc"; then sw_say PASS approvals "$_gate"
+  elif [ "$_tc" = agy ]; then sw_say TODO approvals "$_gate; preserve the current route until the owner verifies its approval policy"
   else sw_say TODO approvals "$_gate (grants.sh render-$_tc, then verify again)"; fi
+  # An AGY client is not a model-family proof. The existing family/audit
+  # contract must resolve it before routing; never fall through to Claude.
+  if [ "$_fc" = agy ] || [ "$_tc" = agy ]; then
+    sw_say WAIT family "Antigravity model family and cross-family audit are not resolved; owner must verify the selected model before routing"
+  fi
   # routing
   if [ "$R_CLIENT" = "$_tc" ] && [ "$R_SID" = "$_ts" ]; then
     sw_say PASS routing "registry: $_tc $_ts"
@@ -228,7 +242,7 @@ sw_verify() {
   elif [ -n "$_fs" ] && [ "$_fs" != "$_ts" ] && [ -r "$_j" ] && grep -qF -- "$_fs" "$_j"; then sw_say TODO watchdog "$_j still names the old session $_fs"
   else sw_say PASS watchdog "the stall watch follows the registry; no quiet entry, no job on the old session"; fi
   # in-app steps
-  for _m in labels pins-claude pins-codex models; do
+  for _m in labels pins-claude pins-codex pins-agy models; do
     if sw_marked "$_m"; then sw_say PASS "$_m" "$(st_get "$_st" "done_$_m" | cut -d ' ' -f 2-)"; continue; fi
     case $_m in
       labels) _do="title the $_tc session \"$_nm\"; retitle or archive the $_fc one" ;;
@@ -239,6 +253,9 @@ sw_verify() {
       pins-codex)
         if [ "$_tc" != codex ] && [ "$_fc" != codex ]; then sw_say PASS "$_m" "no Codex side"; continue; fi
         if [ "$_tc" = codex ]; then _do="pin the Codex thread"; else _do="unpin the Codex thread"; fi ;;
+      pins-agy)
+        if [ "$_tc" != agy ] && [ "$_fc" != agy ]; then continue; fi
+        _do="owner confirms the exact incoming and outgoing Antigravity conversation visibility; native pin readback is unavailable" ;;
       models)
         _om=$(sed -n "s/^model\.$_tc=//p" "$R_DIR/operator.conf" 2>/dev/null | tail -n 1)
         _oe=$(sed -n "s/^effort\.$_tc=//p" "$R_DIR/operator.conf" 2>/dev/null | tail -n 1)
@@ -248,7 +265,8 @@ sw_verify() {
     sw_say TODO "$_m" "$_do, then: switch.sh mark $_key $_m --evidence '<the app's readback, or gap: ...>'"
   done
   # switch-in
-  if [ "$_fc" = "$_tc" ] || ! sw_family "$_fc"; then sw_say PASS switch-in "same model family: no audit"
+  if [ "$_fc" = agy ] || [ "$_tc" = agy ]; then sw_say WAIT switch-in "Antigravity client alone cannot establish a model family or satisfy cross-family review; preserve any pending audit"
+  elif [ "$_fc" = "$_tc" ] || ! sw_family "$_fc"; then sw_say PASS switch-in "same model family: no audit"
   elif [ "$R_AUDIT" = "done" ]; then sw_say PASS switch-in "audit recorded"
   else sw_say WAIT switch-in "audit $R_AUDIT: cross-review.sh writes it, the incoming session records it with lease.sh audit-done"; fi
   # ack
@@ -363,7 +381,7 @@ sw_check() {
   if [ ! -f "$_lk" ]; then printf 'no Oracle lock: %s (switch.sh oracle-lock take CLIENT --session ID)\n' "$_lk"; _bad=1
   else
     _hold=$(sed -n 's/^holder=//p' "$_lk" | head -n 1)
-    if sw_family "$_hold"; then printf 'oracle: %s (%s)\n' "$_hold" "$(sed -n 's/^session=//p' "$_lk" | head -n 1)"
+    if sw_client "$_hold"; then printf 'oracle: %s (%s)\n' "$_hold" "$(sed -n 's/^session=//p' "$_lk" | head -n 1)"
     else printf 'Oracle lock has no valid holder: %s\n' "$_lk"; _bad=1; fi
   fi
   exit "$_bad"
@@ -416,8 +434,8 @@ sw_oracle_lock() {
   case ${1:-show} in
     show) [ -f "$_lk" ] || ao_die "$AO_E_FAIL" "no Oracle lock: $_lk"; cat "$_lk" ;;
     take)
-      sw_family "${2-}" || ao_die "$AO_E_USAGE" "usage: switch.sh oracle-lock take claude|codex --session ID"
-      if [ "${3-}" != --session ] || ! ao_is_name "${4-}"; then ao_die "$AO_E_USAGE" "usage: switch.sh oracle-lock take claude|codex --session ID"; fi
+      sw_client "${2-}" || ao_die "$AO_E_USAGE" "usage: switch.sh oracle-lock take claude|codex|agy --session ID"
+      if [ "${3-}" != --session ] || ! ao_is_name "${4-}"; then ao_die "$AO_E_USAGE" "usage: switch.sh oracle-lock take claude|codex|agy --session ID"; fi
       printf 'holder=%s\nsession=%s\nsince=%s\nnote=The one active Oracle (K-13). Only the holder acts as Oracle; the other client stays dormant and redirects. Change only on the human'"'"'s word.\n' \
         "$2" "$4" "$AO_T_ISO" | ao_write_atomic "$_lk" || ao_die "$AO_E_FAIL" "cannot write $_lk"
       echo "Oracle lock: $2 ($4)" ;;

@@ -582,4 +582,33 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   assert_no_file "$KIT_DIR/private-bridge"
 }
 
+test_agy_creation_and_sync_are_additive_and_explicit() {
+  oracle_home
+  run install.sh operator studio --client agy --embedded
+  assert_rc 0
+  assert_has "$T/ops/oracle/operators/studio/operator.conf" "session.agy=studio"
+  assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "pending${TAB}agy"
+  # Dry-run adds the third client without changing old homes or the registry.
+  cp "$T/ops/oracle/operators/REGISTRY.tsv" "$T/registry-before"
+  cp "$AO_PROFILE" "$T/profile-before"
+  run install.sh --dry-run sync agy
+  assert_rc 0
+  assert_has "$T/out" "session.agy=Oracle"
+  cmp -s "$T/registry-before" "$T/ops/oracle/operators/REGISTRY.tsv" || _fail "dry sync changed routing"
+  cmp -s "$T/profile-before" "$AO_PROFILE" || _fail "dry sync changed profile"
+  run install.sh operator mailroom-agy
+  assert_rc 2
+  assert_has "$T/err" "reserved for a mailroom bridge"
+  run install.sh --dry-run bridge agy
+  if [ -r "$SCRIPTS/templates/mailroom/agy-AGENTS.md" ]; then
+    assert_rc 0
+    assert_has "$T/out" "manually create a conversation"
+    assert_has "$T/out" "no AGY skill root is assumed"
+  else
+    assert_rc 2
+    assert_has "$T/err" "missing packaged agy receiver template"
+  fi
+  assert_no_file "$T/ops/mailroom-agy"
+}
+
 ao_test_main "$0"

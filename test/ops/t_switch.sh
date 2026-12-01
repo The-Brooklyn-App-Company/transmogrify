@@ -210,4 +210,25 @@ test_lane_sh_is_a_deprecated_alias_of_switch_sh() {
   assert_eq "$rc_alias" "$rc" "same exit code as switch.sh"
 }
 
+test_agy_switch_never_infers_model_family_or_grants_parity() {
+  run switch.sh switch alpha --to agy --session conversation-new
+  assert_rc 0
+  run switch.sh mark alpha handoff --cold "old conversation unavailable"
+  assert_rc 0
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "WAIT  family"
+  assert_has "$T/out" "WAIT  routing"
+  assert_has "$T/out" "WAIT  switch-in"
+  assert_lacks "$T/out" "same model family"
+  assert_has "$T/home/operators/REGISTRY.tsv" "sid-alpha"
+  assert_no_file "$T/state/audit/alpha"
+  # A normal grant file cannot become an unsupported render-agy operation.
+  printf '# owner grants\n' >"$T/home/operators/GRANTS.md"
+  run switch.sh switch beta --to agy --session conversation-beta
+  assert_rc 5
+  assert_has "$T/err" "approval-policy verification is unavailable"
+  assert_no_file "$T/state/switch/beta"
+}
+
 ao_test_main "$0"

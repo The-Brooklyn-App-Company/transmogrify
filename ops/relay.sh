@@ -174,7 +174,7 @@ relay_deliver() {
 # relay_via_bridge  True when this row's message goes to the mailroom.
 relay_via_bridge() {
   [ "$AO_MR_ON" = on ] || return 1
-  case $OP_CLIENT in claude | codex) ;; *) return 1 ;; esac
+  case $OP_CLIENT in claude | codex | agy) ;; *) return 1 ;; esac
   ao_mr_addressable "$OP_SID"
 }
 
@@ -183,7 +183,11 @@ relay_via_bridge() {
 # pending list and any backoff are cleared.
 relay_ring() {
   _mode=queue
-  [ "$OP_CLIENT" != codex ] || _mode=$(ao_mr_mode "$pending" "$OP_KEY")
+  case $OP_CLIENT in codex | agy) _mode=$(ao_mr_mode "$pending" "$OP_KEY") ;; esac
+  if [ "$OP_CLIENT" = agy ] && [ "$_mode" = steer ]; then
+    relay_failed "unsupported operation: agy does not support steer mode (refused without queueing)"
+    return 0
+  fi
   if ! _ring=$(ao_mr_ring "$OP_CLIENT" "$OP_SID" "$OP_KEY" "$_mode" <"$msg"); then
     relay_failed "cannot write a ring in $AO_MR_DIR/$OP_CLIENT"
     return 0
@@ -198,7 +202,7 @@ relay_ring() {
 relay_row() {
   [ -z "$only_key" ] || [ "$OP_KEY" = "$only_key" ] || return 0
   ! ao_is_bridge_key "$OP_KEY" || return 0
-  case " $AO_RELAY_VENDORS " in *" $OP_CLIENT "*) ;; *)
+  case " $AO_RELAY_VENDORS agy " in *" $OP_CLIENT "*) ;; *)
     case $OP_CLIENT in
       file-only) return 0 ;;
       *) ao_log "$log" "to=$OP_KEY FAILED: unknown client '$OP_CLIENT'"; failures=$((failures + 1)); return 0 ;;
@@ -225,6 +229,16 @@ relay_row() {
   if [ "$OP_CLIENT" = codex ] && ! ao_codex_thread_addressable "$OP_SID"; then
     ao_log "$log" "to=$OP_KEY held: owner has no addressable Codex thread ID"
     return 0
+  fi
+  if [ "$OP_CLIENT" = agy ]; then
+    if [ "$AO_MR_ON" != on ]; then
+      ao_log "$log" "to=$OP_KEY held: agy requires relay_bridge=on (project-mailbox mailroom transport)"
+      return 0
+    fi
+    if ! ao_mr_addressable "$OP_SID" || ! ao_mr_agy_bind "$OP_DIR" "$OP_SID" >/dev/null 2>&1; then
+      ao_log "$log" "to=$OP_KEY held: agy recipient binding missing or mismatched"
+      return 0
+    fi
   fi
   if [ -n "$dry_run" ]; then
     printf 'would relay %s new and %s pending note(s) to %s via %s\n' \

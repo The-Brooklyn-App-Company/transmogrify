@@ -9,6 +9,7 @@
 #                    [--embedded | --home DIR]
 #                    [--model-claude M] [--effort-claude E]
 #                    [--model-codex M] [--effort-codex E]
+#                    [--model-agy M] [--effort-agy E]
 #                    [--owns URL]... [--contributes URL]...
 #        operator.sh [--yes] archive KEY
 #        operator.sh model KEY --client CLIENT --model M [--effort E] --words TEXT
@@ -27,7 +28,7 @@
 # command is safe.
 #
 # create   Asks (or takes from the options) the display name, the active
-#          client, and the model and effort for BOTH clients: decided once,
+#          client, and the model and effort for configured clients: decided once,
 #          now, with the owner, and recorded in operator.conf
 #          (model.<client>, effort.<client>). Then `install.sh operator`.
 #          Steps: home, models, session (the session is created with that
@@ -127,12 +128,12 @@ op_create() {
   shift || true
   op_key "$_key"
   _name='' _client='' _where='' _wdir=''
-  _mc='' _ec='' _mx='' _ex=''
+  _mc='' _ec='' _mx='' _ex='' _ma='' _ea=''
   _pass=$(ao_tmp pass)
   : >"$_pass"
   while [ $# -gt 0 ]; do
     case $1 in
-      --name | --client | --home | --model-claude | --effort-claude | --model-codex | --effort-codex | --owns | --contributes)
+      --name | --client | --home | --model-claude | --effort-claude | --model-codex | --effort-codex | --model-agy | --effort-agy | --owns | --contributes)
         [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "$1 needs a value"
         case $1 in
           --name) _name=$2 ;;
@@ -142,6 +143,8 @@ op_create() {
           --effort-claude) _ec=$2 ;;
           --model-codex) _mx=$2 ;;
           --effort-codex) _ex=$2 ;;
+          --model-agy) _ma=$2 ;;
+          --effort-agy) _ea=$2 ;;
           --owns | --contributes) printf '%s\n%s\n' "$1" "$2" >>"$_pass" ;;
         esac
         shift ;;
@@ -155,17 +158,31 @@ op_create() {
   ao_explain "Create the operator \"$_key\"" \
     "An operator owns one outcome: one home (its own repository) plus the work" \
     "repositories it declares. Its model and effort are decided now, with you," \
-    "for both clients, and never changed by the operator itself."
+    "for its configured clients, and never changed by the operator itself."
   ao_ask _name "Display name (the session title)" "${_name:-$_key}" ao_is_line
-  ao_ask _client "Client it starts on (claude or codex)" "${_client:-$(ao_cfg relay_default claude)}" ao_is_client
+  ao_ask _client "Client it starts on (claude, codex or agy)" "${_client:-$(ao_cfg relay_default claude)}" ao_is_client
   ao_explain "Model and effort" \
     "Set once, at creation, for each client. The operator spawns cheaper or" \
     "stronger subagents as its work needs, but its own model changes only" \
     "through \`operator.sh model\`, on your word."
-  ao_ask _mc "Claude model" "${_mc:-$(op_cfg_model claude model)}" ao_is_word
-  ao_ask _ec "Claude effort" "${_ec:-$(op_cfg_model claude effort)}" ao_is_effort
-  ao_ask _mx "Codex model" "${_mx:-$(op_cfg_model codex model)}" ao_is_word
-  ao_ask _ex "Codex effort" "${_ex:-$(op_cfg_model codex effort)}" ao_is_effort
+  if [ "$_client" != agy ]; then
+    ao_ask _mc "Claude model" "${_mc:-$(op_cfg_model claude model)}" ao_is_word
+    ao_ask _ec "Claude effort" "${_ec:-$(op_cfg_model claude effort)}" ao_is_effort
+    ao_ask _mx "Codex model" "${_mx:-$(op_cfg_model codex model)}" ao_is_word
+    ao_ask _ex "Codex effort" "${_ex:-$(op_cfg_model codex effort)}" ao_is_effort
+  fi
+  if [ "$_client" = agy ] || [ -n "$_ma$_ea" ]; then
+    ao_ask _ma "Antigravity model (manually selected and known)" "${_ma:-$(op_cfg_model agy model)}" ao_is_word
+    ao_ask _ea "Antigravity effort" "${_ea:-$(op_cfg_model agy effort)}" ao_is_effort
+  fi
+  if [ -n "$_ma" ] && op_row "$_key"; then
+    _was_m=$(ao_conf_get "$R_DIR/operator.conf" model.agy)
+    _was_e=$(ao_conf_get "$R_DIR/operator.conf" effort.agy)
+    if { [ -n "$_was_m" ] && [ "$_was_m" != "$_ma" ]; } ||
+      { [ -n "$_was_e" ] && [ "$_was_e" != "$_ea" ]; }; then
+      refuse "recorded Antigravity model/effort differs; use operator.sh model on the owner's word, never create to change an existing model"
+    fi
+  fi
   ao_confirm "Create \"$_name\" ($_key) on $_client now?" || refuse "not confirmed"
   set -- "$_key" --name "$_name" --client "$_client"
   case $_where in embedded) set -- "$@" --embedded ;; home) set -- "$@" --home "$_wdir" ;; esac
@@ -173,7 +190,8 @@ op_create() {
   sh "$AO_SCRIPTS/install.sh" operator "$@" </dev/null || ao_die "$AO_E_FAIL" "install.sh operator failed"
   op_row "$_key" || ao_die "$AO_E_FAIL" "no registry row for $_key after install"
   _conf=$R_DIR/operator.conf
-  for _kv in "model.claude=$_mc" "effort.claude=$_ec" "model.codex=$_mx" "effort.codex=$_ex"; do
+  for _kv in "model.claude=$_mc" "effort.claude=$_ec" "model.codex=$_mx" "effort.codex=$_ex" "model.agy=$_ma" "effort.agy=$_ea"; do
+    [ -n "${_kv#*=}" ] || continue
     ao_conf_set "$_conf" "${_kv%%=*}" "${_kv#*=}" || ao_die "$AO_E_FAIL" "cannot write $_conf"
   done
   ao_git_commit "$R_DIR" "Record $_key's models, chosen at creation" operator.conf ||
@@ -190,15 +208,28 @@ op_verify_create() {
   _conf=$R_DIR/operator.conf
   if [ -f "$_conf" ]; then ao_step PASS home "$R_DIR"; else ao_step TODO home "no $_conf: install.sh operator $_key"; fi
   _m=$(ao_conf_get "$_conf" "model.$_cl") _e=$(ao_conf_get "$_conf" "effort.$_cl")
-  if [ -n "$_m" ]; then ao_step PASS models "$_cl: $_m${_e:+, effort $_e} (other client: $(ao_conf_get "$_conf" "model.$( [ "$_cl" = claude ] && echo codex || echo claude)"))"
+  if [ -n "$_m" ] && [ "$_cl" = agy ]; then ao_step PASS models "agy: $_m${_e:+, effort $_e} (owner's recorded choice; native model readback unavailable)"
+  elif [ -n "$_m" ]; then ao_step PASS models "$_cl: $_m${_e:+, effort $_e} (other client: $(ao_conf_get "$_conf" "model.$( [ "$_cl" = claude ] && echo codex || echo claude)"))"
   else ao_step TODO models "decide the $_cl model with the owner, then: operator.sh model $_key --client $_cl --model M --words \"...\""; fi
+  if [ "$_cl" = agy ]; then
+    if op_sid_set "$R_SID" && op_marked model-readback &&
+      [ "$(ao_st_get "$_st" done_model-readback_context)" = "$_cl $R_SID $_m $_e" ]; then
+      ao_step PASS model-readback "$(ao_st_get "$_st" done_model-readback | cut -d ' ' -f 2-)"
+    else ao_step TODO model-readback "owner confirms model $_m${_e:+ and effort $_e} in the manually created exact conversation; native API readback is unavailable. Then: operator.sh mark $_key model-readback --evidence '<observed app state>'"; fi
+    if op_sid_set "$R_SID" && command -v ao_mr_agy_bind >/dev/null 2>&1 &&
+      ao_mr_agy_bind "$R_DIR" "$R_SID" >/dev/null 2>&1; then
+      ao_step PASS agy-binding "configured project/workspace/mailbox matches the exact conversation; handling is separate"
+    else ao_step TODO agy-binding "set agy.project in operator.conf, with optional agy.conversation (must match the id), agy.workspace (default this home) and agy.mailbox (default workspace/mailbox); canonical workspace/mailbox/inbox/outbox must already exist. Then record the session; no automatic mkdir or rebind"; fi
+  fi
   if op_sid_set "$R_SID"; then ao_step PASS session "registry: $R_CLIENT $R_SID"
   else ao_step TODO session "create the $_cl session in $R_DIR with model ${_m:-?}${_e:+ and effort $_e} chosen at creation; then: operator.sh session $_key <id>"; fi
   for _mk in title pin; do
     if op_marked "$_mk"; then ao_step PASS "$_mk" "marked"; continue; fi
     case $_mk in
       title) _do="title the session \"$_nm\"" ;;
-      pin) _do="pin it in the $_cl sidebar (active operators are pinned; docs/operations/conventions.md)" ;;
+      pin)
+        if [ "$_cl" = agy ]; then _do="confirm the exact Antigravity conversation is visible to the owner; native pin readback is unavailable (record the observed app state with --evidence)"
+        else _do="pin it in the $_cl sidebar (active operators are pinned; docs/operations/conventions.md)"; fi ;;
     esac
     ao_step TODO "$_mk" "$_do, then: operator.sh mark $_key $_mk"
   done
@@ -325,6 +356,7 @@ op_verify_archive() {
     ao_step PASS jobs "no timed job names $_key"
   fi
   if op_marked sidebar; then ao_step PASS sidebar "marked"
+  elif [ "$R_CLIENT" = agy ]; then ao_step TODO sidebar "owner confirms the exact Antigravity conversation has been retired from active use; native pin/archive readback is unavailable. Then: operator.sh mark $_key sidebar --evidence '<observed app state>'"
   elif [ "$R_CLIENT" = codex ]; then ao_step TODO sidebar "unpin and archive the Codex thread \"$R_NAME\", then: operator.sh mark $_key sidebar"
   else ao_step TODO sidebar "unpin the Claude session \"$R_NAME\" and move it to \"Inactive Operators\" (or archive it), then: operator.sh mark $_key sidebar"; fi
   if [ "$AO_STEPS_LEFT" -gt 0 ]; then
@@ -360,7 +392,7 @@ op_model() {
     esac
     shift
   done
-  ao_is_client "$_c" || ao_die "$AO_E_USAGE" "--client must be claude or codex"
+  ao_is_client "$_c" || ao_die "$AO_E_USAGE" "--client must be claude, codex or agy"
   ao_is_word "$_m" || ao_die "$AO_E_USAGE" "--model needs a model id"
   [ -z "$_e" ] || ao_is_effort "$_e" || ao_die "$AO_E_USAGE" "--effort must be a lowercase word"
   ao_is_line "$_w" || refuse "a model change is the owner's decision (K-26): quote their words on one line with --words"
@@ -400,12 +432,25 @@ op_session() {
   shift 2 2>/dev/null || ao_die "$AO_E_USAGE" "usage: operator.sh session KEY ID [--client CLIENT]"
   _c=''
   if [ "${1-}" = --client ]; then
-    ao_is_client "${2-}" || ao_die "$AO_E_USAGE" "--client must be claude or codex"
+    ao_is_client "${2-}" || ao_die "$AO_E_USAGE" "--client must be claude, codex or agy"
     _c=$2
   fi
   if ! ao_is_name "$_key" || ! ao_registry_has "$_key"; then ao_die "$AO_E_USAGE" "no registry row for '$_key'"; fi
   if ! ao_mr_addressable "$_id" || ! op_sid_set "$_id"; then ao_die "$AO_E_USAGE" "invalid session id '$_id'"; fi
   ao_lock registry || ao_die "$AO_E_BUSY" "the registry is being written; try again"
+  # The existing registry and operator.conf remain the only identity sources.
+  op_row "$_key" || ao_die "$AO_E_USAGE" "no registry row for '$_key'"
+  _target_client=${_c:-$R_CLIENT}
+  if [ "$_key" != "$AO_ORACLE_KEY" ] && ! ao_is_bridge_key "$_key" &&
+    op_sid_set "$R_SID" && [ "$_target_client" != "$R_CLIENT" ] &&
+    { [ "$_target_client" = agy ] || [ "$R_CLIENT" = agy ]; }; then
+    refuse "use switch.sh switch for an active operator's client change; session records an exact id without bypassing the switch-in audit"
+  fi
+  if [ "$_target_client" = agy ]; then
+    if ! command -v ao_mr_agy_bind >/dev/null 2>&1 || ! ao_mr_agy_bind "$R_DIR" "$_id" >/dev/null 2>&1; then
+      refuse "Antigravity binding is missing or does not match this conversation; configure agy.project and canonical workspace/mailbox/inbox/outbox in operator.conf before recording the id"
+    fi
+  fi
   # Checked under the lock, so two assignments cannot both pass.
   _other=$(awk -F'\t' -v k="$_key" -v s="$_id" '$1 !~ /^#/ && $1 != k && $4 == s { print $1; exit }' "$AO_REGISTRY")
   [ -z "$_other" ] || refuse "$_id already leads '$_other': one session per row"
@@ -592,7 +637,7 @@ op_verify() {
   echo "$_kind of $_key complete."
 }
 
-OP_MARKS='title pin handoff sidebar apply archive-old'
+OP_MARKS='title pin handoff sidebar apply archive-old model-readback'
 
 op_mark() {
   _key=${1-} _step=${2-}
@@ -606,6 +651,19 @@ op_mark() {
   fi
   _st=$(op_state "$_key")
   [ -f "$_st" ] || ao_die "$AO_E_USAGE" "no open routine for $_key"
+  op_row "$_key" || ao_die "$AO_E_USAGE" "no registry row for '$_key'"
+  if [ "${R_CLIENT:-$(ao_st_get "$_st" client)}" = agy ] && [ "$_step" != handoff ]; then
+    if [ "${1-}" != --evidence ] || ! ao_is_line "${2-}"; then
+      ao_die "$AO_E_USAGE" "Antigravity marks need --evidence with the owner's observed app state; no native readback is assumed"
+    fi
+    op_sid_set "$R_SID" || refuse "record the exact Antigravity conversation before marking its app state"
+    _note="owner evidence: $2"
+    if [ "$_step" = model-readback ]; then
+      _mc=$(ao_conf_get "$R_DIR/operator.conf" model.agy)
+      _ec=$(ao_conf_get "$R_DIR/operator.conf" effort.agy)
+      ao_st_set "$_st" done_model-readback_context "agy $R_SID $_mc $_ec"
+    fi
+  fi
   ao_st_set "$_st" "done_$_step" "$AO_T_EPOCH $_note"
   echo "marked $_step for $_key"
 }

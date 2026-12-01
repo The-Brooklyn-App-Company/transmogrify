@@ -78,9 +78,12 @@ ao_mr_init() {
 
 # ao_mr_first_tier SIDE  The tier a healthy SIDE delivers by.
 ao_mr_first_tier() {
-  if [ "$1" = codex ]; then echo t1-native
-  elif [ "$AO_MR_T1" = socket ]; then echo t1-socket
-  else echo t2-bridge; fi
+  case $1 in
+    codex) echo t1-native ;;
+    agy) echo t1-agy-file ;;
+    claude) [ "$AO_MR_T1" = socket ] && echo t1-socket || echo t2-bridge ;;
+    *) echo none ;;
+  esac
 }
 
 # ao_mr_bridge CLIENT  Set MR_B_NAME, MR_B_HOME and MR_B_SID from the
@@ -135,7 +138,7 @@ ao_mr_mode() {
 ao_mr_ring() {
   _mr_dir=$AO_MR_DIR/$1
   _mr_ext=.md
-  [ "$1" != codex ] || _mr_ext=--$4.md
+  case $1 in codex | agy) _mr_ext=--$4.md ;; esac
   mkdir -p "$_mr_dir" || return 1
   _mr_rand=$(od -An -tx1 -N3 /dev/urandom | tr -d ' \n')
   _mr_tmp=$(mktemp "$_mr_dir/.tmp.XXXXXX") || return 1
@@ -471,14 +474,32 @@ _ao_mr_fence_py() {
   /usr/bin/python3 -I "$AO_SCRIPTS/lib/mailroom-fence.py" "$@" </dev/null
 }
 
-# _ao_mr_fence_handle_releases FILE  Process RELEASED lines emitted by
+_ao_mr_agy_py() {
+  [ -x /usr/bin/python3 ] || { ao_warn "cannot run mailroom-agy-adapter.py: /usr/bin/python3 missing"; return 1; }
+  /usr/bin/python3 -I "$AO_SCRIPTS/lib/mailroom-agy-adapter.py" "$@" </dev/null
+}
+
+# ao_mr_agy_bind OPERATOR_DIR CONVERSATION_ID  Validate and print
+# workspace<TAB>mailbox<TAB>project_id for an agy operator; fails closed.
+ao_mr_agy_bind() {
+  _ao_mr_agy_py bind --operator-dir "$1" --conversation "$2" --tsv 2>/dev/null
+}
+
+# _ao_mr_fence_handle_releases FILE [SIDE]  Process RELEASED lines emitted by
 # mailroom-fence.py: receipt telemetry is already durable under its target lock.
 _ao_mr_fence_handle_releases() {
   [ -f "$1" ] || return 0
-  while IFS="$AO_TAB" read -r _mr_rk _mr_rt _mr_rs _mr_rtr _mr_rr _mr_ra _mr_rest; do
+  _mr_fh_side=${2:-codex}
+  while IFS="$AO_TAB" read -r _mr_rk _mr_rt _mr_rs _mr_rtr _mr_rr _mr_ra _mr_rh _mr_rest; do
     [ "$_mr_rk" = RELEASED ] || continue
-    rm -f "$AO_MR_DIR/codex/.watcher/unknown/$_mr_rr" "$(_ao_mr_marker alarmed "unknown-$_mr_rr")"
-    if [ "$_mr_rs" = unknown ]; then
+    rm -f "$AO_MR_DIR/$_mr_fh_side/.watcher/unknown/$_mr_rr" "$(_ao_mr_marker alarmed "unknown-$_mr_rr")"
+    if [ "$_mr_fh_side" = agy ]; then
+      if [ "$_mr_rs" = unknown ]; then
+        ao_mr_event unknown-resolved agy "$_mr_rr" "terminal receipt (${_mr_rh:-completed}, file handling only; nativeInputConfirmed=false) for $_mr_rt ($_mr_ra)"
+      else
+        ao_mr_event agy-settled agy "$_mr_rr" "terminal receipt (${_mr_rh:-completed}, file handling only; nativeInputConfirmed=false) for $_mr_rt ($_mr_ra)"
+      fi
+    elif [ "$_mr_rs" = unknown ]; then
       ao_mr_event unknown-resolved codex "$_mr_rr" "input/terminal evidence found in target rollout: it arrived"
     else
       ao_mr_event fence-released codex "$_mr_rr" "input/terminal evidence confirmed for $_mr_rt ($_mr_ra)"
@@ -492,11 +513,11 @@ _ao_mr_doorbell_hold_cb() {
   ao_gate doorbell || _mr_dh_held=1
 }
 
-# ao_mr_check_dispatch_route RING  Freshly resolve ownership, route and
-# holds immediately before Codex dispatch.
+# ao_mr_check_dispatch_route RING [SIDE]  Freshly resolve ownership, route and
+# holds immediately before dispatch.
 # Prints ALLOW|HOLD|REROUTED ...; exits 0 allow, 10 hold, 11 rerouted.
 ao_mr_check_dispatch_route() {
-  _mr_cr_side=codex _mr_cr_ring=$1
+  _mr_cr_side=${2:-codex} _mr_cr_ring=$1
   case $_mr_cr_ring in *.md) ao_is_name "$_mr_cr_ring" ;; *) false ;; esac || { echo "HOLD bad-ring"; return 10; }
   if ao_hold_active "$AO_STATE/mailroom-pause"; then
     echo "HOLD mailroom-pause"
@@ -532,31 +553,36 @@ ao_mr_check_dispatch_route() {
 _ao_mr_rings() {
   _mr_rf=0
   [ -n "$_mr_dry" ] || _ao_mr_t1_stranded
-  for _mr_side in claude codex; do
+  for _mr_side in claude codex agy; do
     # A claim left by an interrupted run: the send may have happened, so it
-    # is filed as unknown and never sent again (K-28). On Codex it stays fenced.
+    # is filed as unknown and never sent again (K-28). Codex and AGY stay fenced.
     for _mr_c in "$AO_MR_DIR/$_mr_side/.claimed"/*.md; do
       [ -f "$_mr_c" ] || continue
       [ -n "$_mr_dry" ] && continue
       _mr_b=${_mr_c##*/}
       _mr_st=unknown
-      if [ "$_mr_side" = claude ]; then
-        _mr_t=t3-headless
-      else
-        _mr_t=t3-cli-queue
-        _mr_mout=$(_ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/codex" --target "${_mr_b%%--*}" \
-          --ring "$_mr_b" --ring-file "$_mr_c" --transport t3-cli-queue) || {
-            ao_warn "cannot adopt interrupted $_mr_b; artifact preserved"; continue;
-          }
-        _mr_own=$(printf '%s\n' "$_mr_mout" | awk -F '\t' -v r="$_mr_b" '$1 == "INTERRUPTED" && $2 == r { print $3 }')
-        [ "$_mr_own" != accepted ] || _mr_st=accepted
-      fi
+      case $_mr_side in
+        claude)
+          _mr_t=t3-headless ;;
+        codex | agy)
+          [ "$_mr_side" = codex ] && _mr_t=t3-cli-queue || _mr_t=t1-agy-file
+          _mr_mout=$(_ao_mr_fence_py mark-interrupted --dir "$AO_MR_DIR/$_mr_side" --target "${_mr_b%%--*}" \
+            --ring "$_mr_b" --ring-file "$_mr_c" --transport "$_mr_t") || {
+              ao_warn "cannot adopt interrupted $_mr_b; artifact preserved"; continue;
+            }
+          _mr_own=$(printf '%s\n' "$_mr_mout" | awk -F '\t' -v r="$_mr_b" '$1 == "INTERRUPTED" && $2 == r { print $3 }')
+          [ "$_mr_own" != accepted ] || _mr_st=accepted ;;
+      esac
       ao_mr_file "$_mr_side" "$_mr_b" "$_mr_t" - "$_mr_st" "${_mr_c%/*}" interrupted || continue
       [ "$_mr_st" != accepted ] || continue
-      [ "$_mr_side" != codex ] || _ao_mr_touch "$AO_MR_DIR/codex/.watcher/unknown/$_mr_b" ||
-        ao_warn "could not mark $_mr_b for reconciliation"
+      case $_mr_side in
+        codex | agy)
+          _ao_mr_touch "$AO_MR_DIR/$_mr_side/.watcher/unknown/$_mr_b" ||
+            ao_warn "could not mark $_mr_b for reconciliation"
+          ao_mr_event unknown "$_mr_side" "$_mr_b" "interrupted claim; kept fenced and not sent again"
+          continue ;;
+      esac
       ao_mr_event unknown "$_mr_side" "$_mr_b" "interrupted fallback; not sent again"
-      [ "$_mr_side" != codex ] || continue
       _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
       if [ ! -e "$_mr_am" ] && _ao_mr_alarm "mailroom-unknown-$_mr_side" "Mailroom: a fallback for $_mr_b was interrupted; it may or may not have arrived and is not sent again. Check the target (docs/operations/mailroom.md)."; then
         _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
@@ -611,11 +637,11 @@ _ao_mr_rings() {
       fi
       _ao_mr_route
       case $? in 1) ;; 2) continue ;; *)
-        if [ "$_mr_side" = claude ]; then
-          _ao_mr_ring_claude || _mr_rf=1
-        else
-          _ao_mr_ring_codex || _mr_rf=1
-        fi ;;
+        case $_mr_side in
+          claude) _ao_mr_ring_claude || _mr_rf=1 ;;
+          codex) _ao_mr_ring_codex || _mr_rf=1 ;;
+          agy) _ao_mr_ring_agy || _mr_rf=1 ;;
+        esac ;;
       esac
       [ -f "$_mr_r" ] || continue
       # A ring to the Oracle that waits is tier 4's to report (a push), so
@@ -704,6 +730,25 @@ _ao_mr_unknowns() {
         fi ;;
     esac
   done
+  if [ -d "$AO_MR_DIR/agy/.watcher" ]; then
+    _mr_afout=$(ao_tmp mr-agy-fence)
+    _ao_mr_fence_py reconcile-all --dir "$AO_MR_DIR/agy" >"$_mr_afout" 2>/dev/null || {
+      ao_warn "could not reconcile every AGY target"; _mr_uf=1;
+    }
+    _ao_mr_fence_handle_releases "$_mr_afout" agy
+    for _mr_u in "$AO_MR_DIR/agy/.watcher/unknown"/*.md; do
+      [ -f "$_mr_u" ] || continue
+      _mr_b=${_mr_u##*/}
+      [ "$(ao_mr_age "$_mr_u")" -ge "$AO_MR_ABSENT" ] || continue
+      _mr_am=$(_ao_mr_marker alarmed "unknown-$_mr_b")
+      if [ ! -e "$_mr_am" ]; then
+        ao_mr_event unknown agy "$_mr_b" "outcome unknown with no matching terminal receipt; kept fenced and not sent again"
+        if _ao_mr_alarm "mailroom-unknown-agy" "Mailroom: AGY ring $_mr_b has an unconfirmed outcome with no terminal receipt; it is kept fenced and is not sent again. Inspect mailroom.sh fence status --side agy."; then
+          _ao_mr_touch "$_mr_am" "$AO_T_EPOCH" || _mr_uf=1
+        fi
+      fi
+    done
+  fi
   return "$_mr_uf"
 }
 
@@ -863,6 +908,94 @@ _ao_mr_ring_codex() {
   return 1
 }
 
+# _ao_mr_ring_agy  First-tier host-owned AGY project-mailbox delivery:
+# per-target FIFO fence reservation -> exclusive file queue into the bound
+# project mailbox -> same-attempt terminal receipt observation on reconcile.
+# Unsupported steer rings are refused explicitly and never silently queued.
+_ao_mr_ring_agy() {
+  _mr_mode=queue
+  case $_mr_b in *--steer.md) _mr_mode=steer ;; esac
+  if [ "$_mr_mode" = steer ]; then
+    ao_mr_event unsupported-steer agy "$_mr_b" "steer unsupported on agy; refused without queueing"
+    _mr_am=$(_ao_mr_marker alarmed "unsupported-steer-$_mr_b")
+    if [ ! -e "$_mr_am" ] && _ao_mr_alarm "mailroom-unsupported-agy" "Mailroom: AGY ring $_mr_b requested steer mode, which AGY file transport does not support; refused without queueing."; then
+      _ao_mr_touch "$_mr_am" "$AO_T_EPOCH"
+    fi
+    return 1
+  fi
+  _mr_fout=$(ao_tmp mr-agy-fence)
+  _ao_mr_fence_py reconcile --dir "$AO_MR_DIR/agy" --target "$_mr_sid" >"$_mr_fout" 2>/dev/null
+  _mr_frc=$?
+  _ao_mr_fence_handle_releases "$_mr_fout" agy
+  [ "$_mr_frc" -eq 0 ] || return 0
+  if [ -z "${_mr_odir:-}" ] || ! _mr_bind=$(ao_mr_agy_bind "$_mr_odir" "$_mr_sid"); then
+    ao_mr_event agy-bind-refused agy "$_mr_b" "missing or mismatched agy binding for $_mr_key ($_mr_sid)"
+    return 1
+  fi
+  IFS="$AO_TAB" read -r _mr_aw _mr_am _mr_ap <<EOF
+$_mr_bind
+EOF
+  _ao_mr_claim || return 0
+  _ao_mr_fence_py reserve --dir "$AO_MR_DIR/agy" --target "$_mr_sid" \
+    --ring "$_mr_b" --ring-file "$_mr_c" --transport t1-agy-file \
+    --agy-workspace "$_mr_aw" --agy-mailbox "$_mr_am" --agy-project "$_mr_ap" >"$_mr_fout" 2>/dev/null
+  _mr_frc=$?
+  _ao_mr_fence_handle_releases "$_mr_fout" agy
+  if [ "$_mr_frc" -ne 0 ]; then
+    _ao_mr_unclaim
+    return 0
+  fi
+  _mr_aid=$(awk -F'\t' '$1 == "RESERVED" { print $2; exit }' "$_mr_fout")
+  _mr_adig=$(awk -F'\t' '$1 == "RESERVED" { print $3; exit }' "$_mr_fout")
+  if [ -z "$_mr_aid" ] || [ -z "$_mr_adig" ]; then
+    _ao_mr_unclaim
+    return 1
+  fi
+  if ! _ao_mr_fence_py body --dir "$AO_MR_DIR/agy" --ring "$_mr_b" --ring-file "$_mr_c" >"$_mr_msg"; then
+    if _ao_mr_unclaim; then
+      _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/agy" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 ||
+        ao_warn "cannot release refused AGY fence attempt $_mr_aid"
+    fi
+    return 1
+  fi
+  if ! ao_mr_check_dispatch_route "$_mr_b" agy >"$_mr_out" 2>&1; then
+    if _ao_mr_unclaim; then
+      _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/agy" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 ||
+        ao_warn "cannot release held AGY fence attempt $_mr_aid"
+    fi
+    return 0
+  fi
+  : >"$_mr_out"
+  _ao_mr_agy_py queue --workspace "$_mr_aw" --mailbox "$_mr_am" \
+    --conversation "$_mr_sid" --project "$_mr_ap" \
+    --attempt "$_mr_aid" --message-file "$_mr_msg" --digest "$_mr_adig" --mode queue >"$_mr_out" 2>&1
+  _mr_qrc=$?
+  if [ "$_mr_qrc" -eq 0 ]; then
+    _ao_mr_fence_py record-outcome --dir "$AO_MR_DIR/agy" --target "$_mr_sid" \
+      --attempt "$_mr_aid" --outcome accepted >/dev/null 2>&1 ||
+      ao_warn "cannot record accepted AGY fence outcome for $_mr_b"
+    ao_mr_file agy "$_mr_b" t1-agy-file queue accepted "${_mr_c%/*}" file-queued || ao_warn "cannot file $_mr_b"
+    ao_mr_event agy-queued agy "$_mr_b" "attempt=$_mr_aid queued in project mailbox (file intent only; nativeInputConfirmed=false)"
+    return 0
+  fi
+  if [ "$_mr_qrc" -eq 2 ]; then
+    if _ao_mr_unclaim; then
+      _ao_mr_fence_py release-refused --dir "$AO_MR_DIR/agy" --target "$_mr_sid" --attempt "$_mr_aid" >/dev/null 2>&1 ||
+        ao_warn "cannot release refused AGY fence attempt $_mr_aid"
+    fi
+    ao_mr_event agy-queue-refused agy "$_mr_b" "$(tr '\n' ' ' <"$_mr_out" | cut -c 1-240)"
+    return 1
+  fi
+  _mr_det=$(tr '\n' ' ' <"$_mr_out" | cut -c 1-200)
+  _ao_mr_fence_py record-outcome --dir "$AO_MR_DIR/agy" --target "$_mr_sid" \
+    --attempt "$_mr_aid" --outcome unknown >/dev/null 2>&1 ||
+    ao_warn "cannot record unknown AGY fence outcome for $_mr_b"
+  ao_mr_file agy "$_mr_b" t1-agy-file queue unknown "${_mr_c%/*}" publication-unknown || ao_warn "cannot file $_mr_b"
+  _ao_mr_touch "$AO_MR_DIR/agy/.watcher/unknown/$_mr_b" || ao_warn "could not mark $_mr_b for reconciliation"
+  ao_mr_event unknown agy "$_mr_b" "attempt=$_mr_aid publication outcome unknown; kept fenced and not sent again: $_mr_det"
+  return 1
+}
+
 # _ao_mr_route  Before a fallback, re-check who owns the ring's operator now
 # (registry, lease, gate): 0 deliver as named; 1 hold (the gate says no, or
 # the owner has no addressable session; the alarm still runs); 2 the owner
@@ -871,11 +1004,11 @@ _ao_mr_ring_codex() {
 # only doorbells (key .doorbell) are delivered as named. Sets _mr_key.
 _ao_mr_route_cb() {
   [ "$OP_KEY" = "$_mr_key" ] || return 0
-  _mr_found=1 _mr_osid=$OP_SID _mr_ocl=$OP_CLIENT _mr_ogate=0
+  _mr_found=1 _mr_osid=$OP_SID _mr_ocl=$OP_CLIENT _mr_odir=$OP_DIR _mr_ogate=0
   ao_gate relay || _mr_ogate=1
 }
 # _ao_mr_owner RING  Set _mr_key from the ring's name and _mr_found,
-# _mr_osid, _mr_ocl, _mr_ogate from the registry as it is now. Returns 0
+# _mr_osid, _mr_ocl, _mr_odir, _mr_ogate from the registry as it is now. Returns 0
 # for a doorbell (key .doorbell: delivered as named, _mr_found empty) or an
 # operator in the registry, 1 otherwise.
 _ao_mr_owner() {
@@ -883,7 +1016,7 @@ _ao_mr_owner() {
   _mr_key=${_mr_key%--steer.md}
   _mr_key=${_mr_key%--queue.md}
   _mr_key=$(printf '%s\n' "${_mr_key%.md}" | sed 's/-[0-9]\{8\}T[0-9]\{6\}\(-[0-9a-f]\{6\}\)\{0,1\}\(-[0-9]\{1,3\}\)\{0,1\}$//')
-  _mr_found='' _mr_osid='' _mr_ocl='' _mr_ogate=0
+  _mr_found='' _mr_osid='' _mr_ocl='' _mr_odir='' _mr_ogate=0
   [ "$_mr_key" != .doorbell ] || return 0
   ao_is_name "$_mr_key" && ao_registry_has "$_mr_key" || return 1
   ao_registry_each _ao_mr_route_cb
@@ -894,7 +1027,7 @@ _ao_mr_route() {
   [ "$_mr_key" != .doorbell ] || return 0
   [ "$_mr_ogate" -eq 0 ] || return 1
   [ "$_mr_ocl" != "$_mr_side" ] || [ "$_mr_osid" != "$_mr_sid" ] || return 0
-  case $_mr_ocl in claude | codex) ;; *) return 1 ;; esac
+  case $_mr_ocl in claude | codex | agy) ;; *) return 1 ;; esac
   ao_mr_addressable "$_mr_osid" || return 1
   _mr_nm=queue
   case $_mr_b in *--steer.md) _mr_nm=steer ;; esac
@@ -914,12 +1047,14 @@ _ao_mr_route() {
 # proves submission, and an unrelated delivery proves nothing about NOTE.
 ao_mr_note_received() {
   _mr_nk=-$AO_ORACLE_KEY-$(ao_slug "${1%.md}")
-  for _mr_sd in claude codex; do
+  for _mr_sd in claude codex agy; do
     _mr_lg=$AO_MR_DIR/$_mr_sd/delivered/log.tsv
     [ -f "$_mr_lg" ] || continue
     # Ring names are single words (ao_mr_ring).
     # shellcheck disable=SC2013
-    for _mr_rn in $(awk -F'\t' -v k="--$AO_ORACLE_KEY-" -v at="$2" 'index($3, k) && $2 >= at && $6 == "ok" && $5 != "resolve" { print $3 }' "$_mr_lg"); do
+    for _mr_rn in $(awk -F'\t' -v k="--$AO_ORACLE_KEY-" -v at="$2" -v sd="$_mr_sd" '
+      index($3, k) && $2 >= at && $6 == "ok" && (sd == "agy" ? ($5 == "resolve" && $8 == "terminal-receipt") : $5 != "resolve") { print $3 }
+    ' "$_mr_lg"); do
       _mr_rf=$AO_MR_DIR/$_mr_sd/delivered/$_mr_rn
       [ -f "$_mr_rf" ] || continue
       grep -qF -- "$_mr_nk" "$_mr_rf" && return 0
@@ -1200,10 +1335,17 @@ _ao_mr_prune() {
         unknown-*)
           _mr_un=${_mr_n#unknown-}
           [ -f "$AO_MR_DIR/codex/.watcher/unknown/$_mr_un" ] ||
-            [ -f "$AO_MR_DIR/codex/.watcher/fence/${_mr_un%%--*}.json" ] || rm -f "$_mr_m"
+            [ -f "$AO_MR_DIR/codex/.watcher/fence/${_mr_un%%--*}.json" ] ||
+            [ -f "$AO_MR_DIR/agy/.watcher/unknown/$_mr_un" ] ||
+            [ -f "$AO_MR_DIR/agy/.watcher/fence/${_mr_un%%--*}.json" ] || rm -f "$_mr_m"
+          continue ;;
+        unsupported-steer-*)
+          _mr_us=${_mr_n#unsupported-steer-}
+          [ -f "$AO_MR_DIR/agy/$_mr_us" ] || rm -f "$_mr_m"
           continue ;;
       esac
       [ -f "$AO_MR_DIR/claude/$_mr_n" ] || [ -f "$AO_MR_DIR/codex/$_mr_n" ] ||
+        [ -f "$AO_MR_DIR/agy/$_mr_n" ] ||
         [ -f "$AO_MR_DIR/claude/.watcher/handing/$_mr_n" ] || rm -f "$_mr_m"
     done
   done

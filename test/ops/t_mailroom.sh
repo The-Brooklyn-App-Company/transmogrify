@@ -2213,4 +2213,159 @@ test_r2_refusal_reclaim_window_stays_transient_and_stranded_claim_is_durable() {
   assert_no_file "$FAKE_LOG"
 }
 
+agy_setup() {
+  _k=${1:-delta} _cid=${2:-conv-delta} _pid=${3:-proj-synth-1}
+  _ws=$T/proj/$_k
+  _mb=$_ws/mailbox
+  mkdir -p "$_mb/inbox" "$_mb/outbox"
+  cat >"$_ws/operator.conf" <<EOF
+key=$_k
+agy.conversation=$_cid
+agy.project=$_pid
+agy.workspace=$_ws
+agy.mailbox=$_mb
+EOF
+  printf '%s\t%s Op\t%s\t%s\tagy\n' "$_k" "$_k" "$_ws" "$_cid" >>"$T/home/operators/REGISTRY.tsv"
+}
+
+test_agy_ordinary_host_queue_fifo_and_terminal_settlement() {
+  mr_setup
+  agy_setup delta conv-delta proj-synth-1
+  _ws=$T/proj/delta _mb=$T/proj/delta/mailbox
+  note delta 001-first.md "first body"
+  run relay.sh
+  assert_rc 0
+  r1=$(rings agy)
+  case $r1 in conv-delta--delta-*--queue.md) ;; *) _fail "unexpected agy ring: $r1" ;; esac
+  later 2
+  note delta 002-second.md "second body"
+  run relay.sh
+  assert_rc 0
+  assert_eq "$(rings agy | wc -l | tr -d ' ')" 2 "two rings queued in mailroom/agy"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_eq "$(rings agy | wc -l | tr -d ' ')" 1 "second ring waits for first attempt FIFO"
+  assert_file "$MR/agy/.watcher/fence/conv-delta.json"
+  assert_has "$MR/agy/delivered/log.tsv" "$r1${TAB}t1-agy-file${TAB}queue${TAB}accepted"
+  run mailroom.sh fence status --side agy conv-delta
+  assert_rc 0
+  assert_has "$T/out" "conv-delta${TAB}accepted"
+  _aid=$(awk -F '\t' '{ print $4 }' "$T/out")
+  _in="input-$_aid.md"
+  assert_file "$_mb/inbox/$_in"
+  _dig=$(jq -r '.payloadSha256' "$_mb/inbox/$_in")
+  # Receiver validates, creates exclusive started marker (second start refuses replay), then publishes terminal receipt.
+  /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-agy-adapter.py" receiver-start \
+    --workspace "$_ws" --mailbox "$_mb" --conversation conv-delta --project proj-synth-1 --input "$_in" >"$T/rstart"
+  assert_eq $? 0 "receiver-start succeeds once"
+  assert_file "$_mb/inbox/$_in.started.json"
+  /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-agy-adapter.py" receiver-start \
+    --workspace "$_ws" --mailbox "$_mb" --conversation conv-delta --project proj-synth-1 --input "$_in" >"$T/rstart2"
+  assert_eq $? 11 "existing started marker blocks replay"
+  /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-agy-adapter.py" receiver-receipt \
+    --workspace "$_ws" --mailbox "$_mb" --conversation conv-delta --project proj-synth-1 \
+    --input "$_in" --attempt "$_aid" --digest "$_dig" --status completed --result "done-1" --model "synth-model" >"$T/rrec"
+  assert_eq $? 0 "receiver-receipt publishes terminal receipt"
+  assert_file "$_mb/outbox/$_in"
+  # Supervise settles attempt 1 and advances FIFO to attempt 2.
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$MR/agy/delivered/log.tsv" "$r1${TAB}t1-agy-file${TAB}resolve${TAB}ok${TAB}-${TAB}terminal-receipt"
+  assert_has "$T/state/mailroom.tsv" "agy-settled"
+  assert_has "$T/state/mailroom.tsv" "nativeInputConfirmed=false"
+  assert_eq "$(rings agy | wc -l | tr -d ' ')" 0 "second ring advanced after attempt 1 settled"
+  assert_file "$MR/agy/.watcher/fence/conv-delta.json"
+  run mailroom.sh status
+  assert_rc 0
+  assert_has "$T/out" "agy: receiver-owned waiter; first tier t1-agy-file"
+  run mailroom.sh metrics 24
+  assert_rc 0
+  assert_has "$T/out" "AGY: rings 2; queued 2; settled 1 (failed 0); outcome unknown 0; waiting 0."
+  assert_no_file "$FAKE_LOG"
+}
+
+test_agy_blocked_mismatch_and_unconfigured_refuse_without_advancing_fifo() {
+  mr_setup
+  agy_setup delta conv-delta proj-synth-1
+  _ws=$T/proj/delta _mb=$T/proj/delta/mailbox
+  note delta 001-a.md "a"
+  run relay.sh
+  later 2
+  note delta 002-b.md "b"
+  run relay.sh
+  run mailroom.sh supervise
+  assert_rc 0
+  run mailroom.sh fence status --side agy conv-delta
+  _aid=$(awk -F '\t' '{ print $4 }' "$T/out")
+  _in="input-$_aid.md"
+  _dig=$(jq -r '.payloadSha256' "$_mb/inbox/$_in")
+  /usr/bin/python3 -I "$SCRIPTS/lib/mailroom-agy-adapter.py" receiver-receipt \
+    --workspace "$_ws" --mailbox "$_mb" --conversation conv-delta --project proj-synth-1 \
+    --input "$_in" --attempt "$_aid" --digest "$_dig" --status blocked --reason "unmet-guard" >"$T/rblk"
+  assert_eq $? 0 "blocked receipt published"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_file "$MR/agy/.watcher/fence/conv-delta.json"
+  assert_eq "$(rings agy | wc -l | tr -d ' ')" 1 "blocked receipt never advances FIFO"
+  assert_eq "$(find "$_mb/inbox" -maxdepth 1 -name 'input-*.md' | wc -l | tr -d ' ')" 1 "no duplicate submission"
+  # Unconfigured agy row (missing operator.conf) refuses before claiming notes.
+  mkdir -p "$T/proj/epsilon"
+  printf 'epsilon\tEpsilon Op\t%s\tconv-epsilon\tagy\n' "$T/proj/epsilon" >>"$T/home/operators/REGISTRY.tsv"
+  note epsilon 001-unconf.md "x"
+  run relay.sh
+  assert_rc 0
+  assert_count "$T/home/inbox/epsilon" 1
+  assert_has "$T/state/relay.log" "to=epsilon held: agy recipient binding missing or mismatched"
+}
+
+test_agy_steer_is_explicitly_refused_and_never_silently_queued() {
+  mr_setup
+  agy_setup delta conv-delta proj-synth-1
+  _mb=$T/proj/delta/mailbox
+  note delta 001-urgent-stop.md "urgent body"
+  run relay.sh
+  assert_rc 1
+  assert_has "$T/state/relay.log" "unsupported operation: agy does not support steer mode"
+  assert_no_file "$MR/agy"
+  assert_count "$_mb/inbox" 0
+  # Direct steer ring in mailroom/agy is also refused without queueing.
+  mkdir -p "$MR/agy"
+  sr=conv-delta--delta-20261130T120000-abcdef--steer.md
+  printf 'pointer body\n' >"$MR/agy/$sr"
+  run mailroom.sh supervise
+  assert_rc 1
+  assert_has "$T/state/mailroom.tsv" "unsupported-steer"
+  assert_file "$MR/agy/$sr"
+  assert_count "$_mb/inbox" 0
+}
+
+test_agy_waiter_wakes_on_pending_dedups_outbox_and_stops_on_stop_or_expiry() {
+  mr_setup
+  agy_setup delta conv-delta proj-synth-1
+  _mb=$T/proj/delta/mailbox
+  "$AO_TEST_SHELL" "$SCRIPTS/mailroom.sh" wait agy --mailbox "$_mb" --no-budget --max-seconds 5 --settle-ms 20 </dev/null >"$T/w1.out" 2>"$T/w1.err" &
+  _wp=$!
+  sleep 0.3
+  printf '{"test":1}\n' >"$_mb/inbox/input-w1.md"
+  wait "$_wp"
+  assert_eq $? 0 "waiter exits 0 on pending inbox file"
+  assert_has "$T/w1.out" '"event": "pending_inbox"'
+  assert_has "$T/w1.out" '"input-w1.md"'
+  # Exact same basename in outbox deduplicates, and .started.json is ignored; STOP wakes cleanly.
+  printf '{"done":1}\n' >"$_mb/outbox/input-w1.md"
+  printf '{"started":1}\n' >"$_mb/inbox/input-w1.md.started.json"
+  "$AO_TEST_SHELL" "$SCRIPTS/mailroom.sh" wait agy --mailbox "$_mb" --no-budget --max-seconds 5 --settle-ms 20 </dev/null >"$T/w2.out" 2>"$T/w2.err" &
+  _wp=$!
+  sleep 0.3
+  printf 'stop\n' >"$_mb/STOP"
+  wait "$_wp"
+  assert_eq $? 0 "waiter exits 0 on STOP"
+  assert_has "$T/w2.out" '"event": "stop"'
+  rm -f "$_mb/STOP"
+  printf '{"valid_until":"2000-01-01T00:00:00Z","new_spend":0}\n' >"$_mb/budget.json"
+  run mailroom.sh wait agy --mailbox "$_mb" --require-budget --max-seconds 5
+  assert_rc 0
+  assert_has "$T/out" '"event": "budget_expired"'
+}
+
 ao_test_main "$0"

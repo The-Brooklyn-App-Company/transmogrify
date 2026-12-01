@@ -10,7 +10,7 @@
 #        install.sh [--dry-run] sync CLIENT
 #        install.sh [--dry-run] skills --target DIR
 #        install.sh [--dry-run] timers [--launchd | --systemd]
-#        install.sh [--dry-run] bridge claude|codex [--home DIR] [--name NAME]
+#        install.sh [--dry-run] bridge claude|codex|agy [--home DIR] [--name NAME]
 #        install.sh [--dry-run] host [--apply]
 #        install.sh [--dry-run] precommit [--denylist FILE] [--require-denylist | --no-denylist] [REPO]
 #
@@ -38,7 +38,7 @@
 #           <work_root>/.worktrees/KEY/<repo> on branch KEY/main. Refuses a
 #           repository another local operator already owns.
 # sync      Needs the profile. Brings every registry row up to date for
-#           CLIENT (claude or codex), typically a second client: each
+#           CLIENT (claude, codex or agy), typically a second client: each
 #           existing home gets what is missing of AGENTS.md (read by Codex),
 #           CLAUDE.md (`@AGENTS.md`, read by Claude Code),
 #           settings/README.md and settings/handoff.md (patterns for both
@@ -81,7 +81,7 @@
 #
 # Options:
 #   --name NAME              session display name (default: Oracle, or KEY)
-#   --client CLIENT          claude | codex | custom | file-only (default:
+#   --client CLIENT          claude | codex | agy | custom | file-only (default:
 #                            claude; for oracle, follows the profile example)
 #   --team DIR               record the team repository in KIT.local.md
 #   --profile-example NAME   claude-only | codex-only | both | custom
@@ -174,6 +174,8 @@ inst_fill() {
     -e "s|@KIT_VERSION@|$(inst_sed_value "${kit_version-}")|g" \
     -e "s|@KIT_COMMIT@|$(inst_sed_value "${kit_commit-}")|g" \
     -e "s|@TEAM@|$(inst_sed_value "${v_team-}")|g" \
+    -e "s|@WORKSPACE@|$(inst_sed_value "${v_workspace:-@WORKSPACE@}")|g" \
+    -e "s|@MAILBOX@|$(inst_sed_value "${v_mailbox:-@MAILBOX@}")|g" \
     -e "s|@DATE@|$AO_T_DATE|g" "$1"
 }
 
@@ -228,7 +230,7 @@ inst_commit() {
 }
 
 inst_client() {
-  case $1 in claude | codex | custom | file-only) ;; *) ao_die "$AO_E_USAGE" "--client must be claude, codex, custom or file-only" ;; esac
+  case $1 in claude | codex | agy | custom | file-only) ;; *) ao_die "$AO_E_USAGE" "--client must be claude, codex, agy, custom or file-only" ;; esac
 }
 
 inst_kit_facts() {
@@ -371,7 +373,7 @@ inst_operator() {
     ao_lock registry || ao_die "$AO_E_USAGE" "the registry is being changed by another command; try again"
   fi
   [ "$v_key" != "$AO_ORACLE_KEY" ] || ao_die "$AO_E_USAGE" "'$v_key' is the Oracle's key"
-  case $v_key in mailroom-claude | mailroom-codex) ao_die "$AO_E_USAGE" "'$v_key' is reserved for a mailroom bridge (install.sh bridge)" ;; esac
+  case $v_key in mailroom-claude | mailroom-codex | mailroom-agy) ao_die "$AO_E_USAGE" "'$v_key' is reserved for a mailroom bridge (install.sh bridge)" ;; esac
   [ "$v_key" != "$(basename -- "$AO_SENT")" ] || ao_die "$AO_E_USAGE" "'$v_key' collides with the sent archive folder"
   [ -r "$AO_REGISTRY" ] || ao_die "$AO_E_USAGE" "registry not found: $AO_REGISTRY (run install.sh oracle first)"
   work_root=$(ao_cfg_path work_root "$HOME/src")
@@ -487,10 +489,12 @@ inst_sync_row() {
     # The Oracle home has none from install.sh oracle; the lease layer and
     # the drift check read the session names from it.
     v_client=$OP_PROVIDER
-    ao_is_family "$v_client" || v_client=$v_sync
+    case $v_client in claude | codex | agy) ;; *) v_client=$v_sync ;; esac
     inst_render "$TPL/home/operator.conf" "$_conf"
     v_client=$v_sync
-    [ "$OP_PROVIDER" = "$v_sync" ] || ! ao_is_family "$OP_PROVIDER" || inst_append "$_conf" "session.$v_sync=$v_name"
+    if [ "$OP_PROVIDER" != "$v_sync" ]; then
+      case $OP_PROVIDER in claude | codex | agy) inst_append "$_conf" "session.$v_sync=$v_name" ;; esac
+    fi
   else
     _have=$(ao_conf_get "$_rh" "session.$v_sync") || _have=
     if [ -n "$_have" ]; then
@@ -527,8 +531,8 @@ inst_conf_clean() {
 }
 
 inst_sync() {
-  [ $# -eq 1 ] || ao_die "$AO_E_USAGE" "usage: install.sh sync claude|codex"
-  case $1 in claude | codex) v_sync=$1 ;; *) ao_die "$AO_E_USAGE" "sync needs a client: claude or codex" ;; esac
+  [ $# -eq 1 ] || ao_die "$AO_E_USAGE" "usage: install.sh sync claude|codex|agy"
+  case $1 in claude | codex | agy) v_sync=$1 ;; *) ao_die "$AO_E_USAGE" "sync needs a client: claude, codex or agy" ;; esac
   ao_load --no-state
   # shellcheck disable=SC1091 # followed from the scripts and checked itself
   . "$AO_SCRIPTS/lib/registry.sh"
@@ -707,9 +711,10 @@ inst_watch_paths() {
 # ---------------------------------------------------------------- bridge
 
 inst_bridge() {
-  case ${1-} in claude | codex) v_client=$1 ;; *) ao_die "$AO_E_USAGE" "usage: install.sh bridge claude|codex [--home DIR] [--name NAME]" ;; esac
+  case ${1-} in claude | codex | agy) v_client=$1 ;; *) ao_die "$AO_E_USAGE" "usage: install.sh bridge claude|codex|agy [--home DIR] [--name NAME]" ;; esac
   shift
-  # Both bridges are titled Mailroom (docs/operations/conventions.md); the registry
+  [ -r "$TPL/mailroom/$v_client-AGENTS.md" ] || ao_die "$AO_E_USAGE" "missing packaged $v_client receiver template; no bridge home was created"
+  # Configured bridges are titled Mailroom (docs/operations/conventions.md); the registry
   # key says which app.
   v_key=mailroom-$v_client home='' v_team=none v_name=Mailroom
   while [ $# -gt 0 ]; do
@@ -736,6 +741,15 @@ inst_bridge() {
   fi
   inst_kit_facts
   inst_dir "$home"
+  v_workspace='' v_mailbox=''
+  if [ "$v_client" = agy ] && [ -n "$row" ]; then
+    _bsid=$(printf '%s\n' "$row" | cut -f 4)
+    if _binding=$(/usr/bin/python3 -I "$AO_SCRIPTS/lib/mailroom-agy-adapter.py" bind --operator-dir "$home" --conversation "$_bsid" --tsv 2>/dev/null); then
+      IFS="$AO_TAB" read -r v_workspace v_mailbox _bproject <<EOB
+$_binding
+EOB
+    fi
+  fi
   inst_render "$TPL/mailroom/$v_client-AGENTS.md" "$home/AGENTS.md"
   [ "$v_client" != claude ] || inst_render "$TPL/home/CLAUDE.md" "$home/CLAUDE.md"
   [ -n "$row" ] || inst_append "$AO_REGISTRY" "$v_key$AO_TAB$v_name$AO_TAB$(inst_tilde "$home")${AO_TAB}pending$AO_TAB$v_client"
@@ -750,21 +764,47 @@ EOT
 
 # inst_bridge_steps CLIENT HOME NAME  The in-app steps for one bridge.
 inst_bridge_steps() {
-  if [ "$1" = claude ]; then
+  case $1 in
+  claude)
     cat <<EOT
   - Start a Claude Code session in $2 on the cheapest model, title it
     "$3", allow it to run $AO_SCRIPTS/mailroom.sh without asking, and send
     it "Re-arm". It may sit nested under the Oracle in the sidebar.
   - Put its session id in place of "pending" in its row of $AO_REGISTRY.
 EOT
-  else
+    ;;
+  codex)
     cat <<EOT
   - Create a Codex thread in $2 titled "$3" on the cheapest model and pin
     it. Set bridge_codex_node and bridge_codex_server in the profile, then
     send it "Re-arm doorbell watcher".
   - Put its thread id in place of "pending" in its row of $AO_REGISTRY.
 EOT
-  fi
+    ;;
+  agy)
+    cat <<EOT
+  - In Antigravity, manually create a conversation in $2 with an owner-chosen,
+    known model and effort. Title it "$3". Read $2/AGENTS.md from that
+    conversation using the shared installed kit; no AGY skill root is assumed.
+  - Record the exact conversation id: operator.sh session mailroom-agy <id> --client agy.
+    First set agy.project in $2/operator.conf; agy.conversation is optional and
+    must match that id. agy.workspace defaults to the home, agy.mailbox to its
+    mailbox directory. Canonical workspace/mailbox/inbox/outbox must already
+    exist; installation never rebinds or creates them. Complete the receiver
+    checklist before enabling delivery. An id alone is not a model, approval or handling receipt.
+  - Keep native helper calls inside the App's own injected context. Do not copy
+    authentication or environment state. Native pin/model readback, history and
+    interrupt are unavailable; keep their evidence gaps visible to the owner.
+EOT
+    ;;
+  *) return 1 ;;
+  esac
+}
+
+# inst_uses_agy  Existing explicit routing is the opt-in. Two-client installs
+# do not gain a third bridge or change their model/profile defaults.
+inst_uses_agy() {
+  awk -F'\t' -v d="$(ao_cfg relay_default claude)" '$1 != "" && $1 !~ /^#/ && ($5 == "agy" || ($5 == "" && d == "agy")) { f = 1 } END { exit !f }' "$AO_REGISTRY" 2>/dev/null
 }
 
 # ---------------------------------------------------------------- host
@@ -839,6 +879,11 @@ host_unit() {
 # host_bridge CLIENT  The bridge's home and duty file (created or brought
 # up to date with --apply) and its id in the registry (a human step).
 host_bridge() {
+  if [ ! -r "$TPL/mailroom/$1-AGENTS.md" ]; then
+    host_row "bridge $1 duty file" FAILED "missing packaged receiver template; home and duty file unchanged"
+    failures=$((failures + 1))
+    return
+  fi
   _row=$(awk -F'\t' -v k="mailroom-$1" '$1 == k { print; exit }' "$AO_REGISTRY" 2>/dev/null)
   if [ -z "$_row" ]; then
     if [ -n "$_apply" ] && [ -z "$dry_run" ]; then
@@ -851,6 +896,13 @@ host_bridge() {
     fi
   fi
   _bh=$(ao_expand_path "$(printf '%s\n' "$_row" | cut -f 3)" /)
+  _sid=$(printf '%s\n' "$_row" | cut -f 4)
+  v_workspace='' v_mailbox=''
+  if [ "$1" = agy ] && _binding=$(/usr/bin/python3 -I "$AO_SCRIPTS/lib/mailroom-agy-adapter.py" bind --operator-dir "$_bh" --conversation "$_sid" --tsv 2>/dev/null); then
+    IFS="$AO_TAB" read -r v_workspace v_mailbox _bproject <<EOB
+$_binding
+EOB
+  fi
   _duty=$(ao_tmp "duty-$1")
   inst_fill "$TPL/mailroom/$1-AGENTS.md" >"$_duty"
   if cmp -s "$_duty" "$_bh/AGENTS.md"; then host_row "bridge $1 duty file" "ok ($(wc -c <"$_duty" | tr -d ' ') bytes)"
@@ -862,6 +914,11 @@ host_bridge() {
   fi
   _sid=$(printf '%s\n' "$_row" | cut -f 4)
   case $_sid in '' | - | pending) host_row "bridge $1 id" pending "the in-app steps below" ;; *) host_row "bridge $1 id" "ok (recorded in the registry)" ;; esac
+  if [ "$1" = agy ]; then
+    if [ -n "$v_workspace" ] && [ -n "$v_mailbox" ]; then
+      host_row "bridge agy binding" "ok (configured, not handling proof)"
+    else host_row "bridge agy binding" "unverified" "set agy.project and canonical workspace/mailbox paths in operator.conf; manually create a model-known receiver and prove a note/result"; fi
+  fi
 }
 
 inst_host() {
@@ -920,10 +977,18 @@ inst_host() {
       elif mkdir -p "$_d"; then host_row "folder ${_d#"$AO_HOME"/}" created
       else host_row "folder ${_d#"$AO_HOME"/}" FAILED; failures=$((failures + 1)); fi
     done
+    if inst_uses_agy; then
+      _d=$ao_mr_dir/agy/delivered
+      if [ -d "$_d" ]; then host_row "folder ${_d#"$AO_HOME"/}" ok
+      elif [ -n "$dry_run" ]; then host_row "folder ${_d#"$AO_HOME"/}" "would create"
+      elif mkdir -p "$_d"; then host_row "folder ${_d#"$AO_HOME"/}" created
+      else host_row "folder ${_d#"$AO_HOME"/}" FAILED; failures=$((failures + 1)); fi
+    fi
     # 4. Bridges: homes, lean duty files, ids in the registry (one file);
     #    first, so the relay unit below watches their inboxes too.
     host_bridge claude
     host_bridge codex
+    if inst_uses_agy; then host_bridge agy; fi
     # 5. Units, generated from the templates and the registry.
     if [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
       host_unit tick
@@ -980,6 +1045,10 @@ inst_host() {
   host_step "$_xs" "Codex: the Mailroom thread in the bridge home, cheapest model, titled \"Mailroom\", pinned, sent \"Re-arm doorbell watcher\"; its id in the registry."
   host_step 0 "Claude sidebar: pin the active operators; keep inactive operators in a section named \"Inactive Operators\"; the Mailroom may sit nested under the Oracle."
   host_step 0 "Codex sidebar: pin the threads of the operators active on Codex, and the Mailroom."
+  if inst_uses_agy; then
+    host_step 0 "Antigravity: manually create a model-known Mailroom conversation, record its exact id and project/workspace/mailbox binding, read its duty file and prove a test note/result. A recorded id does not prove handling."
+    host_step 0 "Antigravity: owner confirms the selected model and visible conversation. Native model/pin readback and interrupt are unavailable; installation does not change models or copy approval grants."
+  fi
   [ -n "$_apply" ] || printf '  (Rows that say "install.sh host --apply" are done by: %s/install.sh host --apply)\n' "$AO_SCRIPTS"
 }
 

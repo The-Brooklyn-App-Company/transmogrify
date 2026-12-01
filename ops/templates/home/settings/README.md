@@ -78,10 +78,55 @@ in its allow list and nothing else beyond `SendMessage`.
 
 ## Codex
 
-Applied in the Codex configuration for this home: sandbox level and
-approval policy, for example `sandbox_mode = "workspace-write"` with
-`approval_policy = "on-request"`, and every tool server that can act on the
-outside world disabled unless this operator's mandate needs it.
+The operator's default behavior follows [K-08](../../../../kit/KIT.md):
+route approval needs and questions to the Oracle. This instruction does not
+control the app's permission UI. The following is a configuration example
+for Codex builds supporting granular approval policy and Auto-review, not a
+promise that every native prompt is suppressed. The human chooses and
+applies it; publishing this pattern installs nothing.
+
+```toml
+approval_policy = { granular = { sandbox_approval = true, rules = true, mcp_elicitations = false, request_permissions = false, skill_approval = false } }
+approvals_reviewer = "auto_review"
+sandbox_mode = "workspace-write"
+```
+
+These are top-level keys: place them before any TOML table, including a
+managed `[auto_review]` table. Preserve its generated reviewer policy and
+existing command rules. Keep tool servers that can act outside the home
+disabled unless the operator's mandate needs them.
+
+The approval policy leaves sandbox and command-rule requests eligible for
+review, while rejecting MCP elicitation, request-permissions and
+skill-approval categories. `approvals_reviewer` selects Auto-review
+separately. Rejection is a blocked action, not permission to try another
+route. `approval_policy = "never"` removes the requests Auto-review needs;
+it does not preserve automatic review. Full access, blanket allow rules or
+removing existing denials are not part of this pattern.
+
+**Compatibility and proof.** The keys are documented in the
+[Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)
+and [Auto-review documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review)
+(documentation basis, 2026-11-30). A maintainer canary on CLI
+`0.171.0-alpha.13` passed strict configuration validation, supported
+`config/read` for one project, and one harmless command with stdin closed.
+The existing generated policy and global configuration remained unchanged.
+The command's automatic-review decision was not exposed. This measured case
+does not establish adoption by existing Desktop chats or suppression of
+every native dialog. Check support with the installed client's strict
+configuration validation and supported readback before effects; do not
+assume an older build accepts it. Project trust, managed requirements, configuration layers
+and saved per-chat settings can affect the result. A parsed file, renderer
+receipt or app restart does not prove that an existing chat adopted it;
+verify that exact chat's effective settings through a supported route.
+
+**Native consent remains separate.** Computer Use app access and other
+client requirements can still need the human directly. Stop the action and
+report that requirement to the Oracle under K-08; a relay cannot replace
+required direct consent or override a refusal. Do not open an app or invoke
+a tool just to test whether it prompts. No supported setting suppressing
+every human question or native dialog is established here, and this
+pattern defines no `request_user_input` configuration key.
 
 ## What a pattern allows, and never allows
 

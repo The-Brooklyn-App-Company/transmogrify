@@ -63,3 +63,12 @@ relay_bridge=on
 # host_apps=com.anthropic.claudefordesktop com.openai.codex
 
 secrets=os
+
+# Optional third client: `install.sh sync agy` prepares shared home files;
+# `install.sh bridge agy` prepares its receiver duty. Use the installed ops
+# path directly; an Antigravity skill-search root has not been established.
+# Manually create each AGY conversation with the owner's selected known model
+# and effort. The client name does not establish a model family. Installation
+# never changes an existing model, copies App authentication/context, or
+# renders approval grants for AGY. Complete the binding/owner checklist before
+# enabling delivery; a recorded conversation id alone is not acceptance.

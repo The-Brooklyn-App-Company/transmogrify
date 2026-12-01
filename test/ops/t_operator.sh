@@ -216,4 +216,163 @@ test_a_dead_thread_is_replaced_and_the_operator_switched() {
   assert_has "$T/out" "PASS  switch        registry names thread-new"
 }
 
+test_agy_creation_records_only_explicit_model_choice_and_needs_owner_evidence() {
+  run operator.sh --yes create studio --client agy --embedded \
+    --model-agy chosen-model --effort-agy high --family-agy gemini
+  assert_rc 1
+  conf=$T/home/operators/studio/operator.conf
+  assert_has "$conf" "model.agy=chosen-model"
+  assert_lacks "$conf" "model.claude="
+  assert_lacks "$conf" "model.codex="
+  printf 'agy.project=example-project\nagy.conversation=conversation-studio\nagy.workspace=%s\nagy.mailbox=mailbox\n' "$T/workspace" >>"$conf"
+  run check.sh home "$T/home/operators/studio"
+  assert_rc 0
+  run operator.sh verify studio
+  assert_rc 1
+  assert_has "$T/out" "native model readback unavailable"
+  assert_has "$T/out" "TODO  model-readback"
+  assert_has "$T/out" "TODO  agy-binding"
+  run operator.sh mark studio model-readback
+  assert_rc 2
+  run operator.sh mark studio model-readback --evidence "owner observed chosen-model, high, exact conversation"
+  assert_rc 5
+  assert_has "$T/err" "record the exact Antigravity conversation"
+  # The initial fixture is a recorded exact recipient; changing it invalidates
+  # the old owner's model observation, even when the client is unchanged.
+  sed "s/pending${TAB}agy/conversation-studio${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+  mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh mark studio model-readback --evidence "owner observed chosen-model, high, conversation-studio"
+  assert_rc 0
+  run operator.sh verify studio
+  assert_rc 1
+  assert_has "$T/out" "PASS  model-readback"
+  assert_has "$T/out" "TODO  agy-binding"
+  sed 's/conversation-studio/conversation-other/' "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+  mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh verify studio
+  assert_rc 1
+  assert_has "$T/out" "TODO  model-readback"
+}
+
+test_agy_creation_without_known_model_creates_no_home() {
+  run operator.sh --yes create studio --client agy --embedded
+  assert_rc 2
+  assert_has "$T/err" "Antigravity model"
+  assert_no_file "$T/home/operators/studio"
+}
+
+test_agy_active_client_assignment_requires_switch_and_preserves_same_client() {
+  run operator.sh session alpha sid-alpha-new --client claude
+  assert_rc 0
+  run operator.sh session alpha conversation-new --client agy
+  assert_rc 5
+  assert_has "$T/err" "use switch.sh switch for an active operator's client change"
+  assert_has "$T/home/operators/REGISTRY.tsv" "sid-alpha-new${TAB}claude"
+  # The outgoing AGY side cannot bypass the family audit by recording Codex.
+  printf 'studio\tStudio\t%s\tconversation-studio\tagy\n' "$T/proj/beta" >>"$T/home/operators/REGISTRY.tsv"
+  run operator.sh session studio thread-new --client codex
+  assert_rc 5
+  assert_has "$T/err" "use switch.sh switch for an active operator's client change"
+  assert_has "$T/home/operators/REGISTRY.tsv" "conversation-studio${TAB}agy"
+}
+
+test_agy_create_cannot_change_a_previously_recorded_model() {
+  printf 'key=alpha\nmodel.agy=original-model\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  cp "$T/proj/alpha/operator.conf" "$T/conf-before"
+  run operator.sh --yes create alpha --home "$T/proj/alpha" --client agy \
+    --model-agy changed-model --effort-agy high --family-agy gemini
+  assert_rc 5
+  assert_has "$T/err" "recorded Antigravity model/effort differs"
+  cmp -s "$T/conf-before" "$T/proj/alpha/operator.conf" || _fail "create rewrote an existing model"
+  assert_no_file "$T/state/routine/alpha"
+}
+
+test_family_owner_model_choice_requires_family_and_new_session() {
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque-a\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  run operator.sh model alpha --client agy --model opaque-b --effort high --words "choose this model"
+  assert_rc 2
+  assert_has "$T/err" "requires --family"
+  run operator.sh model alpha --client agy --model opaque-b --family agy --words "choose this model"
+  assert_rc 2
+  sed "s/sid-alpha$/conversation-alpha${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh model alpha --client agy --model opaque-b --effort high --family gemini --words "select opaque-b on the Google family"
+  assert_rc 1
+  assert_has "$T/proj/alpha/operator.conf" "family.agy=gemini"
+  assert_has "$T/home/JOURNAL.md" "owner-confirmed family gemini"
+  assert_has "$T/out" "a family change needs a new model-known conversation"
+  run operator.sh mark alpha apply --evidence "model ACK"
+  assert_rc 0
+  run operator.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "a family change needs a new model-known conversation"
+  # A new registry id and matching model observation are insufficient when
+  # the actual completed switch/audit receipt is missing.
+  sed 's/conversation-alpha/conversation-new/' "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh mark alpha model-readback --evidence "owner observed gemini opaque-b high in conversation-new"
+  assert_rc 0
+  run operator.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "cannot replace its completed receipt"
+  assert_file "$T/state/routine/alpha"
+}
+
+test_r1_old_conversation_cannot_mark_changed_family_readback() {
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque-old\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  sed "s/sid-alpha$/conversation-old${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy conversation-old claude opaque-old high\ndone_model-readback=1 owner evidence: old exact tuple\n' >"$T/state/routine/done/alpha.fixture"
+  run operator.sh model alpha --client agy --family gemini --model opaque-new --effort high --words "choose the new family in a new conversation"
+  assert_rc 1
+  cp "$T/state/routine/alpha" "$T/routine-before"
+  run operator.sh mark alpha model-readback --evidence "ACK from the old conversation"
+  assert_rc 5
+  assert_has "$T/err" "family change requires model evidence from a new conversation"
+  cmp -s "$T/routine-before" "$T/state/routine/alpha" || _fail "refused old conversation wrote new model evidence"
+  "$AO_TEST_SHELL" -c 'AO_SCRIPTS=$1; . "$1/lib/core.sh"; . "$1/lib/registry.sh"; ao_load; ao_operator_resolve alpha Alpha "$2" conversation-old agy; printf "%s\n" "$OP_FAMILY"' sh "$SCRIPTS" "$T/proj/alpha" >"$T/resolved"
+  assert_lacks "$T/resolved" gemini
+  run lease.sh --home "$T/proj/alpha" acquire --provider agy --session Alpha --session-id conversation-old
+  assert_rc 5
+  assert_no_file "$T/proj/alpha/.operator/lease"
+}
+
+r1_bind_home() {
+  mkdir -p "$1/mailbox/inbox" "$1/mailbox/outbox"
+  printf 'key=%s\nagy.project=fixture-project\nfamily.agy=gemini\nmodel.agy=opaque\neffort.agy=high\n' "$2" >"$1/operator.conf"
+}
+
+test_r1_session_grants_gate_covers_pending_oracle_and_bridge() {
+  r1_bind_home "$T/proj/alpha" alpha
+  r1_bind_home "$T/home" oracle
+  r1_bind_home "$T/proj/beta" mailroom-agy
+  printf 'mailroom-agy\tMailroom\t%s\tpending\tagy\n' "$T/proj/beta" >>"$T/home/operators/REGISTRY.tsv"
+  profile_set grants_file "$T/configured-grants.md"
+  printf '# configured owner grants\n' >"$T/configured-grants.md"
+  mkdir -p "$T/state/routine/done"
+  for tuple in 'alpha pending' 'alpha -' 'oracle pending' 'mailroom-agy pending'; do
+    # shellcheck disable=SC2086 # fixed synthetic key/session fields
+    set -- $tuple
+    key=$1 old=$2
+    awk -F'\t' -v OFS='\t' -v k="$key" -v s="$old" '$1 == k { $4 = s } { print }' "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+    cp "$T/home/operators/REGISTRY.tsv" "$T/registry-before"
+    printf 'done_model-readback_context=agy conversation-%s gemini opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' "$key" >"$T/state/routine/done/$key.fixture"
+    run operator.sh session "$key" "conversation-$key" --client agy
+    assert_rc 5
+    assert_has "$T/err" "Antigravity approval-policy verification is unavailable"
+    cmp -s "$T/registry-before" "$T/home/operators/REGISTRY.tsv" || _fail "grants refusal changed $key registry row"
+  done
+}
+
+test_r1_grants_free_initial_sessions_remain_allowed() {
+  r1_bind_home "$T/proj/alpha" alpha
+  r1_bind_home "$T/home" oracle
+  r1_bind_home "$T/proj/beta" mailroom-agy
+  printf 'mailroom-agy\tMailroom\t%s\tpending\tagy\n' "$T/proj/beta" >>"$T/home/operators/REGISTRY.tsv"
+  for key in alpha oracle mailroom-agy; do
+    awk -F'\t' -v OFS='\t' -v k="$key" '$1 == k { $4 = "pending" } { print }' "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+    run operator.sh session "$key" "conversation-$key" --client agy
+    assert_rc 0
+    assert_has "$T/home/operators/REGISTRY.tsv" "conversation-$key${TAB}agy"
+  done
+}
+
 ao_test_main "$0"

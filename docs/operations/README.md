@@ -4,7 +4,9 @@ The operations layer of Transmogrify is an operating kit for running coding
 agents across several repositories from your own always-on machine: rules
 with stable IDs, short docs, templates, thin skills, and POSIX sh scripts
 run by the OS scheduler. It
-works with Claude Code and Codex in any seat. It is not a framework, a
+works with Claude Code and Codex in any seat. The unreleased 2.1 candidate
+adds an opt-in Antigravity queue transport; native grants parity and the
+installed three-client journey remain unverified. It is not a framework, a
 daemon or an agent runtime.
 
 Part of Transmogrify 2.0 (kit 0.3.1 imported). [Changelog](../../CHANGELOG.md).
@@ -157,6 +159,7 @@ Highest stage reached for each piece, with the client, version and date.
 | `recover-context.sh` digest under 8 KB, current-state block, Codex sources | Test suite; Claude Code hook registration used; Codex trust, `hooks/list` reporting `trusted`, and one digest-quoting `codex exec` run observed on one macOS host; real operator compaction/resume delivery **unverified** | Codex: codex-cli 0.169.1, 2026-11-20 ([client capabilities](client-capabilities.md#operations)); the 10 KB hook-output limit was observed, not documented, 2026-11-19 |
 | `bootstrap.sh`, `operator.sh` (create, archive, model, session, recover) | Test suite with fakes; `bootstrap.sh` run live once, guided, in a scratch home on the maintainer host with the real CLIs (host apply declined, in-app steps not walked); no clean account yet | 2026-11-20 |
 | **Experimental:** mailroom (ladders, tier telemetry, supervisor, fingerprint and canaries, both tier-1 watchers, unknown-send reconciliation, thread recovery), `switch.sh`, `hygiene.sh`, `install.sh host --apply` | Test suite with fakes; live restart recovery and Claude tier 1 against a real client **unverified** | [Mailroom](mailroom.md#what-is-proven), 2026-11-19 |
+| **2.1 candidate:** Antigravity queue, receiver and family metadata | Existing-suite fixtures; installed host/App handling and owner recovery **unverified**; configured-grants activation refuses | [Scope](client-capabilities.md#antigravity-operations-client), 2026-11-30 |
 | systemd units, Linux hosts | **Untested** | |
 | Codex relay delivery | Live isolated kit relay → existing native app thread → recipient acknowledgement, macOS; negative cases use fakes | codex-cli 0.169.0-alpha.11.1, 2026-11-18; queue/resume warning observed before a later recipient turn; not a fresh account/machine |
 | **Experimental:** lease, standby redirect, forward, cold takeover, asks ledger ([handoff](handoff.md)) | Test suite; sandboxed end-to-end with both real CLIs, headless, `file-only` registry (validation table in [handoff](handoff.md#per-client-validation)) | Claude Code 2.1.322, codex-cli 0.169.0-alpha.11, 2026-11-17. **Not yet** the live test on a real operator ([docs/operations/testing.md](testing.md)) |

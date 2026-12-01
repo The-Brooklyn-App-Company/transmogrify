@@ -22,6 +22,11 @@ It is two layers in one install:
   or Claude Code, with durable operation records and "never replay an
   unknown outcome". Node.js.
 
+The 2.1 candidate adds an opt-in Antigravity project-mailbox transport to
+operations. Worker lanes remain Claude Code and Codex. Native Antigravity
+grants parity is deferred; configured-grants activation refuses rather than
+assuming policy support. See the [adoption extension](docs/operations/mailroom.md#release-pinned-adoption).
+
 **Who it is for:** solo builders and small teams (up to about five people)
 who already use Claude Code or Codex and want their agents to behave like a
 small, accountable team on hardware they control.
@@ -30,7 +35,7 @@ small, accountable team on hardware they control.
 daemon you trust with credentials. It never signs in for you, never stores a
 secret, and needs no server or account of its own.
 
-> **Status: 2.0.1.** The workers layer carries
+> **Status: 2.1.0 candidate (unreleased).** The workers layer carries
 > forward the 0.6 line's measured receipts. Much of the operations layer is
 > proven only against the test suite's fakes; each piece's highest proven
 > stage is in [What is proven](docs/operations/README.md#what-is-proven).
@@ -92,7 +97,7 @@ From a source checkout instead, pinned to a release tag:
 ```bash
 git clone https://github.com/The-Brooklyn-App-Company/transmogrify.git
 cd transmogrify
-git checkout v2.0.1          # a release tag, never a branch
+git checkout v2.1.0          # after publication: a release tag, never a branch
 npm ci --ignore-scripts
 ./install.sh --dry-run
 ./install.sh
@@ -241,7 +246,7 @@ Dated receipts; anything not listed is unverified.
 | First run (`bootstrap.sh`), operator routines, switches | Test suite with fakes; one live guided run on the maintainer host in a scratch home with the real CLIs (host apply declined, in-app steps not walked); no clean account yet | 2026-11-20 |
 | macOS host setup (`install.sh host`) | Test suite; read-only check on a real macOS host | 2026-11-19 |
 | Linux, the `sh` layer | Best effort: CI suite only; systemd units untested | |
-| Antigravity | Not supported; on the [roadmap](ROADMAP.md) | |
+| Antigravity operations transport | Candidate: queue-only project mailbox; native grants parity and installed host acceptance unverified | [Scope and limits](docs/operations/client-capabilities.md#antigravity-operations-client) |
 
 Full tables: [What is proven](docs/operations/README.md#what-is-proven)
 (operations), the [protocol contract](docs/PROTOCOL.md) and
@@ -283,7 +288,7 @@ Operations layer, `ops/` (POSIX `sh`; each takes `--help`):
 | `bootstrap.sh` | The guided first run |
 | `install.sh` | Homes, profiles, skill links, host setup (`host`, `host --apply`), sync between apps |
 | `operator.sh` | Create, archive, recover or re-model an operator; record a session |
-| `switch.sh` | Move an operator between apps; the parked-side guard; holds; the Oracle lock (`lane.sh` is a deprecated alias until 2.1) |
+| `switch.sh` | Move an operator between apps; the parked-side guard; holds; the Oracle lock (`lane.sh` remains a deprecated alias until a future compatibility release) |
 | `grants.sh` | Validate, render and check the approvals that follow an operator |
 | `inbox-put.sh`, `relay.sh`, `mailroom.sh` | Write a note; route it; the bridges, supervisor and metrics |
 | `tick.sh`, `hygiene.sh`, `status.sh`, `check.sh` | The scheduled watchdog, the nightly hygiene list, status and drift, checks (including `check.sh leaks`, the leak guard) |

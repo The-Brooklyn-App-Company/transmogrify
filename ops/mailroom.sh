@@ -4,13 +4,13 @@
 # Usage: mailroom.sh status
 #        mailroom.sh cycle
 #        mailroom.sh supervise [--dry-run]
-#        mailroom.sh wait claude
-#        mailroom.sh file claude|codex RING... [--tier T] [--mode M]
+#        mailroom.sh wait claude|agy [AGY-WAIT-ARGS...]
+#        mailroom.sh file claude|codex|agy RING... [--tier T] [--mode M]
 #                         [--status S] [--step STEP] [--wait]
 #        mailroom.sh metrics [HOURS]
 #        mailroom.sh arm-codex
-#        mailroom.sh route-check RING
-#        mailroom.sh fence status [TARGET]
+#        mailroom.sh route-check RING [codex|agy]
+#        mailroom.sh fence status [--side codex|agy] [TARGET]
 #
 # One rule: the relay routes, the bridges deliver, and a model-free
 # supervisor keeps both bridges armed. Same-app messages go direct with the
@@ -68,11 +68,11 @@ AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$AO_SCRIPTS/lib/mailroom.sh"
 
 mr_side() {
-  case ${1-} in claude | codex) ;; *) ao_die "$AO_E_USAGE" "expected claude or codex, got '${1-}'" ;; esac
+  case ${1-} in claude | codex | agy) ;; *) ao_die "$AO_E_USAGE" "expected claude, codex or agy, got '${1-}'" ;; esac
 }
 
 mr_status() {
-  for _s in claude codex; do
+  for _s in claude codex agy; do
     _n=0 _old=0
     for _r in "$AO_MR_DIR/$_s"/*.md "$AO_MR_DIR/$_s/.watcher/handing"/*.md; do
       [ -f "$_r" ] || continue
@@ -80,16 +80,21 @@ mr_status() {
       _a=$(ao_mr_age "$_r")
       [ "$_a" -le "$_old" ] || _old=$_a
     done
-    _w='no bridge row'
-    if ao_mr_bridge "$_s"; then
-      if ao_mr_watcher_up "$_s"; then _w='watcher armed'; else _w='watcher DOWN'; fi
+    if [ "$_s" = agy ]; then
+      _w='receiver-owned waiter'
+    else
+      _w='no bridge row'
+      if ao_mr_bridge "$_s"; then
+        if ao_mr_watcher_up "$_s"; then _w='watcher armed'; else _w='watcher DOWN'; fi
+      fi
     fi
     _ts=$(ao_mr_tier_status "$_s" | cut -f 1,2 | tr '\t' ' ')
     _last=$(tail -n 1 "$AO_MR_DIR/$_s/delivered/log.tsv" 2>/dev/null | cut -f 1,4,5,7 | tr '\t' ' ')
     _fn=0
-    if [ "$_s" = codex ]; then
-      for _ff in "$AO_MR_DIR/codex/.watcher/fence"/*.json; do [ -f "$_ff" ] && _fn=$((_fn + 1)); done
-    fi
+    case $_s in
+      codex | agy)
+        for _ff in "$AO_MR_DIR/$_s/.watcher/fence"/*.json; do [ -f "$_ff" ] && _fn=$((_fn + 1)); done ;;
+    esac
     _fextra=''
     [ "$_fn" -eq 0 ] || _fextra="; fenced $_fn"
     printf '%s: %s; first tier %s (%s); waiting %s (oldest %ss); last delivery: %s%s\n' \
@@ -132,18 +137,27 @@ mr_targets() {
 }
 
 mr_wait() {
-  [ "${1-}" = claude ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh wait claude (the Codex side uses arm-codex)"
-  mkdir -p "$AO_MR_DIR/claude/.watcher" || ao_die "$AO_E_FAIL" "cannot create $AO_MR_DIR/claude"
-  [ -x /usr/bin/python3 ] || ao_die "$AO_E_USAGE" "/usr/bin/python3 not found: no push watch here"
-  if [ "$AO_MR_T1" = socket ] && ao_mr_bridge claude; then
-    _tf=$AO_MR_DIR/claude/.watcher/targets
-    mr_targets "$_tf.tmp"
-    mv -f "$_tf.tmp" "$_tf" || ao_die "$AO_E_FAIL" "cannot write $_tf"
-    rm -rf "$AO_TMPDIR"
-    exec /usr/bin/python3 -I "$AO_SCRIPTS/mailroom-wait.py" --t1 "$AO_MR_DIR/claude" "$_tf" "$MR_B_SID"
-  fi
-  rm -rf "$AO_TMPDIR"
-  exec /usr/bin/python3 -I "$AO_SCRIPTS/mailroom-wait.py" "$AO_MR_DIR/claude"
+  case ${1-} in
+    claude)
+      mkdir -p "$AO_MR_DIR/claude/.watcher" || ao_die "$AO_E_FAIL" "cannot create $AO_MR_DIR/claude"
+      [ -x /usr/bin/python3 ] || ao_die "$AO_E_USAGE" "/usr/bin/python3 not found: no push watch here"
+      if [ "$AO_MR_T1" = socket ] && ao_mr_bridge claude; then
+        _tf=$AO_MR_DIR/claude/.watcher/targets
+        mr_targets "$_tf.tmp"
+        mv -f "$_tf.tmp" "$_tf" || ao_die "$AO_E_FAIL" "cannot write $_tf"
+        rm -rf "$AO_TMPDIR"
+        exec /usr/bin/python3 -I "$AO_SCRIPTS/mailroom-wait.py" --t1 "$AO_MR_DIR/claude" "$_tf" "$MR_B_SID"
+      fi
+      rm -rf "$AO_TMPDIR"
+      exec /usr/bin/python3 -I "$AO_SCRIPTS/mailroom-wait.py" "$AO_MR_DIR/claude" ;;
+    agy)
+      shift
+      [ -x /usr/bin/python3 ] || ao_die "$AO_E_USAGE" "/usr/bin/python3 not found"
+      rm -rf "$AO_TMPDIR"
+      exec /usr/bin/python3 -I "$AO_SCRIPTS/mailroom-agy-wait.py" "$@" ;;
+    *)
+      ao_die "$AO_E_USAGE" "usage: mailroom.sh wait claude|agy ... (the Codex side uses arm-codex)" ;;
+  esac
 }
 
 mr_word() {
@@ -171,9 +185,9 @@ mr_file() {
     esac
     shift
   done
-  case $_tier in t1-socket | t1-native | t2-bridge | t3-headless | t3-cli-queue | none) ;;
-    *) ao_die "$AO_E_USAGE" "--tier must be t1-socket, t1-native, t2-bridge, t3-headless, t3-cli-queue or none" ;; esac
-  [ -s "$_rings" ] || [ -n "$_wait" ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh file claude|codex RING... [--tier T] [--mode M] [--status S] [--step STEP] [--wait]"
+  case $_tier in t1-socket | t1-native | t1-agy-file | t2-bridge | t3-headless | t3-cli-queue | none) ;;
+    *) ao_die "$AO_E_USAGE" "--tier must be t1-socket, t1-native, t1-agy-file, t2-bridge, t3-headless, t3-cli-queue or none" ;; esac
+  [ -s "$_rings" ] || [ -n "$_wait" ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh file claude|codex|agy RING... [--tier T] [--mode M] [--status S] [--step STEP] [--wait]"
   _bad=0
   while IFS= read -r _r; do
     _m=$_mode
@@ -196,19 +210,20 @@ mr_metrics() {
   _h=${1:-24}
   ao_is_uint "$_h" && [ "$_h" -gt 0 ] || ao_die "$AO_E_USAGE" "HOURS must be a positive integer"
   _cut=$((AO_T_EPOCH - _h * 3600))
-  _wc=0 _wx=0
+  _wc=0 _wx=0 _wa=0
   for _r in "$AO_MR_DIR/claude"/*.md "$AO_MR_DIR/claude/.watcher/handing"/*.md; do [ -f "$_r" ] && _wc=$((_wc + 1)); done
   for _r in "$AO_MR_DIR/codex"/*.md; do [ -f "$_r" ] && _wx=$((_wx + 1)); done
+  for _r in "$AO_MR_DIR/agy"/*.md; do [ -f "$_r" ] && _wa=$((_wa + 1)); done
   _sc=$(ao_mr_tier_status claude | cut -f 1,2 | tr '\t' ' ')
   _sx=$(ao_mr_tier_status codex | cut -f 1,2 | tr '\t' ' ')
-  # Each input is tagged by position (empty files count too), so the three
+  # Each input is tagged by position (empty files count too), so the four
   # parts never mix.
   _pt=$(ao_tmp parts)
-  for _f in "$AO_MR_LOG" "$AO_MR_DIR/claude/delivered/log.tsv" "$AO_MR_DIR/codex/delivered/log.tsv"; do
+  for _f in "$AO_MR_LOG" "$AO_MR_DIR/claude/delivered/log.tsv" "$AO_MR_DIR/codex/delivered/log.tsv" "$AO_MR_DIR/agy/delivered/log.tsv"; do
     printf 'PART\n' >>"$_pt"
     [ ! -f "$_f" ] || cat "$_f" >>"$_pt"
   done
-  awk -F '\t' -v cut="$_cut" -v h="$_h" -v wc="$_wc" -v wx="$_wx" \
+  awk -F '\t' -v cut="$_cut" -v h="$_h" -v wc="$_wc" -v wx="$_wx" -v wa="$_wa" \
     -v fc="$(ao_mr_first_tier claude)" -v sc="$_sc" -v sx="$_sx" '
     function pct(key, p,   n, i, j, t, a, k) {
       n = lat_n[key]
@@ -241,12 +256,26 @@ mr_metrics() {
       if ($7 ~ /^[0-9]+$/) lat[side SUBSEP $4, ++lat_n[side SUBSEP $4]] = $7 + 0
       next
     }
+    part == 4 {
+      if ($2 < cut || $5 == "canary" || $5 == "echo" || $5 == "rerouted") next
+      if ($5 == "resolve") {
+        if ($6 == "ok") agy_ok++
+        else agy_fail++
+        next
+      }
+      if ($4 == "none") next
+      if ($6 == "accepted") agy_q++
+      if ($6 == "unknown") agy_unk++
+      next
+    }
     END {
       printf "Mailroom, last %s h. ", h
       printf "Claude: rings %d; delivered %d: %s; first tier %s: %s; tier-3 failures %d. ", \
         cnt["claude", "ring"], tot["claude"], tiers("claude", (fc == "t1-socket" ? "t1-socket " : "") "t2-bridge t3-headless"), fc, sc, cnt["claude", "fallback-failed"]
       printf "Codex: rings %d; delivered %d: %s; outcome unknown %d (arrived late %d, other resolutions %d); first tier t1-native: %s; tier-3 failures %d; threads marked unresponsive %d. ", \
         cnt["codex", "ring"], tot["codex"], tiers("codex", "t1-native t2-bridge t3-cli-queue"), unk["codex"], late["codex"], esc["codex"], sx, cnt["codex", "queue-direct-failed"], cnt["codex", "thread-unhealthy"]
+      printf "AGY: rings %d; queued %d; settled %d (failed %d); outcome unknown %d; waiting %d. ", \
+        cnt["agy", "ring"], agy_q + 0, agy_ok + 0, agy_fail + 0, agy_unk + 0, wa
       printf "Bridges down: Claude %d, Codex %d; re-arms: Claude %d, Codex %d (failed %d). ", \
         cnt["claude", "bridge-down"], cnt["codex", "bridge-down"], cnt["claude", "rearm"], cnt["codex", "rearm"], \
         cnt["claude", "rearm-failed"] + cnt["codex", "rearm-failed"]
@@ -277,23 +306,29 @@ mr_arm_codex() {
 }
 
 mr_route_check() {
-  [ $# -eq 1 ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh route-check RING"
-  ao_mr_check_dispatch_route "$1"
+  [ $# -eq 1 ] || [ $# -eq 2 ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh route-check RING [codex|agy]"
+  ao_mr_check_dispatch_route "$1" "${2:-codex}"
   exit $?
 }
 
 mr_fence() {
   _sub=${1-}
-  [ -n "$_sub" ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh fence status ..."
+  [ -n "$_sub" ] || ao_die "$AO_E_USAGE" "usage: mailroom.sh fence status [--side codex|agy] [TARGET]"
   shift
+  _fside=codex
+  if [ "${1-}" = --side ]; then
+    [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--side needs codex or agy"
+    case $2 in codex | agy) _fside=$2 ;; *) ao_die "$AO_E_USAGE" "--side must be codex or agy" ;; esac
+    shift 2
+  fi
   case $_sub in
     status)
       if [ $# -eq 0 ]; then
-        _ao_mr_fence_py status --dir "$AO_MR_DIR/codex"
+        _ao_mr_fence_py status --dir "$AO_MR_DIR/$_fside"
       elif [ $# -eq 1 ]; then
-        _ao_mr_fence_py status --dir "$AO_MR_DIR/codex" --target "$1"
+        _ao_mr_fence_py status --dir "$AO_MR_DIR/$_fside" --target "$1"
       else
-        ao_die "$AO_E_USAGE" "usage: mailroom.sh fence status [TARGET]"
+        ao_die "$AO_E_USAGE" "usage: mailroom.sh fence status [--side codex|agy] [TARGET]"
       fi
       exit $? ;;
     *) ao_die "$AO_E_USAGE" "unknown fence command '$_sub' (expected status)" ;;

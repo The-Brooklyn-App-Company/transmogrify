@@ -1,10 +1,10 @@
 ---
 name: transmogrify
-description: Operate exact-owned, worktree-seated Codex and Claude Code lanes with receipt-gated native app visibility, provider-specific steering, durable monotonic operation records, recovery, retirement, and cleanup. Load when Codex or Claude is coordinating coding-agent lanes in any repository.
+description: Run exact-owned Codex and Claude Code worker lanes, and route operator messages across Claude Code, Codex, and Antigravity through the operations Mailroom. Use the worker lifecycle for coding lanes and the operations guides for client setup, delivery, and recovery.
 license: MIT
 compatibility: Requires Node.js 20+, Git, Bash, and the supported Codex or Claude Code provider surfaces.
 metadata:
-  version: "2.0.1"
+  version: "2.1.0"
   verified_date: "2026-09-09"
   verified_codex_runtime: "app-server 0.151.0"
   supported_codex_runtime: "app-server >=0.151.0"
@@ -33,7 +33,12 @@ outcome is unknown.
 
 ## Skill index
 
-This is the workers skill. Transmogrify 2.0 also ships the operations
+This is the workers skill: `lane.js` targets Codex and Claude Code.
+Antigravity is an operations client with a durable file queue, not another
+`lane.js` target. Its transport does not provide active steering, native
+history, interrupt, or grant-policy parity. Follow the
+[Mailroom adoption guide](docs/operations/mailroom.md#release-pinned-adoption)
+for its setup and receipt limits. Transmogrify also ships the operations
 layer's skills (operator setup, review handoff, release closeout, return to
 desk, model bake-off) under `$SKILL_ROOT/skills/`; the one index of all of
 them, with when to load each, is `$SKILL_ROOT/skills/README.md`. Operator

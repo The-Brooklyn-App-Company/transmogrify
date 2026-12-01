@@ -28,7 +28,9 @@ AO_E_REFUSED=5
 AO_LEASE_LOCK_MAX=10
 AO_LEASE_LOCKED=
 AO_LEASE_GUARDED=
-_AO_LEASE_KEYS="operator provider session session_id instance generation host epoch state acquired heartbeat heartbeat_epoch prev_epoch prev_note prev_provider audit audit_note audit_report client_pid client_start"
+_AO_LEASE_LEGACY_KEYS="operator provider session session_id instance generation host epoch state acquired heartbeat heartbeat_epoch prev_epoch prev_note prev_provider audit audit_note audit_report client_pid client_start"
+_AO_LEASE_FAMILY_KEYS="family model effort prev_family"
+_AO_LEASE_KEYS="$_AO_LEASE_LEGACY_KEYS $_AO_LEASE_FAMILY_KEYS"
 
 # ---------------------------------------------------------------- basics
 
@@ -158,6 +160,64 @@ ao_conf_get() {
     END { if (v != "") print v }' "$1/operator.conf"
 }
 
+# Independent of the two legacy ao_conf_get calling conventions.
+ao_model_value() {
+  [ -r "$1/operator.conf" ] || return 1
+  awk -v k="$2" 'index($0, k "=") == 1 { v = substr($0, length(k)+2) } END { if (v != "") print v }' "$1/operator.conf"
+}
+
+ao_client_family() {
+  case $2 in
+    claude | codex) printf '%s\n' "$2" ;;
+    agy) _ao_f=$(ao_model_value "$1" family.agy); ao_is_family "$_ao_f" || return 1; printf '%s\n' "$_ao_f" ;;
+    *) return 1 ;;
+  esac
+}
+
+# Exact owner-observation context; model names never imply a family.
+ao_model_context() {
+  _ao_cf=$(ao_client_family "$1" "$2") || return 1
+  _ao_cm=$(ao_model_value "$1" "model.$2") _ao_ce=$(ao_model_value "$1" "effort.$2")
+  if [ "$2" = agy ]; then
+    ao_is_name "$3" && [ "$3" != pending ] && [ "$3" != - ] || return 1
+    case $_ao_cm in '' | - | *[!A-Za-z0-9._:-]*) return 1 ;; esac
+    case $_ao_ce in '' | *[!a-z]*) return 1 ;; esac
+  fi
+  printf '%s %s %s %s %s\n' "$2" "$3" "$_ao_cf" "${_ao_cm:--}" "${_ao_ce:--}"
+}
+
+ao_model_evidence() {
+  _ao_ctx=$(ao_model_context "$1" "$2" "$3") || return 1
+  [ -n "${AO_STATE:-}" ] || return 1
+  _ao_key=$(ao_model_value "$1" key)
+  ao_is_name "$_ao_key" || return 1
+  for _ao_rec in "$AO_STATE/routine/$_ao_key" "$AO_STATE/routine/done/$_ao_key".* "$AO_STATE/switch/$_ao_key" "$AO_STATE/switch/done/$_ao_key".*; do
+    [ -f "$_ao_rec" ] || continue
+    for _ao_mark in model-readback models; do
+      _ao_seen=$(sed -n "s/^done_${_ao_mark}_context=//p" "$_ao_rec" | tail -n 1)
+      [ "$_ao_seen" = "$_ao_ctx" ] || continue
+      _ao_proof=$(sed -n "s/^done_$_ao_mark=//p" "$_ao_rec" | tail -n 1)
+      case $_ao_proof in '' | *'gap:'*) continue ;; esac
+      return 0
+    done
+  done
+  return 1
+}
+
+ao_lease_family() {
+  if [ -n "${L_family:-}" ] && [ "$L_family" != - ]; then
+    ao_is_family "$L_family" || return 1
+    printf '%s\n' "$L_family"
+  else
+    case $L_provider in claude | codex) printf '%s\n' "$L_provider" ;; *) return 1 ;; esac
+  fi
+}
+
+ao_lease_prev_family() {
+  if [ -n "${L_prev_family:-}" ] && [ "$L_prev_family" != - ]; then printf '%s\n' "$L_prev_family"
+  else case $L_prev_provider in claude | codex) printf '%s\n' "$L_prev_provider" ;; *) return 1 ;; esac; fi
+}
+
 # ao_home_use HOME  Set H_HOME, H_KEY, H_OP (.operator) and H_LEASE.
 ao_home_use() {
   H_HOME=$1
@@ -200,6 +260,14 @@ ao_lease_read() {
   case $L_state in held | released | assigned) ;; *) return 2 ;; esac
   [ "$L_state" != held ] || [ "$L_instance" != - ] || return 2
   case $L_audit in - | pending | done) ;; *) return 2 ;; esac
+  for _ao_ff in "$L_family" "$L_prev_family"; do
+    case $_ao_ff in '' | -) ;; *) ao_is_family "$_ao_ff" || return 2 ;; esac
+  done
+  if [ -n "$L_family" ] && [ "$L_family" != - ]; then
+    ao_text_ok "$L_model" && ao_text_ok "$L_effort" || return 2
+    case $L_provider in claude | codex) [ "$L_family" = "$L_provider" ] || return 2 ;; agy) [ "$L_model" != - ] && [ "$L_effort" != - ] || return 2 ;; esac
+    [ "$L_provider" != agy ] || { [ "$L_session_id" != - ] && [ -n "$L_session_id" ]; } || return 2
+  fi
   return 0
 }
 
@@ -208,7 +276,11 @@ ao_lease_read() {
 ao_lease_write() {
   _ao_lt=$(mktemp "$H_OP/.lease.XXXXXX") || return 1
   {
-    for _ao_lk in $_AO_LEASE_KEYS; do
+    _ao_write_keys=$_AO_LEASE_LEGACY_KEYS
+    # Existing two-client records keep their old format until an AGY snapshot
+    # is actually needed. Older readers reject the additive fields safely.
+    [ -z "${L_family:-}${L_prev_family:-}" ] || _ao_write_keys="$_ao_write_keys $_AO_LEASE_FAMILY_KEYS"
+    for _ao_lk in $_ao_write_keys; do
       eval "_ao_lv=\${L_$_ao_lk:--}"
       printf '%s=%s\n' "$_ao_lk" "$_ao_lv"
     done
@@ -418,28 +490,36 @@ ao_markers_open() {
 # session display name, OP_SID = its session id (empty when unknown).
 # OP_LEASE=none when there is no lease (registry row only, unchanged),
 # invalid when it cannot be trusted. ao_gate holds every state but held.
-# OP_PROVIDER is the family that owns the operator whatever the transport:
-# the lease's provider, else the registry client. Pick reviewers from it.
+# OP_PROVIDER is retained as the legacy owning-client alias (status/install
+# consumers). OP_FAMILY alone selects reviewers/audits. AGY leases snapshot
+# family/model/effort; desired configuration cannot reclassify their holder.
 ao_lease_route() {
   OP_LEASE=none
   OP_AUDIT_LEASE=-
   OP_LEASE_TRANS='' OP_LEASE_HEADER='' OP_LEASE_TAG='' OP_LEASE_PREV=-
   OP_EPOCH=-
-  OP_PROVIDER=$OP_CLIENT
+  OP_PROVIDER=$OP_CLIENT # legacy transport alias, never a review family
+  OP_FAMILY=$(ao_client_family "$OP_DIR" "$OP_CLIENT") || OP_FAMILY=unknown
+  if [ "$OP_CLIENT" = agy ]; then
+    if ao_model_evidence "$OP_DIR" agy "$OP_SID"; then OP_FAMILY=$(printf '%s\n' "$_ao_ctx" | cut -d ' ' -f 3)
+    else OP_FAMILY=unknown; fi
+  fi
   [ -e "$OP_DIR/.operator/lease" ] || return 0
   if ! ao_lease_read "$OP_DIR/.operator/lease" || [ "$L_operator" != "$OP_KEY" ] ||
     [ "$L_host" != "$(ao_host)" ]; then
     OP_LEASE=invalid
     return 0
   fi
-  OP_LEASE=$L_state OP_AUDIT_LEASE=$L_audit OP_LEASE_PREV=${L_prev_provider:--}
+  OP_LEASE=$L_state OP_AUDIT_LEASE=$L_audit
+  OP_LEASE_PREV=$(ao_lease_prev_family) || OP_LEASE_PREV=-
   if [ "$L_audit" = pending ]; then
-    OP_LEASE_TRANS="$L_prev_provider -> $L_provider"
+    OP_LEASE_TRANS="$(ao_lease_prev_family || echo unknown) -> $(ao_lease_family || echo unknown)"
     OP_LEASE_HEADER=$(ao_audit_header "$OP_KEY")
     OP_LEASE_TAG=lease-$L_generation-$L_epoch
   fi
   OP_EPOCH=$L_generation-$L_epoch
   OP_PROVIDER=$L_provider
+  OP_FAMILY=$(ao_lease_family) || OP_FAMILY=unknown
   _ao_regclient=$OP_CLIENT _ao_regname=$OP_NAME
   # The client is reported for every state (the outgoing provider while
   # released, the incoming one while assigned), so callers that pick a
@@ -460,7 +540,7 @@ ao_lease_route() {
 # ao_audit_header KEY  The first line a lease switch-in report must have,
 # from the loaded lease.
 ao_audit_header() {
-  printf '# Switch-in audit: %s, generation %s, epoch %s (%s -> %s)\n' "$1" "$L_generation" "$L_epoch" "$L_prev_provider" "$L_provider"
+  printf '# Switch-in audit: %s, generation %s, epoch %s (%s -> %s)\n' "$1" "$L_generation" "$L_epoch" "$(ao_lease_prev_family || echo unknown)" "$(ao_lease_family || echo unknown)"
 }
 
 # ---------------------------------------------------------------- git

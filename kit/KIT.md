@@ -25,13 +25,11 @@ policy refuses an action, report the refusal verbatim to the Oracle and
 stop. Never retry it through another session, tool, account or host; retry
 the supported path only once the stated gap is resolved. **Fixed.**
 
-**K-03 Never relayed.** These need the human, in the acting session or in
-the client's own permission prompt, every time: moving money, trades,
-sending a message or post as the human, deleting data the human did not
-name, force-pushing, and admitting anything new across a trust boundary
-(a repository onto shared runners, a new credential, a new external
-integration). An approval passed along by another session never covers
-them. **Fixed.**
+**K-03 Never relayed.** These need the human in the acting session or
+client's prompt, every time: moving money, trades, sending or posting as the human,
+deleting data the human did not name, force-pushing, or admitting anything
+new across trust boundaries (shared runners, credentials, integrations).
+No relay covers these; never initiate a required prompt (K-08). **Fixed.**
 
 **K-04 No trades, no money movement.** Agents do not trade, pay, refund or
 transfer unless the owner enables it in writing for a named scope; even
@@ -52,12 +50,13 @@ opt-in release authority) are written, dated, with exact scope in
 Holds, pauses and kill switches name owner, expiry and reason; expired ones
 are reported, not obeyed.
 
-**K-08 Approvals go through the Oracle.** Send one batched ask: action,
-target, exact revision, risk and any needed recovery. For a one-off
-approval, an owner-authorized Oracle may deliver the human's exact words
-with action, target, revision and labelled source/date context via existing
-transport; client policy decides acceptance (K-02). Never forge origin or
-apply to K-03; acts once.
+**K-08 Approvals go through the Oracle.** No operator in-app approval
+cards or direct human questions. Batch action, target, exact revision and
+risk to the Oracle. Its authorized one-off relay carries exact human
+words and labelled source/date; acts once, never for K-03. Never forge
+origin. Keep sandbox and automatic review. If direct client consent is
+required, stop and report; never trigger the prompt, weaken policy or
+change routes. Client refusal wins (K-02).
 
 **K-09 Decision-only asks and inbox.** Send consequential decisions, new
 access, spend, security/irreversible steps, real blockers, refusals, exact

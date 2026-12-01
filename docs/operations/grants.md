@@ -3,8 +3,10 @@
 An operator that moves between Claude Code and Codex keeps the same standing
 approvals. The owner's grants live in one client-neutral file in the Oracle
 home; [`ops/grants.sh`](../../ops/grants.sh) renders them into each client's
-own approval layer and checks that both sides match. Approvals still go
-through the Oracle ([K-08](../../kit/KIT.md)); rendering never creates or
+own approval layer and checks that both supported renderers match.
+Antigravity transport support has a separate
+[activation boundary](#antigravity-boundary). Approvals still go through
+the Oracle ([K-08](../../kit/KIT.md)); rendering never creates or
 widens a grant.
 
 ## The grants file
@@ -70,6 +72,21 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
   only outside TOML strings, and the text outside the managed block must
   survive byte for byte, line endings included.
 
+## Antigravity boundary
+
+The 2.1 candidate adds AGY transport, not native grant-policy parity.
+There is no AGY renderer, accepted native policy preset, or supported
+readback that proves the effective App approval policy matches the grants
+file. With a grants file configured, AGY activation/session changes,
+switches and lease/takeover admission stay refused. Keep the existing grants file and current supported
+route; removing the file or loosening approval settings is not a setup step.
+
+Installing shared instructions, recording a conversation/model, receiving a
+note or returning a result does not transfer account access, permissions or
+grant acceptance. Owner-observed App settings and native consent remain
+separate evidence. A future parity path needs a supported effective-policy
+contract before this guard can change; this release supplies no workaround.
+
 ## Three states
 
 `grants.sh check` reports each side:
@@ -84,6 +101,26 @@ A file check alone does not prove what a live reviewer loaded: Codex
 resolves configuration when a session starts, and a managed policy wins
 over a local one. Accepted is recorded per policy hash, so any change makes
 the probe pending again.
+
+## Approval routing and client settings
+
+The operator's instruction path is [K-08](../../kit/KIT.md): approval needs
+and questions go to the Oracle, where the human's decisions are collected.
+A configuration pattern can reduce interactive request categories; it
+cannot make that instruction a guarantee about every app dialog. The
+[Codex settings example](../../ops/templates/home/settings/README.md#codex)
+keeps the workspace sandbox, Auto-review, the generated reviewer policy and
+existing rules. It is a manually applied example, not a renderer default or
+an installation step.
+
+The three states above describe grant-policy evidence. They do not certify
+that all approval categories are non-interactive or that an existing chat
+selected a new permission mode. Check the exact chat's effective settings
+separately. A direct native-consent requirement remains blocked for the
+Oracle to resolve through a supported path; neither a grant nor a Mailroom
+relay overrides client policy or the never-relayed limits in
+[K-03](../../kit/KIT.md). Application-access and authentication consent stay
+separate from release authority.
 
 ## Standing release authority and one-off approvals
 

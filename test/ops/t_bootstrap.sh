@@ -64,7 +64,7 @@ test_first_run_sets_up_everything_then_lists_the_human_steps() {
   assert_rc 1
   assert_has "$T/launchctl.log" "bootstrap gui/"
   # The choices are printed, the home and profile exist, the host is set.
-  assert_has "$T/out" "Client you start the Oracle on (claude or codex): claude"
+  assert_has "$T/out" "Client you start the Oracle on (claude, codex or agy): claude"
   assert_file "$T/ops/oracle/operators/REGISTRY.tsv"
   assert_has "$AO_PROFILE" "owner_tz=Etc/UTC"
   assert_has "$AO_PROFILE" "implementer_codex_model=big-x"
@@ -420,6 +420,17 @@ test_sign_in_restart_and_pins_are_checked_not_just_marked() {
   run bootstrap.sh mark pins
   run bootstrap.sh status
   assert_has "$T/out" "PASS  pins-claude   confirmed"
+}
+
+test_agy_status_does_not_accept_generic_marks_as_native_proof() {
+  printf 'studio\tStudio\t%s\tconversation-studio\tagy\n' "$T/proj/alpha" >>"$T/home/operators/REGISTRY.tsv"
+  for s in sign-in pins hooks; do run bootstrap.sh mark "$s"; assert_rc 0; done
+  run bootstrap.sh status
+  assert_rc 1
+  assert_has "$T/out" "TODO  agy-readback"
+  assert_has "$T/out" "native sign-in/model/pin readback is unavailable"
+  assert_has "$T/out" "TODO  agy-binding"
+  assert_lacks "$T/out" "PASS  agy-readback"
 }
 
 ao_test_main "$0"

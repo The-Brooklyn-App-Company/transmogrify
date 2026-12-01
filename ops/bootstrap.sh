@@ -3,7 +3,7 @@
 # you begin with, set up the always-on host, put a toehold in the other
 # client, and walk you through the few clicks only a person can do.
 #
-# Usage: bootstrap.sh [--yes] [--client claude|codex] [--home DIR]
+# Usage: bootstrap.sh [--yes] [--client claude|codex|agy] [--home DIR]
 #                     [--example both|claude-only|codex-only]
 #                     [--tz ZONE] [--set KEY=VALUE]... [--oracle-session ID]
 #        bootstrap.sh status
@@ -168,7 +168,7 @@ bs_run() {
     "start with, makes this machine an always-on host, and puts a toehold in the" \
     "other client. It asks only for your choices; it never signs in, never uses" \
     "sudo and edits a client's own settings only on your yes. Safe to run again."
-  ao_ask _client "Client you start the Oracle on (claude or codex)" "$_client" ao_is_client
+  ao_ask _client "Client you start the Oracle on (claude, codex or agy)" "$_client" ao_is_client
   ao_ask _home "Oracle home (a new private git repository)" "${_home:-${_phome:-~/ops/oracle}}" ao_is_dir_path
   ao_ask _example "Clients you use (both, claude-only, codex-only)" "${_example:-both}" bs_is_example
   ao_ask _tz "Your timezone (times are reported in it; logs stay UTC)" "${_tz:-$(bs_tz)}" bs_is_tz
@@ -215,11 +215,20 @@ bs_run() {
     sh "$AO_SCRIPTS/install.sh" host --apply </dev/null | sed -n '1,/item(s) need you/p' | sed 's/^/   /'
   fi
 
-  _other=codex
-  [ "$_client" = claude ] || _other=claude
   if [ "$_example" = both ]; then
-    ao_explain "4. A toehold in $_other" "install.sh sync $_other: every home gets what $_other needs (its files, a session line)."
-    sh "$AO_SCRIPTS/install.sh" sync "$_other" </dev/null | grep -E '^(create|keep|append) ' | sed 's/^/   /'
+    for _other in claude codex; do
+      [ "$_other" != "$_client" ] || continue
+      ao_explain "4. A toehold in $_other" "install.sh sync $_other: every home gets what $_other needs (its files, a session line)."
+      sh "$AO_SCRIPTS/install.sh" sync "$_other" </dev/null | grep -E '^(create|keep|append) ' | sed 's/^/   /'
+    done
+  fi
+  if [ "$_client" = agy ]; then
+    ao_explain "Antigravity setup" \
+      "Manually create the Oracle in Antigravity with the owner-chosen, known model" \
+      "and effort. Read AGENTS.md through this shared installed kit; no AGY skill" \
+      "search root is assumed. Record the exact conversation and its project," \
+      "workspace and mailbox binding before enabling delivery. Native helper calls" \
+      "stay in the App context; no credentials, settings or models are copied."
   fi
 
   ao_explain "5. The Oracle session and the Oracle lock" \
@@ -594,6 +603,28 @@ bs_grants() {
   fi
 }
 
+# Antigravity has no supported native sign-in, pin or model readback here.
+# Existing generic marks cannot turn a registry id into those proofs.
+bs_agy_rows() {
+  bs_uses agy || return 0
+  if [ -f "$(ao_cfg_path grants_file operators/GRANTS.md)" ]; then
+    ao_step TODO agy-approvals "owner verifies Antigravity's actual approval policy; the kit has no AGY grants renderer or native parity readback, and existing grants are not copied"
+  fi
+  ao_step TODO agy-readback "owner: confirm the manually created exact Antigravity conversation, selected model and effort, and visible app state; native sign-in/model/pin readback is unavailable, and an id or ACK does not prove them"
+  ao_registry_each bs_agy_binding_row
+}
+
+bs_agy_binding_row() {
+  [ "$OP_CLIENT" = agy ] || return 0
+  if bs_sid_set "${OP_SID:-}" && command -v ao_mr_agy_bind >/dev/null 2>&1 &&
+    ao_mr_agy_bind "$OP_DIR" "$OP_SID" >/dev/null 2>&1; then
+    ao_step PASS "agy-binding-$OP_KEY" "canonical project/workspace/mailbox matches the recorded conversation; handling/model proof is separate"
+  else ao_step TODO "agy-binding-$OP_KEY" "set agy.project in $OP_DIR/operator.conf; optional agy.conversation must match the exact id, agy.workspace defaults to this home and agy.mailbox to workspace/mailbox; canonical workspace/mailbox/inbox/outbox must exist before operator.sh session. No automatic mkdir/rebind or native-context copying"; fi
+}
+
+bs_sid_set() { case ${1:-} in '' | - | pending) return 1 ;; esac; return 0;
+}
+
 # ---------------------------------------------------------------- checklist
 
 bs_checklist() {
@@ -603,6 +634,7 @@ bs_checklist() {
   _cl=${_cl:-claude}
   _bc=$(ao_registry_has mailroom-claude && echo 1)
   _bx=$(ao_registry_has mailroom-codex && echo 1)
+  _ba=$(ao_registry_has mailroom-agy && echo 1)
   printf '\nFirst-run checklist (%s):\n' "$AO_T_DATE"
   _left=$(grep -c '^[a-z_]*=CHANGE-ME' "$AO_PROFILE" 2>/dev/null)
   if [ "${_left:-0}" -eq 0 ]; then ao_step PASS profile "no CHANGE-ME left"
@@ -616,6 +648,7 @@ bs_checklist() {
   if [ ! -f "$_gf" ]; then ao_step PASS grants "no grants file yet (ops/templates/oracle/GRANTS.md when the owner gives one)"
   elif _gc=$(sh "$AO_SCRIPTS/grants.sh" check --findings 2>&1); then ao_step PASS grants "rendered and resolved on both clients"
   else ao_step TODO grants "$(printf '%s\n' "$_gc" | sed -n 's/^- grants: //p' | head -n 1) (review, then grants.sh render-claude / render-codex --all)"; fi
+  bs_agy_rows
   bs_hook_rows
   bs_attribution_row
   bs_signin_rows
@@ -633,10 +666,15 @@ bs_checklist() {
     if ao_mr_watcher_up codex; then ao_step PASS codex-watcher "armed"
     else ao_step TODO codex-watcher "send the Codex Mailroom \"Re-arm doorbell watcher\" (needs bridge_codex_node and bridge_codex_server in the profile)"; fi
   fi
+  if [ -n "$_ba" ]; then
+    _bh=$(awk -F'\t' '$1 == "mailroom-agy" { print $3; exit }' "$AO_REGISTRY")
+    if bs_has mailroom-agy; then ao_step PASS agy-mailroom "conversation id recorded: $(bs_sid mailroom-agy); handling/model proof is separate"
+    else ao_step TODO agy-mailroom "manually create a model-known Antigravity conversation in $_bh, read AGENTS.md, then: operator.sh session mailroom-agy <id> --client agy"; fi
+  fi
   # The proof: a test note to the Oracle comes back as a delivered ring.
   _ms=$(bs_marks_file)
   _sent=$(ao_st_get "$_ms" test-note)
-  if [ -z "${BS_READONLY-}" ] && [ -z "$_sent" ] && bs_has "$AO_ORACLE_KEY" && { [ -z "$_bc" ] || bs_has mailroom-claude; }; then
+  if [ "$_cl" != agy ] && [ -z "${BS_READONLY-}" ] && [ -z "$_sent" ] && bs_has "$AO_ORACLE_KEY" && { [ -z "$_bc" ] || bs_has mailroom-claude; }; then
     if _tn=$(printf 'First-run check (bootstrap.sh, automated): if you can read this, the mailroom reached the Oracle. No action needed.\n' |
       ao_inbox_put "$AO_ORACLE_KEY" bootstrap-check); then
       ao_st_set "$_ms" test-note-name "${_tn##*/}"

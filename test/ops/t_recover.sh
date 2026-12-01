@@ -6,6 +6,22 @@
 
 CAP=8000
 
+safe_python() {
+  _os=$(uname -s 2>/dev/null) || { [ -x /usr/bin/uname ] && _os=$(/usr/bin/uname -s 2>/dev/null); } || { [ -x /bin/uname ] && _os=$(/bin/uname -s 2>/dev/null); } || return 1
+  case $_os in
+    Darwin)
+      _dev=$(xcode-select -p 2>/dev/null) || return 1
+      case $_dev in /*) [ -x "$_dev/usr/bin/python3" ] && printf '%s\n' "$_dev/usr/bin/python3" && return 0 ;; esac
+      return 1
+      ;;
+    Linux)
+      [ -x /usr/bin/python3 ] && printf '%s\n' /usr/bin/python3 && return 0
+      return 1
+      ;;
+  esac
+  return 1
+}
+
 # big_home  An Oracle home and an operator home with far more than the cap.
 big_home() {
   {
@@ -91,11 +107,31 @@ test_codex_sources_and_clear() {
   assert_eq "$(wc -c <"$T/out" | tr -d ' ')" 0 "clear prints nothing"
 }
 
-test_a_small_cap_still_keeps_the_read_first_order() {
+test_cap_requires_complete_read_first_order_when_measured_to_fit() {
   big_home
-  printf '{"cwd":"%s"}' "$T/home" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --cap 600 >"$T/out" 2>"$T/err"
-  [ "$(wc -c <"$T/out" | tr -d ' ')" -le 600 ] || _fail "over --cap"
-  assert_has "$T/out" "FIRST, before any other action"
+  hook "$T/home"
+  header_bytes=$(sed -n 1p "$T/out" | wc -c | tr -d ' ')
+  for cap in 1 600 2000; do
+    printf '{"cwd":"%s"}' "$T/home" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --measure --cap "$cap" >"$T/measure" 2>"$T/err"
+    printf '{"cwd":"%s"}' "$T/home" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --cap "$cap" >"$T/out" 2>"$T/err"
+    bytes=$(wc -c <"$T/out" | tr -d ' ')
+    [ "$bytes" -le "$cap" ] || _fail "digest is $bytes bytes, over the $cap-byte cap"
+    assert_eq "$bytes" "$(jq -r .digest_bytes "$T/measure")"
+    required_bytes=$(jq -r .required_instruction_bytes "$T/measure")
+    if [ "$((header_bytes + required_bytes))" -le "$cap" ]; then
+      jq -e .required_instructions_present "$T/measure" >/dev/null || _fail "fitting references reported missing"
+      [ "$bytes" -gt 0 ] || _fail "fitting cap emitted nothing"
+      assert_has "$T/out" "FIRST, before any other action"
+      assert_has "$T/out" "$T/home/MANDATE.md"
+      assert_has "$T/out" "$T/home/KIT.local.md"
+    else
+      assert_eq "$bytes" 0 "non-fitting cap emits nothing"
+    fi
+    case $cap in
+      1) assert_eq "$bytes" 0 ;;
+      2000) [ "$bytes" -gt 0 ] || _fail "explicit fitting cap emitted nothing" ;;
+    esac
+  done
   printf '{"cwd":"%s"}' "$T/home" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --cap 99999 >"$T/out" 2>"$T/err"
   rc=$?
   assert_rc 2
@@ -111,6 +147,187 @@ test_silent_elsewhere_and_without_a_profile() {
   hook "$T/home"
   assert_rc 0
   assert_eq "$(wc -c <"$T/out" | tr -d ' ')" 0 "no profile"
+}
+
+
+measure() {
+  printf '{"source":"compact","cwd":"%s"}\n' "$1" |
+    "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --measure >"$T/measure" 2>"$T/err"
+  rc=$?
+}
+
+test_measure_matches_emitted_bytes_and_only_stats_the_handoff() {
+  big_home
+  printf 'epoch: 1\n## On hold\n- unknown effect: do not retry\n' >"$T/proj/alpha/HANDOFF.md"
+  hook "$T/proj/alpha"
+  measure "$T/proj/alpha"
+  assert_rc 0
+  jq -e --argjson bytes "$(wc -c <"$T/out")" --argjson handoff "$(wc -c <"$T/proj/alpha/HANDOFF.md")" '
+    .digest_bytes == $bytes and .handoff_bytes == $handoff and .required_instruction_bytes > 0
+    and .required_instructions_present and .current_state_status == "valid"
+    and .current_state_bytes <= 4096 and .digest_cap_bytes == 8000' "$T/measure" >/dev/null || _fail "measurement differs from actual bytes"
+  assert_lacks "$T/out" 'unknown effect: do not retry'
+  assert_has "$T/out" 'A HANDOFF.md is in the home: read it too.'
+}
+
+test_current_preview_budget_uses_utf8_bytes_and_keeps_required_references() {
+  py=$(safe_python) || { printf '    skip: no safe python runtime\n'; return 0; }
+  big_home
+  "$py" -I -c 'import sys; open(sys.argv[1], "w").write("## Current state\n" + ("- status: " + "🌲" * 240 + "\n") * 40 + "## History\nsecret old history\n")' "$T/proj/alpha/NOTES.md"
+  hook "$T/proj/alpha"
+  measure "$T/proj/alpha"
+  assert_rc 0
+  jq -e '.generated_current_state_bytes > 4096 and .current_state_truncated
+    and .current_state_preview_bytes <= 4096 and .current_state_bytes <= 4096
+    and .digest_bytes <= 8000 and .required_instructions_present' "$T/measure" >/dev/null || _fail "UTF-8 budgets not enforced"
+  "$py" -I -c 'import sys; open(sys.argv[1], "rb").read().decode("utf-8", "strict")' "$T/out" || _fail "split UTF-8 codepoint"
+  assert_has "$T/out" "$T/proj/alpha/AGENTS.md"
+  assert_has "$T/out" "$T/proj/alpha/MANDATE.md"
+  assert_has "$T/out" 'read the complete block in NOTES.md before acting'
+  assert_lacks "$T/out" 'secret old history'
+}
+
+test_marked_current_state_is_validated_without_history_fallback() {
+  big_home
+  printf '# Notes\n<!-- CURRENT-STATE:BEGIN -->\n- Goal: marked fixture\n<!-- CURRENT-STATE:END -->\n## History\nold private detail\n' >"$T/proj/alpha/NOTES.md"
+  hook "$T/proj/alpha"
+  measure "$T/proj/alpha"
+  assert_has "$T/out" '- Goal: marked fixture'
+  assert_lacks "$T/out" 'old private detail'
+  assert_eq "$(jq -r .current_state_status "$T/measure")" valid
+  printf '<!-- CURRENT-STATE:BEGIN -->\n- Goal: invalid marker fixture\n## History\nold private detail\n' >"$T/proj/alpha/NOTES.md"
+  hook "$T/proj/alpha"
+  measure "$T/proj/alpha"
+  assert_has "$T/out" 'Invalid current-state block'
+  assert_lacks "$T/out" 'invalid marker fixture'
+  assert_lacks "$T/out" 'old private detail'
+  assert_eq "$(jq -r .current_state_status "$T/measure")" invalid
+}
+
+test_too_small_cap_never_emits_partial_required_instructions() {
+  big_home
+  printf '{"cwd":"%s"}' "$T/home" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --cap 1 >"$T/out" 2>"$T/err"
+  assert_eq "$(wc -c <"$T/out" | tr -d ' ')" 0
+  printf '{"cwd":"%s"}' "$T/home" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --measure --cap 1 >"$T/measure" 2>"$T/err"
+  jq -e '.digest_bytes == 0 and (.required_instructions_present | not)
+    and .required_instruction_bytes > .digest_cap_bytes and .current_state_bytes == 0' "$T/measure" >/dev/null || _fail "partial mandatory instruction reported present"
+}
+
+test_legacy_heading_suffix_and_prose_marker_mentions() {
+  big_home
+  for suffix in '(2026-12-01)' '— today'; do
+    printf '## Current state %s\n- Goal: retained suffix\n## History\nswitched to CURRENT-STATE: markers\nold detail\n' "$suffix" >"$T/proj/alpha/NOTES.md"
+    hook "$T/proj/alpha"
+    measure "$T/proj/alpha"
+    assert_eq "$(jq -r .current_state_status "$T/measure")" valid
+    assert_has "$T/out" '- Goal: retained suffix'
+    assert_lacks "$T/out" 'old detail'
+  done
+}
+
+test_duplicate_headings_and_marker_comments_fail_closed() {
+  big_home
+  for content in '## Current state (today)
+first block
+## Current state — other
+second block' '<!-- CURRENT-STATE:BEGIN -->
+first block
+<!-- CURRENT-STATE:END -->
+<!-- CURRENT-STATE:END -->' '<!-- CURRENT-STATE:BEGIN broken -->
+first block
+<!-- CURRENT-STATE:END -->'; do
+    printf '%s\n## History\nold detail\n' "$content" >"$T/proj/alpha/NOTES.md"
+    hook "$T/proj/alpha"
+    measure "$T/proj/alpha"
+    assert_eq "$(jq -r .current_state_status "$T/measure")" invalid
+    assert_has "$T/out" 'Invalid current-state block'
+    assert_lacks "$T/out" 'first block'
+    assert_lacks "$T/out" 'second block'
+    assert_lacks "$T/out" 'old detail'
+  done
+}
+
+test_render_metadata_errors_preserve_complete_required_line() {
+  py=$(safe_python) || { printf '    skip: no safe python runtime\n'; return 0; }
+  printf '## Recovery\nFIRST, before any other action, read in full: rules, AGENTS.md and MANDATE.md.\n## Current state (%s/proj/alpha/NOTES.md)\n- Goal: ship the widget\n' "$T" >"$T/digest"
+  for content in missing '' '{' '[]' 'null' '{"current_state_bytes":10,"current_state_status":"valid"}' '{"current_state_bytes":"wrong","handoff_bytes":[],"current_state_truncated":1,"current_state_status":false,"generated_current_state_bytes":-1}'; do
+    rm -f "$T/meta"
+    [ "$content" = missing ] || printf '%s' "$content" >"$T/meta"
+    "$py" -I "$SCRIPTS/lib/recovery-context.py" render 8000 0 "$T/meta" <"$T/digest" >"$T/out" 2>"$T/err"
+    rc=$?
+    assert_rc 0
+    assert_eq "$(cat "$T/out")" "$(cat "$T/digest")"
+    assert_eq "$(wc -c <"$T/err" | tr -d ' ')" 0
+    "$py" -I "$SCRIPTS/lib/recovery-context.py" render 8000 1 "$T/meta" <"$T/digest" >"$T/measure"
+    jq -e '.required_instructions_present and .current_state_status == "metadata-unavailable"
+      and .current_state_bytes == null and .current_state_preview_bytes == null
+      and .generated_current_state_bytes == null and .current_state_truncated == null
+      and .handoff_bytes == null' "$T/measure" >/dev/null || _fail "unavailable metadata must not claim zero or not-applicable"
+  done
+  "$py" -I "$SCRIPTS/lib/recovery-context.py" state "$T/missing" "$T/missing" "$T/no-directory/meta" >"$T/out" 2>"$T/err"
+  rc=$?
+  assert_rc 0
+  assert_has "$T/out" "No '## Current state' block"
+  # Stat failure (ENOTDIR) reports handoff_bytes as null, distinct from absent (0).
+  printf '## Current state\n- Goal: ship the widget\n' >"$T/notes"
+  printf 'not a directory\n' >"$T/not-a-dir"
+  "$py" -I "$SCRIPTS/lib/recovery-context.py" state "$T/notes" "$T/not-a-dir/HANDOFF.md" "$T/stat-err.meta" >"$T/out" 2>"$T/err"
+  rc=$?
+  assert_rc 0
+  assert_has "$T/out" '- Goal: ship the widget'
+  jq -e '.current_state_status == "valid" and .handoff_bytes == null and .current_state_bytes > 0' "$T/stat-err.meta" >/dev/null || _fail "state stat failure claimed zero"
+  "$py" -I "$SCRIPTS/lib/recovery-context.py" render 8000 1 "$T/stat-err.meta" <"$T/digest" >"$T/measure"
+  jq -e '.required_instructions_present and .current_state_status == "valid"
+    and .handoff_bytes == null and .current_state_bytes > 0' "$T/measure" >/dev/null || _fail "render did not preserve null handoff_bytes on stat failure"
+  "$py" -I "$SCRIPTS/lib/recovery-context.py" state "$T/notes" "$T/missing-handoff" "$T/absent.meta" >"$T/out" 2>"$T/err"
+  rc=$?
+  assert_rc 0
+  jq -e '.current_state_status == "valid" and .handoff_bytes == 0' "$T/absent.meta" >/dev/null || _fail "absent handoff should report 0"
+}
+
+test_no_developer_runtime_never_invokes_python_shim_and_keeps_read_first() {
+  big_home
+  # Static check: bare /usr/bin/python3 appears in code only in the Linux branch.
+  grep -v '^[[:space:]]*#' "$SCRIPTS/recover-context.sh" | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/pyrefs"
+  assert_eq "$(wc -l <"$T/pyrefs" | tr -d ' ')" 1 "only one non-comment bare /usr/bin/python3 line"
+  assert_has "$T/pyrefs" '[ ! -x /usr/bin/python3 ] || RC_PYTHON=/usr/bin/python3'
+  sed -n '/Darwin)/,/Linux)/p' "$SCRIPTS/recover-context.sh" | grep -v '^[[:space:]]*#' | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/darwin-pyrefs"
+  assert_eq "$(wc -l <"$T/darwin-pyrefs" | tr -d ' ')" 0 "Darwin branch never references bare /usr/bin/python3"
+  printf '#!/bin/sh\nprintf "Darwin\\n"\n' >"$T/bin/uname"
+  printf '#!/bin/sh\nexit 1\n' >"$T/bin/xcode-select"
+  chmod +x "$T/bin/uname" "$T/bin/xcode-select"
+  for dir in "$T/home" "$T/proj/alpha"; do
+    hook "$dir"
+    assert_rc 0
+    assert_has "$T/out" 'NOT READY:'
+    assert_has "$T/out" "$dir/MANDATE.md"
+    assert_has "$T/out" 'FIRST, before any other action'
+    assert_lacks "$T/out" 'ship the widget'
+    measure "$dir"
+    jq -e '.current_state_status == "dependency-unavailable" and .required_instructions_present
+      and .handoff_bytes == null and .current_state_bytes == 0 and .digest_bytes <= 8000' "$T/measure" >/dev/null || _fail "fallback metadata wrong"
+    printf '{"cwd":"%s"}' "$dir" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --cap 1 >"$T/out"
+    assert_eq "$(wc -c <"$T/out" | tr -d ' ')" 0
+  done
+  # uname failure must fail closed rather than falling through to /usr/bin/python3.
+  printf '#!/bin/sh\nexit 1\n' >"$T/bin/uname"
+  hook "$T/proj/alpha"
+  assert_rc 0
+  assert_has "$T/out" 'NOT READY:'
+  measure "$T/proj/alpha"
+  jq -e '.current_state_status == "dependency-unavailable" and .handoff_bytes == null' "$T/measure" >/dev/null || _fail "uname failure did not fail closed"
+}
+
+test_measure_is_silent_when_hook_not_applicable() {
+  big_home
+  printf '{"source":"clear","cwd":"%s"}' "$T/home" | "$AO_TEST_SHELL" "$SCRIPTS/recover-context.sh" --measure >"$T/measure"
+  assert_eq "$(wc -c <"$T/measure" | tr -d ' ')" 0 "clear not applicable"
+  measure "$T/user"
+  assert_eq "$(wc -c <"$T/measure" | tr -d ' ')" 0 "unrelated cwd not applicable"
+  AO_PROFILE=$T/missing
+  export AO_PROFILE
+  measure "$T/home"
+  assert_eq "$(wc -c <"$T/measure" | tr -d ' ')" 0 "no profile not applicable"
 }
 
 ao_test_main "$0"

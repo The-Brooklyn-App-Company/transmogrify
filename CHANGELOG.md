@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+Source changes only; native hook delivery, actual model context, clean-machine
+execution and client adoption remain unproved. Installing or upgrading this
+source does not change client settings, grant policy or running hooks.
+
+- **Recovery context budgets** (K-10, K-11, K-15): add client-neutral
+  `--measure` byte accounting, a 4096-byte UTF-8 current-state preview and
+  complete mandatory read-first references. Invalid state emits a repair
+  pointer; a cap too small for required instructions emits no context.
+  Handoff content remains on demand. Synthetic measurements do not prove
+  native hook acceptance or actual model context. Preserve suffixed legacy
+  headings and ignore prose marker mentions; unavailable metadata keeps
+  read-first references while reporting `metadata-unavailable` with `null`
+  unknown bytes, and `HANDOFF.md` stat failures report `null` rather than zero.
+  A missing safe renderer produces a bounded NOT READY pointer without invoking
+  the macOS Python installer shim; non-applicable hooks and profile/cwd
+  configuration errors stay silent.
+
+- **Local commit setup scope** (K-01, K-02, K-08, K-16): document one
+  authority contract for covered local commits and each supported client's
+  local permission/review path. Separate pushes and shared/company PR flow;
+  distinguish native reviewer selection from managed policy and verify the
+  effective execution context. This route requires no permission or settings
+  changes; installer output does not prove automatic adoption by existing
+  chats.
+
 ## 2.0.2 (in progress)
 
 - **Per-recipient Codex queued-handoff fence** (K-28, K-37): native queue

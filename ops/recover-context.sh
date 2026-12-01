@@ -3,7 +3,7 @@
 # either client: one client-neutral renderer; each client registers it its
 # own way (ops/templates/home/settings/README.md, docs/operations/client-capabilities.md).
 #
-# Usage: recover-context.sh [--cap BYTES] [DIR]
+# Usage: recover-context.sh [--cap BYTES] [--measure] [DIR]
 #
 # It reads the hook's JSON on stdin. A "source" other than startup, resume,
 # compact or fork (for example clear) prints nothing. It uses the JSON's
@@ -26,15 +26,22 @@
 # 2,500 tokens at most (documented, not measured here). So this prints a
 # digest, never whole files, and cuts it at BYTES (default 8000, about
 # 2,000 tokens). The read-first order comes first, so a cut never loses it.
-# BYTES may only lower the cap. test/ops/t_recover.sh fails above it.
+# BYTES may only lower the cap. If mandatory instructions do not fit, emit nothing.
+# --measure emits byte counts as JSON instead of context, identically for all clients.
+# No output means either the hook is not applicable (clear, unrelated cwd or no
+# readable profile) or a configuration error (invalid profile or unresolvable
+# cwd); --measure cannot distinguish those silent cases.
+# Without a safe Python runtime, emit a complete read-first-only NOT READY
+# fallback, or nothing if it cannot fit; --measure reports dependency-unavailable.
+# Current-state previews are at most 4096 UTF-8 bytes; HANDOFF is measured, never injected.
 #
 # A hook is not proof that recovery happened: until it is verified on a
 # client (docs/operations/testing.md), the read-first order is what the session follows.
 #
 # Environment: AO_PROFILE. Without a readable profile it prints nothing.
 #
-# Exit codes: always 0 (a recovery hook must never block a session), except
-# 2 for a usage error.
+# Exit codes: 0 for normal runs and silent skips, 2 for a usage error, and 1 if
+# temporary-file setup fails.
 set -u
 AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$AO_SCRIPTS/lib/core.sh"
@@ -52,6 +59,7 @@ rc_titles() {
 }
 
 rc_oracle() {
+  [ -z "$RC_PYTHON" ] || "$RC_PYTHON" -I "$AO_SCRIPTS/lib/recovery-context.py" state "" "$AO_HOME/HANDOFF.md" "$state_meta" >/dev/null
   echo "## Oracle recovery ($AO_T_DATE). The files win over any summary; if they disagree, say so."
   echo "FIRST, before any other action, read in full: $KIT_RULES, $AO_HOME/KIT.local.md, $AO_HOME/BACKLOG.md (open items) and $AO_HOME/MANDATE.md. This digest is deliberately short."
   echo "Kit rules: $(rc_titles "$KIT_RULES" K)"
@@ -69,21 +77,57 @@ rc_oracle() {
 
 rc_operator() { # KEY NAME HOME
   echo "## $2 recovery ($AO_T_DATE). The files win over any summary."
-  echo "FIRST, before any other action, read in full: $KIT_RULES, $3/AGENTS.md and $3/MANDATE.md, then the Current state block below.$( [ -f "$3/HANDOFF.md" ] && printf ' A HANDOFF.md is in the home: read it too.') Read the rest of NOTES.md only as far as a task needs. Re-read after every compaction or resume; this digest is deliberately short."
+  echo "FIRST, before any other action, read in full: $KIT_RULES, $3/AGENTS.md and $3/MANDATE.md, then the complete Current state in $3/NOTES.md (bounded preview below).$( [ -f "$3/HANDOFF.md" ] && printf ' A HANDOFF.md is in the home: read it too.') Read the rest of NOTES.md only as far as a task needs. Re-read after every compaction or resume; this digest is deliberately short."
   echo "Kit rules: $(rc_titles "$KIT_RULES" K)"
   echo "## Current state ($3/NOTES.md)"
-  if grep -q '^## Current state' "$3/NOTES.md" 2>/dev/null; then
-    awk '/^## / { if (in_s) exit; in_s = ($0 ~ /^## Current state/); next } in_s' "$3/NOTES.md" | head -n 40 | rc_cut 240
-  else
-    echo "No '## Current state' block in NOTES.md: write one (goal, active side, exact heads, highest proven stage, holds with owner, expiry and reason, live jobs and who owns their results, next action, approval references)."
-  fi
+  [ -z "$RC_PYTHON" ] || "$RC_PYTHON" -I "$AO_SCRIPTS/lib/recovery-context.py" state "$3/NOTES.md" "$3/HANDOFF.md" "$state_meta"
   echo "Then: your inbox, your open pull requests and tasks, and the next step toward your mandate's finish line."
 }
 
+# Never invoke macOS's /usr/bin/python3 shim: without selected developer tools
+# it can open an installer. xcode-select -p only reads the selected path.
+rc_python() {
+  RC_PYTHON=
+  _uname=$(command -v uname 2>/dev/null) || _uname=
+  if [ -z "$_uname" ]; then
+    if [ -x /usr/bin/uname ]; then _uname=/usr/bin/uname
+    elif [ -x /bin/uname ]; then _uname=/bin/uname
+    else return 0; fi
+  fi
+  _os=$("$_uname" -s 2>/dev/null) || return 0
+  case $_os in
+    Darwin)
+      _dev=$(xcode-select -p 2>/dev/null) || return 0
+      case $_dev in /*) [ ! -x "$_dev/usr/bin/python3" ] || RC_PYTHON=$_dev/usr/bin/python3 ;; esac
+      ;;
+    Linux)
+      [ ! -x /usr/bin/python3 ] || RC_PYTHON=/usr/bin/python3
+      ;;
+  esac
+}
+
+# No UTF-8 truncation without Python: emit the complete mandatory line or
+# nothing. This is a read-first pointer, explicitly not a ready state preview.
+rc_fallback() {
+  _fallback=$(ao_tmp recovery-fallback) || return "$AO_E_FAIL"
+  sed -n '1p; /^FIRST, before any other action,/p' "$digest" >"$_fallback"
+  [ -s "$_fallback" ] || return 0
+  _required=$(grep '^FIRST, before any other action,' "$_fallback" | wc -c | tr -d ' ')
+  [ "$_required" -gt 0 ] || return 0
+  printf '%s\n' 'NOT READY: safe recovery renderer unavailable; read the complete required files before acting. No current-state preview or HANDOFF size is available.' >>"$_fallback"
+  _generated=$(wc -c <"$_fallback" | tr -d ' ')
+  _bytes=0 _present=false
+  if [ "$_generated" -le "$cap" ]; then _bytes=$_generated _present=true; fi
+  if [ "$measure" -eq 1 ]; then
+    printf '{"current_state_bytes":0,"current_state_preview_bytes":0,"generated_current_state_bytes":0,"current_state_status":"dependency-unavailable","current_state_truncated":false,"handoff_bytes":null,"generated_digest_bytes":%s,"digest_bytes":%s,"required_instruction_bytes":%s,"required_instructions_present":%s,"digest_cap_bytes":%s,"current_state_cap_bytes":4096}\n' "$_generated" "$_bytes" "$_required" "$_present" "$cap"
+  elif [ "$_present" = true ]; then cat "$_fallback"; fi
+}
+
 main() {
-  cap=8000 dir='' _src=''
+  cap=8000 dir='' _src='' measure=0
   while [ $# -gt 0 ]; do
     case $1 in
+      --measure) measure=1 ;;
       --cap)
         if [ $# -lt 2 ] || ! ao_is_uint "$2" || [ "$2" -gt 8000 ]; then ao_die "$AO_E_USAGE" "--cap needs a number up to 8000"; fi
         cap=$2
@@ -110,6 +154,9 @@ main() {
   (ao_load --no-state) >/dev/null 2>&1 || exit 0
   ao_load --no-state 2>/dev/null
   dir=$(CDPATH='' cd -- "$dir" 2>/dev/null && pwd -P) || exit 0
+  rc_python
+  state_meta=$(ao_tmp recovery-state) || exit "$AO_E_FAIL"
+  digest=$(ao_tmp recovery-digest) || exit "$AO_E_FAIL"
   _home=$(CDPATH='' cd -- "$AO_HOME" && pwd -P)
   {
     _hit=
@@ -125,7 +172,14 @@ main() {
     if [ -z "$_hit" ]; then
       case $dir/ in "$_home"/*) rc_oracle ;; esac
     fi
-  } 2>/dev/null | head -c "$cap"
+  } >"$digest" 2>/dev/null
+  [ -s "$digest" ] || exit 0
+  rendered=$(ao_tmp recovery-rendered) || exit "$AO_E_FAIL"
+  if [ -n "$RC_PYTHON" ] && "$RC_PYTHON" -I "$AO_SCRIPTS/lib/recovery-context.py" render "$cap" "$measure" "$state_meta" <"$digest" >"$rendered" 2>/dev/null; then
+    cat "$rendered"
+  else
+    rc_fallback || exit "$AO_E_FAIL"
+  fi
   exit 0
 }
 

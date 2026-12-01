@@ -26,7 +26,40 @@ puts a digest in front of the session: rule titles, an order to read the
 full files first, open backlog rows, recent journal headings and next
 checks. Claude Code replaces hook output over about 10 KB with a short
 preview, so the digest is capped at 8 KB and never pastes whole files;
-a test fails above the cap. Register it from
+a test fails above the cap. Current-state previews have a separate 4096-byte
+UTF-8 budget. A lowered `--cap` that cannot fit the complete read-first
+instruction emits no context, rather than partial required references.
+
+`ops/recover-context.sh --measure DIR` reports the same JSON fields for
+Claude, Codex and Antigravity callers: generated/emitted digest bytes,
+generated/preview/emitted current-state bytes, required-instruction bytes
+and presence, current-state validity/truncation, both byte budgets, and
+`handoff_bytes` from file metadata. If metadata cannot be read or validated,
+the digest body still prints while `--measure` reports
+`current_state_status: "metadata-unavailable"` with `null` for unknown preview
+and handoff bytes; a `HANDOFF.md` stat failure also reports
+`handoff_bytes: null` rather than `0`. No output means either the hook is not
+applicable (`clear`, an unrelated working directory or no readable profile) or
+a configuration error occurred (an invalid profile or an unresolvable working
+directory); `--measure` cannot distinguish those silent cases. It never
+injects HANDOFF.md content;
+the existing read-first pointer remains. These measure generated text, not
+actual model context or native hook acceptance. Missing/malformed state
+gets a repair pointer, never a history tail. Legacy `## Current state` headings
+may include a date or suffix; duplicate headings or malformed marker-comment
+pairs are invalid. Prose mentioning marker names is not a marker.
+
+The byte-safe renderer uses Python. On macOS it uses only the interpreter
+inside the developer directory reported by the noninteractive
+`xcode-select -p`, never the `/usr/bin/python3` installer shim. Without an
+available safe renderer, a POSIX fallback emits the complete read-first
+references and an explicit `NOT READY` notice, with no state preview. If that
+complete fallback cannot fit the cap, it emits no context. Whenever the safe
+renderer is unavailable, `--measure` reports
+`current_state_status: "dependency-unavailable"` and
+`handoff_bytes: null` (unmeasured), not a ready or measured state. Temporary-file
+setup failures exit 1 rather than 0. It installs
+nothing and never opens a dependency prompt. Register the hook from
 [the settings template](../../ops/templates/home/settings/README.md).
 
 **Claims.** Report the highest stage with evidence

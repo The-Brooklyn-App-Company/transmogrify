@@ -17,7 +17,9 @@ description: Use when setting up the Transmogrify operations layer (an Oracle ho
 5. Have the human fill in the profile and put any token in the OS secret
    store themselves (`<kit>/docs/operations/profiles-and-integrations.md`).
 6. Fill in `MANDATE.md` from the human's own words (`<kit>/ops/templates/home/MANDATE.md`).
-7. Leave `settings/` for the human to apply in each client.
+7. Read `<kit>/ops/templates/home/settings/README.md#local-commit-authority`,
+   check recorded scope, client review path and effective-settings readiness
+   per that section, and leave `settings/` for the human to apply.
 8. Run `<kit>/ops/check.sh home <home>` and `<kit>/ops/status.sh`.
 9. Give the human the printed timer command; do not load timers yourself.
 10. Record what was created in the Oracle's journal.

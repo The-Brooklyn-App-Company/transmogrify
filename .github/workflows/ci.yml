@@ -45,7 +45,7 @@ jobs:
   # the kit's own gate. No network and no model calls: the agent CLIs are
   # fakes (test/ops/fakes).
   ops:
-    timeout-minutes: 30
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:

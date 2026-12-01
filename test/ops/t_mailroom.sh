@@ -2585,6 +2585,9 @@ test_agy_steer_is_explicitly_refused_and_never_silently_queued() {
   qr=conv-delta--delta-20261130T120001-abcdef--queue.md
   printf 'pointer body\n' >"$MR/agy/$sr"
   printf 'later queue body\n' >"$MR/agy/$qr"
+  # Explicit legacy order: equal mtimes are correctly held as ambiguous.
+  /usr/bin/python3 -I -c 'import os, sys; os.utime(sys.argv[1], (1, 1)); os.utime(sys.argv[2], (2, 2))' \
+    "$MR/agy/$sr" "$MR/agy/$qr"
   run mailroom.sh supervise
   assert_rc 1
   assert_has "$T/state/mailroom.tsv" "unsupported-steer"

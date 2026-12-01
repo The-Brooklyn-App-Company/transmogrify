@@ -12,7 +12,8 @@ acceptance. Remaining measurements are recorded in
   existing registry, routing, holds, per-recipient custody and telemetry.
   The project file queue is queue-only: publication, receiver handling,
   native input and task completion remain separate evidence stages. No
-  active steering, native history, interrupt or automatic wake is claimed.
+  active steering, native history, interrupt or automatic wake is claimed
+  for Antigravity.
 - **Configured-client adoption** (K-10, K-26, K-36): document one pinned
   install, bootstrap, owner-confirmed recipient/model, configured clients,
   and a test note with its returned result. Transport client and model

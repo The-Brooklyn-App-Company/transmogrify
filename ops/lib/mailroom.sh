@@ -352,11 +352,9 @@ _ao_mr_codex_activate() (
 
 # Existing alarm mechanism, separate from queue/re-arm acceptance alarms.
 _ao_mr_codex_activation_alarm() {
-  _mr_am=$(_ao_mr_marker alarmed "activation-$1")
-  [ ! -e "$_mr_am" ] || return 0
-  if _ao_mr_alarm "mailroom-activation-$1" "Mailroom: accepted Codex queue could not request same-thread activation ($1). Queue custody is retained; do not replay. Inspect mailroom events for the safe reason class."; then
-    _ao_mr_touch "$_mr_am"
-  fi
+  # Queue custody/re-arm admission already makes this a one-shot call.
+  # Each later accepted attempt needs its own alarm, not a stale global gate.
+  _ao_mr_alarm "mailroom-activation-$1" "Mailroom: accepted Codex queue could not request same-thread activation ($1). Queue custody is retained; do not replay. Inspect mailroom events for the safe reason class."
 }
 
 # _ao_mr_wake CLIENT SESSION  Give a cold Claude session a process to
@@ -1267,18 +1265,14 @@ _ao_mr_app_version() {
 _ao_mr_bridge_check() {
   ao_mr_bridge "$1" || return 0
   [ "$1" != codex ] || [ -f "$AO_MR_DIR/codex/.watcher/log" ] || return 0
-  if [ "$1" = codex ] && ! _ao_mr_codex_bridge_target "$MR_B_SID"; then
-    ao_mr_event rearm-refused codex - "bridge-identity-invalid; no queue sent"
-    _mr_bref=$(_ao_mr_marker alarmed bridge-identity-codex)
-    if [ ! -e "$_mr_bref" ] && _ao_mr_alarm mailroom-bridge-identity-codex "Mailroom: Codex bridge recovery refused: reserved bridge identity is missing, duplicated, invalid or changed. No queue sent."; then
-      _ao_mr_touch "$_mr_bref"
-    fi
-    return 1
-  fi
   _mr_down=$(_ao_mr_marker down "$1")
   _mr_ra=$(_ao_mr_marker rearm "$1")
   _mr_bam=$(_ao_mr_marker alarmed "bridge-$1")
   if ao_mr_watcher_up "$1"; then
+    rm -f "$(_ao_mr_marker alarmed "rearm-refused-$1")"
+    if [ "$1" = codex ] && _ao_mr_codex_bridge_target "$MR_B_SID"; then
+      rm -f "$(_ao_mr_marker alarmed bridge-identity-codex)"
+    fi
     if [ -f "$_mr_down" ]; then
       rm -f "$_mr_down" "$_mr_bam"
       ao_mr_event recovered "$1" - "watcher armed again"
@@ -1328,6 +1322,17 @@ _ao_mr_bridge_check() {
     fi
     return 0
   fi
+  # Strict identity gates only input admission. Health, relaunch and
+  # watcher-down diagnostics above remain available for older registry rows.
+  if [ "$1" = codex ] && ! _ao_mr_codex_bridge_target "$MR_B_SID"; then
+    ao_mr_event rearm-refused codex - "bridge-identity-invalid; no queue sent"
+    _mr_bref=$(_ao_mr_marker alarmed bridge-identity-codex)
+    if [ ! -e "$_mr_bref" ] && _ao_mr_alarm mailroom-bridge-identity-codex "Mailroom: Codex bridge recovery refused: reserved bridge identity is missing, duplicated, invalid or changed. No queue sent."; then
+      _ao_mr_touch "$_mr_bref"
+    fi
+    return 1
+  fi
+  [ "$1" != codex ] || rm -f "$(_ao_mr_marker alarmed bridge-identity-codex)"
   # Marked before the call: a failed or timed-out submission is never
   # repeated for this app process (no repeat model turns); the alarm covers it.
   _ao_mr_touch "$_mr_ra" "$AO_T_EPOCH $_mr_key" || {
@@ -1338,6 +1343,7 @@ _ao_mr_bridge_check() {
     fi
     return 1
   }
+  rm -f "$(_ao_mr_marker alarmed "rearm-refused-$1")"
   if [ "$1" = codex ]; then
     printf 'Mailroom (automated, not from the human): Re-arm doorbell watcher. You are the registered Codex Mailroom bridge, not an operator or the Oracle, regardless of your working directory. Follow your installed bridge instructions only: check the watcher, start your one arm command if down, then end the turn with no text. Preserve all holds; never process notes, change routing/settings or duplicate delivery.\nmailroom-id: rearm-%s\n' "$AO_T_STAMP" >"$_mr_msg"
   else
@@ -1488,7 +1494,7 @@ _ao_mr_prune() {
       [ -f "$_mr_m" ] || continue
       _mr_n=${_mr_m##*/}
       case $_mr_n in
-        bridge-* | degraded-* | canary-*) continue ;;
+        bridge-* | rearm-refused-* | degraded-* | canary-*) continue ;;
         t1-unknown-*) [ -f "$AO_MR_DIR/claude/.watcher/t1/${_mr_n#t1-unknown-}" ] || rm -f "$_mr_m"; continue ;;
         unknown-*)
           _mr_un=${_mr_n#unknown-}

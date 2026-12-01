@@ -2799,6 +2799,83 @@ test_codex_wake_unwritable_rearm_marker_refuses_and_keeps_other_supervision() {
   assert_lacks "$FAKE_LOG" '== codex'
   assert_eq "$(notes_named mailroom-rearm-refused-codex)" 1 "refusal has its own alarm"
   assert_has "$T/state/mailroom.tsv" 'attempt-marker-unwritable'
+  FAKE_MODE=sent run mailroom.sh supervise
+  assert_rc 1
+  assert_eq "$(notes_named mailroom-rearm-refused-codex)" 1 "ordinary second pass is deduped"
+  assert_lacks "$FAKE_LOG" '== codex'
+  # Restoring the admission record path ends this refusal episode.
+  rmdir "$T/state/mailroom/rearm/codex"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_no_file "$T/state/mailroom/alarmed/rearm-refused-codex"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "one recovered admission"
+  # A later generation with the same local failure must alarm again.
+  rm "$T/state/mailroom/rearm/codex"
+  mkdir "$T/state/mailroom/rearm/codex"
+  printf '2099-01-01T00:00:00Z 99999992\n' >"$MR/codex/.watcher/heartbeat"
+  run mailroom.sh supervise
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-rearm-refused-codex)" 2 "one alarm for each refusal episode"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "refused episode sends nothing"
+}
+
+test_codex_wake_identity_repair_clears_alarm_for_a_later_episode() {
+  wake_bridge
+  codex_bridge_row
+  run mailroom.sh supervise
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-bridge-identity)" 1 "two ordinary refusal passes"
+  awk '!seen[$0]++' "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+  mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  codex_up synthetic
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_no_file "$T/state/mailroom/alarmed/bridge-identity-codex"
+  assert_has "$T/state/mailroom.tsv" "${TAB}recovered${TAB}codex"
+  stop_live
+  codex_bridge_row
+  run mailroom.sh supervise
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-bridge-identity)" 2 "later identity episode alarms once"
+  assert_no_file "$FAKE_LOG"
+}
+
+test_codex_wake_old_bridge_row_keeps_health_and_relaunch_diagnostics() {
+  wake_bridge
+  sed 's/11111111-2222-4333-8444-555555555555.codex/11111111-2222-4333-8444-555555555555/' "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+  mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  codex_up synthetic
+  mkdir -p "$T/state/mailroom/down"
+  echo 1 >"$T/state/mailroom/down/codex"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$T/state/mailroom.tsv" "${TAB}recovered${TAB}codex"
+  assert_eq "$(notes_named mailroom-bridge-identity)" 0 "healthy watcher needs no input admission"
+  stop_live
+  echo none >"$T/apps/com.openai.codex"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$FAKE_LOG" 'arg: com.openai.codex'
+  assert_lacks "$FAKE_LOG" '== codex'
+  later 300
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-bridge-down-codex)" 1 "app-down alarm still runs"
+  assert_eq "$(notes_named mailroom-bridge-identity)" 0 "no queue attempted for absent app"
+}
+
+test_codex_wake_activation_alarm_follows_each_accepted_attempt() {
+  wake_bridge
+  printf '#!/bin/sh\nexit 7\n' >"$T/bin/open"
+  printf '2099-01-01T00:00:00Z 99999991\n' >"$MR/codex/.watcher/heartbeat"
+  run mailroom.sh supervise
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-activation)" 1 "same admission does not repeat"
+  assert_no_file "$T/state/mailroom/alarmed/activation-bridge"
+  printf '2099-01-01T00:00:00Z 99999992\n' >"$MR/codex/.watcher/heartbeat"
+  run mailroom.sh supervise
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-activation)" 2 "new accepted attempt gets its own alarm"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 2 "one queue per generation"
 }
 
 ao_test_main "$0"

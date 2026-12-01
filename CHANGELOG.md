@@ -25,6 +25,14 @@ acceptance. Remaining measurements are recorded in
   do not copy approval rules or override native consent. Existing two-client
   grants behavior remains separate.
 
+- **Codex same-chat wake** (K-10, K-13, K-28, K-37): after accepted CLI
+  fallback or bridge re-arm, request the existing thread through its OS URI.
+  Operator activation rechecks routing and holds under the registry lock;
+  bridge recovery has its own exact identity and never takes that lock.
+  Failed activation keeps queued custody and alarms independently, without
+  replay. Queue acceptance and URI requests remain distinct from execution.
+  Synthetic tests only; installed public-host compatibility is unverified.
+
 - **Switch alias compatibility:** retain the deprecated `ops/lane.sh`
   alias in 2.1.0. Removal moves to a future, separately announced
   compatibility release; its warning now reflects that plan. Arguments,

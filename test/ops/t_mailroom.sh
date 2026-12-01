@@ -15,7 +15,7 @@ mr_setup() {
 # bridge_rows: register both bridges.
 bridge_rows() {
   printf 'mailroom-claude\tMailroom\t%s\tsid-bridge\tclaude\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"
-  printf 'mailroom-codex\tMailroom\t%s\tthread-bridge\tcodex\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"
+  printf 'mailroom-codex\tMailroom\t%s\t11111111-2222-4333-8444-555555555555\tcodex\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"
 }
 later() { AO_NOW=$(($(date +%s) + $1)); export AO_NOW; }
 ring_count() { count_files "$MR/$1"; }
@@ -162,10 +162,10 @@ test_a_down_bridge_gets_one_rearm_per_app_process_then_one_alarm() {
   later 0
   FAKE_MODE=sent run mailroom.sh supervise
   assert_rc 0
-  assert_has "$FAKE_LOG" 'arg: thread-bridge'
+  assert_has "$FAKE_LOG" 'arg: 11111111-2222-4333-8444-555555555555'
   assert_has "$FAKE_LOG" 'Re-arm doorbell watcher'
   assert_has "$FAKE_LOG" 'to "Mailroom"'
-  assert_lacks "$FAKE_LOG" '== open'
+  assert_has "$FAKE_LOG" 'arg: codex://threads/11111111-2222-4333-8444-555555555555'
   _n=$(grep -c '^== ' "$FAKE_LOG")
   later 60
   run mailroom.sh supervise
@@ -203,7 +203,7 @@ test_an_app_that_is_not_running_is_opened_not_messaged() {
 
 test_an_undeployed_codex_watcher_is_left_alone() {
   mr_setup
-  printf 'mailroom-codex\tMailroom\t%s\tthread-bridge\tcodex\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"
+  printf 'mailroom-codex\tMailroom\t%s\t11111111-2222-4333-8444-555555555555\tcodex\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"
   run mailroom.sh supervise
   assert_rc 0
   assert_no_file "$FAKE_LOG"
@@ -331,7 +331,7 @@ test_wait_blocks_until_a_ring_and_records_its_pid() {
 watcher() {
   env FAKE_APP_LOG="$T/app.log" FAKE_APP_BUSY_DIR="$T/busy" AO_MR_HEARTBEAT_MS=200 AO_MR_RECHECK_MS=150 "$@" \
     node "$SCRIPTS/mailroom-codex-watcher.cjs" --dir "$MR/codex" --server "$TESTS_DIR/fakes/fake-app-tools.cjs" \
-    --self-thread thread-bridge </dev/null >"$T/wout" 2>"$T/werr" &
+    --self-thread 11111111-2222-4333-8444-555555555555 </dev/null >"$T/wout" 2>"$T/werr" &
   WPID=$!
   _n=0
   while ! grep -q armed "$T/wout" 2>/dev/null && kill -0 "$WPID" 2>/dev/null && [ "$_n" -lt 50 ]; do sleep 0.1; _n=$((_n + 1)); done
@@ -779,12 +779,12 @@ test_arm_codex_holds_one_watcher_lock() {
   profile_set bridge_codex_node "$(command -v node)"
   profile_set bridge_codex_server "$TESTS_DIR/fakes/fake-app-tools.cjs"
   mkdir -p "$MR/codex"
-  CODEX_THREAD_ID=thread-bridge FAKE_APP_LOG=$T/app.log \
+  CODEX_THREAD_ID=11111111-2222-4333-8444-555555555555 FAKE_APP_LOG=$T/app.log \
     "$AO_TEST_SHELL" "$SCRIPTS/mailroom.sh" arm-codex </dev/null >"$T/a1" 2>&1 &
   first=$!
   wait_for 'grep -q armed "$T/a1"'
   rm -f "$MR/codex/.watcher/heartbeat"
-  CODEX_THREAD_ID=thread-bridge run mailroom.sh arm-codex
+  CODEX_THREAD_ID=11111111-2222-4333-8444-555555555555 run mailroom.sh arm-codex
   assert_rc 0
   assert_has "$T/out" "another watcher holds the lock"
   kill "$first"
@@ -982,7 +982,7 @@ codex_up() {
   : >"$MR/codex/.watcher/log"
   printf '%s\n' "$1" >"$MR/codex/.watcher/fingerprint"
 }
-codex_bridge_row() { printf 'mailroom-codex\tMailroom\t%s\tthread-bridge\tcodex\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"; }
+codex_bridge_row() { printf 'mailroom-codex\tMailroom\t%s\t11111111-2222-4333-8444-555555555555\tcodex\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"; }
 
 test_a_version_change_sends_one_canary_and_a_failed_canary_alarms_once() {
   mr_setup
@@ -2644,6 +2644,161 @@ test_agy_waiter_wakes_on_pending_dedups_outbox_and_stops_on_stop_or_expiry() {
   wait "$_wp"
   assert_eq $? 0 "waiter exits 0 on STOP"
   assert_has "$T/w2.out" '"event": "stop"'
+}
+
+
+# Same-chat activation uses synthetic UUIDs and the existing OS/CLI fakes.
+wake_lane() {
+  mr_setup
+  WID=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee
+  sed "s/thread-gamma/$WID/g" "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+  mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  note gamma a.md "x"
+  run relay.sh
+  later 200
+}
+wake_bridge() {
+  mr_setup
+  codex_bridge_row
+  mkdir -p "$MR/codex/.watcher"
+  : >"$MR/codex/.watcher/log"
+}
+
+test_codex_wake_accepted_queue_requests_same_chat_once_and_keeps_custody() {
+  wake_lane
+  r=$(rings codex)
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$FAKE_LOG" "arg: codex://threads/$WID"
+  assert_has "$FAKE_LOG" 'arg: -g'
+  assert_has "$FAKE_LOG" 'arg: com.openai.codex'
+  assert_has "$T/state/mailroom.tsv" 'activation-requested'
+  assert_has "$T/state/mailroom.tsv" 'not turn confirmation'
+  assert_has "$MR/codex/delivered/log.tsv" "${TAB}accepted${TAB}"
+  assert_lacks "$MR/codex/delivered/log.tsv" "${TAB}resolve${TAB}ok${TAB}"
+  assert_file "$MR/codex/.watcher/fence/$WID.json"
+  later 500
+  run mailroom.sh supervise
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "no queue replay"
+  assert_eq "$(grep -c '^== open' "$FAKE_LOG")" 1 "one activation request"
+}
+
+test_codex_wake_unknown_queue_never_requests_activation_or_replays() {
+  wake_lane
+  FAKE_MODE=queue-ambiguous run mailroom.sh supervise
+  assert_rc 1
+  assert_lacks "$FAKE_LOG" '== open'
+  later 600
+  run mailroom.sh supervise
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "unknown queue retained"
+  assert_lacks "$FAKE_LOG" '== open'
+}
+
+test_codex_wake_fence_busy_does_not_block_bridge_rearm() {
+  wake_bridge
+  hold_lock registry
+  run mailroom.sh supervise
+  release_lock
+  assert_rc 0
+  assert_has "$FAKE_LOG" 'Re-arm doorbell watcher'
+  assert_has "$FAKE_LOG" 'not an operator or the Oracle'
+  assert_has "$FAKE_LOG" 'arg: codex://threads/11111111-2222-4333-8444-555555555555'
+}
+
+test_codex_wake_lane_fence_busy_is_bounded_without_requeue() {
+  wake_lane
+  hold_lock registry
+  run mailroom.sh supervise
+  release_lock
+  assert_has "$T/state/mailroom.tsv" 'registry-fence-busy'
+  assert_lacks "$FAKE_LOG" '== open'
+  assert_eq "$(notes_named mailroom-activation)" 1 "separate activation alarm"
+  later 500
+  run mailroom.sh supervise
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "accepted queue not repeated"
+}
+
+test_codex_wake_rechecks_route_and_holds_after_queue_acceptance() {
+  wake_lane
+  mv "$T/bin/codex" "$T/bin/base-codex"
+  cat >"$T/bin/codex" <<EOF
+#!/bin/sh
+"$T/bin/base-codex" "\$@" || exit 1
+mkdir -p "$T/state/holds"
+printf 'owner=test\nuntil=2099-01-01\nreason=synthetic hold\n' >"$T/state/holds/gamma"
+EOF
+  chmod +x "$T/bin/codex"
+  run mailroom.sh supervise
+  assert_lacks "$FAKE_LOG" '== open'
+  assert_has "$T/state/mailroom.tsv" 'target-drift-or-hold'
+  assert_file "$MR/codex/.watcher/fence/$WID.json"
+}
+
+test_codex_wake_duplicate_bridge_identity_refuses_queue_and_alarms_once() {
+  wake_bridge
+  codex_bridge_row
+  run mailroom.sh supervise
+  assert_rc 1
+  assert_no_file "$FAKE_LOG"
+  assert_eq "$(notes_named mailroom-bridge-identity)" 1 "identity refusal alarm"
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-bridge-identity)" 1 "deduped refusal"
+}
+
+test_codex_wake_open_failure_is_isolated_and_alarms_separately() {
+  wake_bridge
+  # The activation helper lives in mailroom.sh, so there is no optional
+  # sourced helper whose absence can prevent other supervision.
+  printf '#!/bin/sh\nexit 7\n' >"$T/bin/open"
+  run mailroom.sh supervise
+  assert_rc 0
+  assert_has "$T/state/mailroom.tsv" 'activation-failed'
+  assert_eq "$(notes_named mailroom-activation)" 1 "activation alarm"
+  later 200
+  run mailroom.sh supervise
+  assert_eq "$(notes_named mailroom-bridge-down)" 1 "independent watcher-down alarm"
+  assert_eq "$(notes_named mailroom-activation)" 1 "one activation alarm"
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 1 "accepted rearm not replayed"
+}
+
+test_codex_wake_second_watcher_generation_gets_one_rearm() {
+  wake_bridge
+  printf '2099-01-01T00:00:00Z 99999991\n' >"$MR/codex/.watcher/heartbeat"
+  run mailroom.sh supervise
+  printf '2099-01-01T00:00:00Z 99999992\n' >"$MR/codex/.watcher/heartbeat"
+  run mailroom.sh supervise
+  run mailroom.sh supervise
+  assert_eq "$(grep -c '^== codex' "$FAKE_LOG")" 2 "one rearm per dead watcher generation"
+  assert_eq "$(grep -c '^== open' "$FAKE_LOG")" 2 "same chat activation for each accepted rearm"
+}
+
+
+test_codex_wake_route_drift_after_queue_does_not_open_old_chat() {
+  wake_lane
+  mv "$T/bin/codex" "$T/bin/base-codex"
+  cat >"$T/bin/codex" <<EOF
+#!/bin/sh
+"$T/bin/base-codex" "\$@" || exit 1
+sed 's/$WID/bbbbbbbb-cccc-4ddd-8eee-ffffffffffff/' "$T/home/operators/REGISTRY.tsv" >"$T/reg"
+mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+EOF
+  chmod +x "$T/bin/codex"
+  run mailroom.sh supervise
+  assert_lacks "$FAKE_LOG" '== open'
+  assert_has "$T/state/mailroom.tsv" 'target-drift-or-hold'
+  assert_file "$MR/codex/.watcher/fence/$WID.json"
+}
+
+test_codex_wake_unwritable_rearm_marker_refuses_and_keeps_other_supervision() {
+  wake_bridge
+  printf 'mailroom-claude\tMailroom\t%s\tsid-bridge\tclaude\n' "$T/user" >>"$T/home/operators/REGISTRY.tsv"
+  mkdir -p "$T/state/mailroom/rearm/codex"
+  FAKE_MODE=sent run mailroom.sh supervise
+  assert_rc 1
+  assert_has "$FAKE_LOG" 'to "Mailroom"'
+  assert_lacks "$FAKE_LOG" '== codex'
+  assert_eq "$(notes_named mailroom-rearm-refused-codex)" 1 "refusal has its own alarm"
+  assert_has "$T/state/mailroom.tsv" 'attempt-marker-unwritable'
 }
 
 ao_test_main "$0"

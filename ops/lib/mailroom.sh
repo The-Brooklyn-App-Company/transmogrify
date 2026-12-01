@@ -303,6 +303,62 @@ _ao_mr_open_link() {
   open -g "$_mr_url" </dev/null >/dev/null 2>&1
 }
 
+# _ao_mr_codex_bridge_target UUID  Exactly one reserved Codex bridge row.
+# Bridges are independent of operator routing; never take the registry fence.
+_ao_mr_codex_bridge_target() {
+  printf '%s\n' "$1" | grep -Eq '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' || return 1
+  awk -F'\t' -v t="$1" '$1 == "mailroom-codex" { n++; if ($4 != t || $5 != "codex") bad=1 }
+    END { exit !(n == 1 && !bad) }' "$AO_REGISTRY"
+}
+
+# _ao_mr_codex_activate lane|bridge UUID RING  Activation only, after queue
+# acceptance. It never queues input or settles custody. The OS may navigate
+# the displayed chat; successful open is a request, not execution evidence.
+_ao_mr_codex_activate() (
+  _mr_ak=$1 _mr_at=$2 _mr_ar=$3
+  printf '%s\n' "$_mr_at" | grep -Eq '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' || {
+    ao_mr_event activation-refused codex "$_mr_ar" "target-not-uuid"; exit 1;
+  }
+  case $_mr_ak in
+    lane)
+      # Reuse the registry writers' fence, independently of the supervisor
+      # lock. Three bounded tries; close only this subshell's inherited fd.
+      exec 9>&-
+      AO_LOCK='' AO_LOCK_FD=''
+      trap 'if [ -n "$AO_LOCK" ] && [ -z "$AO_LOCK_FD" ] && [ "$(cat "$AO_LOCK/pid" 2>/dev/null)" = "$$" ]; then ao_rmdir_claimed "$AO_LOCK"; fi' EXIT
+      _mr_ai=0
+      until ao_lock registry; do
+        _mr_ai=$((_mr_ai + 1))
+        [ "$_mr_ai" -lt 3 ] || { ao_mr_event activation-refused codex "$_mr_ar" "registry-fence-busy"; exit 1; }
+        sleep 1
+      done
+      if [ "${_mr_ar%%--*}" != "$_mr_at" ] || ! ao_mr_check_dispatch_route "$_mr_ar" >/dev/null; then
+        ao_mr_event activation-refused codex "$_mr_ar" "target-drift-or-hold"; exit 1
+      fi ;;
+    bridge)
+      _ao_mr_codex_bridge_target "$_mr_at" || {
+        ao_mr_event activation-refused codex "$_mr_ar" "bridge-identity-invalid"; exit 1;
+      } ;;
+    *) exit 1 ;;
+  esac
+  if command -v open >/dev/null 2>&1 &&
+    ao_timeout 5 open -g -b "$AO_MR_APP_CODEX" "codex://threads/$_mr_at" </dev/null >/dev/null 2>&1; then
+    ao_mr_event activation-requested codex "$_mr_ar" "same-thread URI requested; not turn confirmation"
+    exit 0
+  fi
+  ao_mr_event activation-failed codex "$_mr_ar" "open unavailable, failed or unknown; queue retained, no replay"
+  exit 1
+)
+
+# Existing alarm mechanism, separate from queue/re-arm acceptance alarms.
+_ao_mr_codex_activation_alarm() {
+  _mr_am=$(_ao_mr_marker alarmed "activation-$1")
+  [ ! -e "$_mr_am" ] || return 0
+  if _ao_mr_alarm "mailroom-activation-$1" "Mailroom: accepted Codex queue could not request same-thread activation ($1). Queue custody is retained; do not replay. Inspect mailroom events for the safe reason class."; then
+    _ao_mr_touch "$_mr_am"
+  fi
+}
+
 # _ao_mr_wake CLIENT SESSION  Give a cold Claude session a process to
 # receive: the optional hooks/wake executable (`wake <client> <session>`,
 # 30 s, output to the log), else the profile's wake_link, then, after
@@ -327,7 +383,12 @@ _ao_mr_wake() {
 # through the relay transport, in a subshell so a broken configuration
 # cannot stop the supervisor.
 _ao_mr_deliver() {
-  (ao_role_load "relay_$1" "$1" >"$5" 2>&1 && ao_role_deliver "$2" "$3" "$4" "$5" "$6")
+  (ao_role_load "relay_$1" "$1" >"$5" 2>&1 || exit 1
+    if [ "$1" = codex ] && ! _ao_mr_codex_bridge_target "$3"; then
+      echo 'bridge-identity-invalid; no queue sent' >"$5"
+      exit 1
+    fi
+    ao_role_deliver "$2" "$3" "$4" "$5" "$6")
 }
 
 # Record whether the fallback crossed its local pre-dispatch validation.
@@ -954,6 +1015,7 @@ _ao_mr_ring_codex() {
       ao_warn "cannot record accepted fence outcome for $_mr_b"
     ao_mr_file codex "$_mr_b" t3-cli-queue queue accepted "${_mr_c%/*}" "$_mr_why" || ao_warn "cannot file $_mr_b"
     ao_mr_event queue-direct codex "$_mr_b" "$_mr_why: queued to the target (no steering; was $_mr_mode)"
+    _ao_mr_codex_activate lane "$_mr_sid" "$_mr_b" || _ao_mr_codex_activation_alarm "$_mr_b"
     return 0
   fi
   # The CLI ran and did not confirm: it may have queued (K-28). Keep fenced;
@@ -1193,7 +1255,8 @@ _ao_mr_app_version() {
 
 # _ao_mr_bridge_check SIDE  Keep one bridge armed. A watcher that is not
 # armed (app restart, watcher crash) gets one re-arm per app process (the
-# app's pid; where it cannot be read, per clock hour). Claude: wake the
+# app's pid; where it cannot be read, per clock hour), and dead watcher pid
+# on Codex. Claude: wake the
 # bridge session (hooks/wake or wake_link), return the window to the Oracle,
 # then one confined headless run sends the bridge a fixed "Re-arm" message
 # (no mail). Codex: one CLI queue "Re-arm doorbell watcher" to the bridge
@@ -1204,6 +1267,14 @@ _ao_mr_app_version() {
 _ao_mr_bridge_check() {
   ao_mr_bridge "$1" || return 0
   [ "$1" != codex ] || [ -f "$AO_MR_DIR/codex/.watcher/log" ] || return 0
+  if [ "$1" = codex ] && ! _ao_mr_codex_bridge_target "$MR_B_SID"; then
+    ao_mr_event rearm-refused codex - "bridge-identity-invalid; no queue sent"
+    _mr_bref=$(_ao_mr_marker alarmed bridge-identity-codex)
+    if [ ! -e "$_mr_bref" ] && _ao_mr_alarm mailroom-bridge-identity-codex "Mailroom: Codex bridge recovery refused: reserved bridge identity is missing, duplicated, invalid or changed. No queue sent."; then
+      _ao_mr_touch "$_mr_bref"
+    fi
+    return 1
+  fi
   _mr_down=$(_ao_mr_marker down "$1")
   _mr_ra=$(_ao_mr_marker rearm "$1")
   _mr_bam=$(_ao_mr_marker alarmed "bridge-$1")
@@ -1241,6 +1312,11 @@ _ao_mr_bridge_check() {
     return 0
   fi
   _mr_key=${_mr_app:-hour-$((AO_T_EPOCH / 3600))}
+  if [ "$1" = codex ]; then
+    _mr_dead=$(awk 'NR == 1 { print $2; exit }' "$AO_MR_DIR/codex/.watcher/heartbeat" 2>/dev/null)
+    ao_is_uint "${_mr_dead:-x}" || _mr_dead=none
+    _mr_key=$_mr_key-$_mr_dead
+  fi
   _mr_last=0 _mr_lkey=
   [ ! -f "$_mr_ra" ] || read -r _mr_last _mr_lkey <"$_mr_ra"
   ao_is_uint "${_mr_last:-x}" || _mr_last=0
@@ -1254,16 +1330,26 @@ _ao_mr_bridge_check() {
   fi
   # Marked before the call: a failed or timed-out submission is never
   # repeated for this app process (no repeat model turns); the alarm covers it.
-  _ao_mr_touch "$_mr_ra" "$AO_T_EPOCH $_mr_key"
+  _ao_mr_touch "$_mr_ra" "$AO_T_EPOCH $_mr_key" || {
+    ao_mr_event rearm-refused "$1" - "attempt-marker-unwritable; no queue sent"
+    _mr_rref=$(_ao_mr_marker alarmed "rearm-refused-$1")
+    if [ ! -e "$_mr_rref" ] && _ao_mr_alarm "mailroom-rearm-refused-$1" "Mailroom: $1 bridge recovery refused: attempt marker is unwritable. No queue sent; other supervision continues."; then
+      _ao_mr_touch "$_mr_rref"
+    fi
+    return 1
+  }
   if [ "$1" = codex ]; then
-    printf 'Mailroom (automated, not from the human): Re-arm doorbell watcher. Run your one arm command, then end the turn with no text.\nmailroom-id: rearm-%s\n' "$AO_T_STAMP" >"$_mr_msg"
+    printf 'Mailroom (automated, not from the human): Re-arm doorbell watcher. You are the registered Codex Mailroom bridge, not an operator or the Oracle, regardless of your working directory. Follow your installed bridge instructions only: check the watcher, start your one arm command if down, then end the turn with no text. Preserve all holds; never process notes, change routing/settings or duplicate delivery.\nmailroom-id: rearm-%s\n' "$AO_T_STAMP" >"$_mr_msg"
   else
     _ao_mr_wake claude "$MR_B_SID"
     printf 'Mailroom (automated, not from the human): Re-arm. Start your watcher again as your AGENTS.md says, then end the turn.\nmailroom-id: rearm-%s\n' "$AO_T_STAMP" >"$_mr_msg"
   fi
   : >"$_mr_out"
   if ao_bg _ao_mr_deliver "$1" "$MR_B_NAME" "$MR_B_SID" "$_mr_msg" "$_mr_out" "rearm-$AO_T_STAMP"; then
-    ao_mr_event rearm "$1" - "re-arm sent to $MR_B_NAME (app $_mr_key)"
+    ao_mr_event rearm "$1" - "re-arm accepted for $MR_B_NAME (app $_mr_key); not execution proof"
+    if [ "$1" = codex ]; then
+      _ao_mr_codex_activate bridge "$MR_B_SID" "rearm-$AO_T_STAMP" || _ao_mr_codex_activation_alarm bridge
+    fi
     return 0
   fi
   ao_mr_event rearm-failed "$1" - "$(grep -v '^{' "$_mr_out" | tail -n 3 | tr '\n' ' ' | cut -c 1-240)"

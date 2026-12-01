@@ -48,7 +48,7 @@ fallback.
 | --- | --- | --- | --- |
 | 1, model-free | `t1-socket` (opt-in, `bridge_claude_t1=socket`): the bridge's watcher writes the message to a **warm** session's local socket and confirms the session's own receipt in its transcript within 10 s | `t1-native`: the bridge-owned watcher sends with the app's native `send_message_to_thread`; urgent `steer` immediately after route/hold checks, `queue` after its prior handed-off input turn ends and the target is idle (it tails the target's rollout file) | Claude: a cold target, no or several session records, another peer protocol, no transcript, the rate limit, a connect or write error, no receipt, the kill switch. Codex: before dispatch only, no rollout to tail, a queue target still busy at 10 min, the watcher down |
 | 2, bridge model turn | `t2-bridge`: the watcher hands the ring to the bridge session (cheapest model), which sends with `SendMessage`; this also reaches **cold** sessions | `t2-bridge`: the supervisor's one "Re-arm doorbell watcher" turn of the bridge chat; the re-armed watcher's catch-up delivers what waited | The ring still waits 3 minutes |
-| 3, headless or CLI | `t3-headless`: the supervisor wakes the target ([restart recovery](#restart-recovery)) and makes one confined headless `SendMessage` run, confirmed from its event stream | `t3-cli-queue`: one CLI queue straight to the target thread (no steering), sharing the native watcher's per-target fence; ambiguous sends are never replayed | The ring still waits 10 minutes, or the escalation is itself unconfirmed |
+| 3, headless or CLI | `t3-headless`: the supervisor wakes the target ([restart recovery](#restart-recovery)) and makes one confined headless `SendMessage` run, confirmed from its event stream | `t3-cli-queue`: one CLI queue straight to the target thread (no steering), then a same-thread activation request after acceptance, sharing the native watcher's per-target fence; ambiguous sends are never replayed | The ring still waits 10 minutes, or the escalation is itself unconfirmed |
 | 4, alarm | One note to the Oracle per ring or outage | Same | The Oracle has not received the alarm in 15 minutes: one push to the owner (`hooks/push`, else the chat adapter's `notify high`) per outage |
 
 **Transport filing.** A ring leaves its folder only into `delivered/`,
@@ -286,19 +286,40 @@ a flag." No hourly model probes: these checks cost nothing.
 
 The following table describes implemented Claude/Codex recovery paths,
 covered by fakes; their live recovery acceptance remains open. AGY uses the
-owner recovery above. In particular, a CLI queue/resume exit status of zero
-is submission evidence, not Desktop wake, a new native turn or watcher
-re-arm. Test that whole path on the configured host before relying on it.
+owner recovery above. A CLI queue/resume exit status of zero is submission
+evidence. After acceptance, Codex fallback and bridge recovery request
+`open -g -b com.openai.codex codex://threads/<same-thread-UUID>` with a
+five-second deadline. This targets the existing chat and may navigate the
+displayed chat. A successful URI request is not Desktop wake, a new native
+turn or watcher re-arm evidence. Test that whole path on the configured host before relying on it.
 
 | Failure | Detection | Recovery |
 | --- | --- | --- |
 | Claude desktop app restart | The Claude watcher's pid is dead and was not renewed for 2 min | Once per app process (its pid, from `lsappinfo`): relaunch if needed; warm the bridge session by deep link (`hooks/wake`, else `wake_link`); 2 s later open the Oracle's own session link, so the window lands back on the Oracle; then one confined headless "Re-arm" to the bridge (no mail). Still down 2 min later: one alarm |
-| Codex desktop app restart | Once the watcher is deployed: its heartbeat is older than 3 min, or its pid is dead | Once per app process: one CLI queue "Re-arm doorbell watcher" to the bridge chat; the re-armed watcher catches up. Still down 2 min later: one alarm |
+| Codex desktop app restart | Once the watcher is deployed: its heartbeat is older than 3 min, or its pid is dead | Once per app process and dead watcher pid: record one attempt, queue "Re-arm doorbell watcher" to the exact registered bridge, then request its same-thread URI only after acceptance; the re-armed watcher catches up. Still down 2 min later: one alarm |
 | Reboot or login | `lsappinfo` finds no app process; the units run at load | The supervisor opens the app in the background (`open -g -b <bundle id>`, at most once an hour), then re-arms as above |
 | Watcher crash | As for an app restart, with the app running | As for an app restart. A tier-1 claim the dead watcher left is filed if the target's receipt is there, else put back (never resent after a receipt) |
 | Bridge stuck | A ring older than 3 min while its watcher looks armed | Tier 3 |
 | Codex thread unresponsive | Two sends in a row to one thread end `unknown` while other threads deliver | [Thread recovery](#thread-recovery), started by the supervisor |
 | Relay crash | Nothing to detect | launchd runs the cycle again; its kernel lock dies with the process |
+
+Codex operator activation takes the existing registry-writer lock with at
+most three tries and rechecks route, leases, holds, the gate hook and the
+mailroom pause before requesting the URI. Bridge activation and recovery
+are independent of that operator lock: exactly one `mailroom-codex` row
+must name the same UUID and Codex client. The bridge keeps only its watcher
+armed; its working directory never assigns it an operator or Oracle role.
+An invalid bridge identity refuses recovery before queue submission.
+
+Activation uses the existing mailroom library, timeout, telemetry and alarm
+path; no separately sourced wake helper is required. A missing or failing
+OS `open` command raises a separate activation alarm while other client
+supervision and tier 4 continue. Queue failure or timeout never activates;
+activation failure never requeues accepted input. Accepted or unknown
+custody remains until its existing exact-input/terminal reconciliation.
+The later watcher-down alarm is independent of the activation alarm.
+Synthetic fixtures cover these paths; installed public-host acceptance and
+compatibility with an exact Desktop build remain **unverified**.
 
 ### Thread recovery
 
@@ -327,9 +348,9 @@ through the app's own setting, never by a message to an idle thread
 ([K-26](../../kit/KIT.md)); the mailroom sends only pointers, never
 configuration.
 
-`wake_link` is the desktop app's own link to a session, with `{session}`
-where the id goes; such links are undocumented, so the kit ships none and
-leaves the setting empty. `hooks/wake <client> <session>` replaces it with
+`wake_link` is the optional Claude session link, with `{session}` where
+the id goes; that link is undocumented, so the kit leaves the setting
+empty. Codex same-thread activation above uses its separate URI. `hooks/wake <client> <session>` replaces it with
 your own executable. Whether `SendMessage` to a cold session's id starts
 it is **unverified**.
 

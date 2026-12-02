@@ -330,4 +330,59 @@ test_measure_is_silent_when_hook_not_applicable() {
   assert_eq "$(wc -c <"$T/measure" | tr -d ' ')" 0 "no profile not applicable"
 }
 
+test_state_line_count_and_line_length_cuts_report_original_size() {
+  py=$(safe_python) || { printf '    skip: no safe python runtime\n'; return 0; }
+  big_home
+  for mode in lines length; do
+    "$py" -I -c 'import sys; body = "- short state\n" * 40 + "HOLD_LATE: owner decision pending\n" if sys.argv[2] == "lines" else "x" * 241 + "\n"; open(sys.argv[1], "w").write("<!-- CURRENT-STATE:BEGIN -->\n" + body + "<!-- CURRENT-STATE:END -->\n"); print(len(body.encode()))' "$T/proj/alpha/NOTES.md" "$mode" >"$T/expected-size"
+    hook "$T/proj/alpha"
+    measure "$T/proj/alpha"
+    jq -e --argjson expected "$(cat "$T/expected-size")" '.current_state_status == "valid"
+      and .current_state_truncated and .generated_current_state_bytes == $expected
+      and (.current_state_preview_bytes | type == "number") and .current_state_preview_bytes <= 4096 and .required_instructions_present == true' "$T/measure" >/dev/null || _fail "line/length cuts must report truthful truncation and original size"
+    assert_has "$T/out" 'Current state preview cut; read the complete block in NOTES.md before acting.'
+    [ "$mode" != lines ] || assert_lacks "$T/out" 'HOLD_LATE'
+  done
+}
+
+test_state_preview_boundaries_utf8_and_normalised_byte_accounting() {
+  py=$(safe_python) || { printf '    skip: no safe python runtime\n'; return 0; }
+  big_home
+  for mode in boundary legacy utf8 malformed; do
+    "$py" -I - "$T/proj/alpha/NOTES.md" "$mode" >"$T/expected-size" <<'PYFIXTURE'
+import sys
+path, mode = sys.argv[1:]
+if mode == 'boundary':
+    body = '- short state\n' * 40
+elif mode == 'legacy':
+    body = '- short state\n' * 40 + 'HOLD_LATE: owner decision pending\n'
+elif mode == 'utf8':
+    body = ('🌲' * 2401 + '\n') * 5
+else:
+    data = b'<!-- CURRENT-STATE:BEGIN -->\r\n- bad:\xff\r\n<!-- CURRENT-STATE:END -->'
+    open(path, 'wb').write(data)
+    print(len('- bad:�\n'.encode()))
+    raise SystemExit
+text = '## Current state (today)\n' + body + '## History\nHISTORY_SECRET\n' if mode == 'legacy' else '<!-- CURRENT-STATE:BEGIN -->\n' + body + '<!-- CURRENT-STATE:END -->\n'
+open(path, 'w', encoding='utf-8').write(text)
+print(len(body.encode()))
+PYFIXTURE
+    hook "$T/proj/alpha"
+    measure "$T/proj/alpha"
+    "$py" -I -c 'import sys; open(sys.argv[1], "rb").read().decode("utf-8", "strict")' "$T/out" || _fail "invalid UTF-8 output"
+    jq -e --argjson expected "$(cat "$T/expected-size")" '.current_state_status == "valid"
+      and .generated_current_state_bytes == $expected
+      and (.current_state_preview_bytes | type == "number")
+      and .current_state_preview_bytes <= 4096 and .required_instructions_present == true' "$T/measure" >/dev/null || _fail "normalised metadata must match fixture"
+    case "$mode" in
+      legacy | utf8)
+        jq -e '.current_state_truncated == true' "$T/measure" >/dev/null || _fail "missing truncation marker"
+        assert_has "$T/out" 'Current state preview cut; read the complete block in NOTES.md before acting.' ;;
+      boundary | malformed)
+        jq -e '.current_state_truncated == false' "$T/measure" >/dev/null || _fail "unexpected truncation" ;;
+    esac
+    assert_lacks "$T/out" 'HISTORY_SECRET'
+  done
+}
+
 ao_test_main "$0"

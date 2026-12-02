@@ -19,8 +19,18 @@ def valid_int(value):
     return type(value) is int and value >= 0
 
 
+def collect_preview(preview, raw):
+    # Sizes describe decoded, LF-normalised text, not raw source-file bytes.
+    preview['bytes'] += byte_count(raw + '\n')
+    preview['cut'] |= len(preview['lines']) >= 40 or len(raw) > 240
+    if len(preview['lines']) < 40:
+        preview['lines'].append(raw[:240] + '\n')
+
+
 def state(notes, handoff, metadata):
-    markers, marked, legacy = [], [], []
+    markers = []
+    marked = dict(lines=[], bytes=0, cut=False)
+    legacy = dict(lines=[], bytes=0, cut=False)
     in_marker = in_legacy = False
     headings = 0
     try:
@@ -41,23 +51,26 @@ def state(notes, handoff, metadata):
                     continue
                 if line.startswith('## '):
                     in_legacy = False
-                if in_marker and len(marked) < 40:
-                    marked.append(line.rstrip('\r\n')[:240] + '\n')
-                if in_legacy and len(legacy) < 40:
-                    legacy.append(line.rstrip('\r\n')[:240] + '\n')
+                raw = line.rstrip('\r\n')
+                if in_marker:
+                    collect_preview(marked, raw)
+                if in_legacy:
+                    collect_preview(legacy, raw)
     except OSError:
         pass
     valid_markers = markers == ['<!-- CURRENT-STATE:BEGIN -->', '<!-- CURRENT-STATE:END -->']
     status = 'valid' if valid_markers or (not markers and headings == 1) else 'invalid' if markers or headings > 1 else 'missing'
     if status == 'valid':
-        body = ''.join(marked if markers else legacy)
+        selected = marked if markers else legacy
+        body = ''.join(selected['lines'])
     elif status == 'invalid':
         body = 'Invalid current-state block in NOTES.md: inspect and repair it; history is not injected.\n'
     else:
         body = "No '## Current state' block in NOTES.md: write one (goal, active side, exact heads, highest proven stage, holds with owner, expiry and reason, live jobs and who owns their results, next action, approval references).\n"
-    generated = byte_count(body)
+    generated = selected['bytes'] if status == 'valid' else byte_count(body)
+    truncated = status == 'valid' and (selected['cut'] or byte_count(body) > STATE_CAP)
     suffix = '\n[Current state preview cut; read the complete block in NOTES.md before acting.]\n'
-    if generated > STATE_CAP:
+    if truncated:
         body = prefix(body, STATE_CAP - byte_count(suffix)) + suffix
     try:
         handoff_bytes = os.stat(handoff).st_size
@@ -68,7 +81,7 @@ def state(notes, handoff, metadata):
     data = dict(current_state_bytes=byte_count(body) if notes else 0,
                 generated_current_state_bytes=generated if notes else 0,
                 current_state_status=status if notes else 'not-applicable',
-                current_state_truncated=generated > STATE_CAP if notes else False,
+                current_state_truncated=truncated if notes else False,
                 handoff_bytes=handoff_bytes)
     try:
         with open(metadata, 'w', encoding='utf-8') as output:

@@ -15,6 +15,8 @@ source does not change client settings, grant policy or running hooks.
   headings and ignore prose marker mentions; unavailable metadata keeps
   read-first references while reporting `metadata-unavailable` with `null`
   unknown bytes, and `HANDOFF.md` stat failures report `null` rather than zero.
+  Line-count and long-line preview cuts now report truncation and decoded,
+  LF-normalized byte totals, with a pointer to the complete current state.
   A missing safe renderer produces a bounded NOT READY pointer without invoking
   the macOS Python installer shim; non-applicable hooks and profile/cwd
   configuration errors stay silent.

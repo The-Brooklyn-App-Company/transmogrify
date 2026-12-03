@@ -1,8 +1,9 @@
 # Mailroom
 
-**Experimental since 0.3.1.** How messages reach sessions across the two
-desktop apps without any model polling, how delivery degrades instead of
-stopping, and how the system recovers after an app restart or a reboot.
+**Experimental since 0.3.1.** This page describes the released two-client
+mailroom, including headless and CLI fallbacks. It does not establish the
+full [design target](../../README.md#design-target-and-release-boundary),
+Antigravity support, universal delivery or live restart recovery.
 Commands: `ops/mailroom.sh --help`. Conventions (titles, pins, one
 active side): [conventions](conventions.md). Which tool does what on each
 client: [client capabilities](client-capabilities.md).
@@ -32,10 +33,11 @@ first wake. Only the two bridges, both titled **Mailroom**, are kept warm.
 
 ## Degradation ladders
 
-Every ring walks its side's ladder ([K-37](../../kit/KIT.md)). A broken tier
-never stops delivery: the ring drops to the next tier, which is slower,
-and the drop is logged on the delivery's row and flagged once per cause
-([degradation reporting](#degradation-reporting)).
+The released implementation attempts its side's ladder
+([K-37](../../kit/KIT.md)) and records each fallback
+([degradation reporting](#degradation-reporting)). An unsupported path or
+unknown outcome can remain unresolved. An alarm is an escalation attempt,
+not proof that a recipient received or handled the original note.
 
 | Tier | Claude target | Codex target | Drops to the next tier when |
 | --- | --- | --- | --- |
@@ -216,8 +218,9 @@ reconciliation needs full provenance.
 
 ## Degradation reporting
 
-"The whole system keeps working with slightly higher latency, and you get
-a flag." No hourly model probes: these checks cost nothing.
+The reporting mechanisms below record fallback attempts and outages;
+they do not establish continued delivery. No hourly model probes: these
+checks cost nothing.
 
 - **Version fingerprint**, every supervisor pass, no model: Claude, the CLI
   version and peer protocol of the newest live session record plus the

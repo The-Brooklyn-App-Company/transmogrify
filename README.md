@@ -1,7 +1,7 @@
 # Transmogrify
 
 An operating system for a small team of long-running AI agents on your own
-always-on Mac, across Claude Code and Codex.
+always-on Mac, with released integrations for Claude Code and Codex.
 
 Transmogrify gives one person, or a small team, a main session that holds
 your priorities and approvals (the **Oracle**), one long-running session per
@@ -9,9 +9,9 @@ outcome (an **operator**, each with a home repository that holds everything
 needed to resume it), and short-lived **worker lanes** that either app can
 hand to the other: every job gets its own clone of your repository, and the
 session that started it can steer it, collect the commit it hands back, and
-close it out. Messages reach sessions in both desktop apps without a model
-polling, approvals follow an operator when it moves between the apps, and a
-broken delivery path slows things down instead of stopping them.
+close it out. The operations layer includes experimental mailroom and
+approval-rendering mechanisms. Their supported scope and measured limits
+are listed below; a transport attempt is not recipient acceptance.
 
 It is two layers in one install:
 
@@ -34,6 +34,21 @@ secret, and needs no server or account of its own.
 > forward the 0.6 line's measured receipts. Much of the operations layer is
 > proven only against the test suite's fakes; each piece's highest proven
 > stage is in [What is proven](docs/operations/README.md#what-is-proven).
+
+## Design target and release boundary
+
+The target is one reusable lifecycle, mail, approval, history and recovery
+contract across Claude Code, Codex and Antigravity, with a native adapter
+for each client. This target does not add a supported client. The released
+package covers Claude Code and Codex; Antigravity is not supported yet.
+The [support matrix](#support-matrix) records the evidence for each piece.
+
+The public Kit layer holds reusable interfaces, code, synthetic fixtures
+and this package's release evidence. The private Team layer holds team
+agreements; the private Personal layer holds exact grants, identities,
+account and machine bindings, commitments and personal context. Import
+generic mechanisms through review and a pinned release; a private
+implementation is not a released package capability.
 
 ## The picture
 
@@ -60,9 +75,10 @@ secret, and needs no server or account of its own.
              -> the recipient session
 ```
 
-Same-app messages go directly, with the app's own tool. Everything else is a
-note in the recipient's inbox; the relay rings the receiving app's bridge,
-and every ring walks that app's **degradation ladder**:
+The diagram above and ladder below describe the released two-client experimental
+implementation, not the full design target. Same-app messages use the
+app's own tool; relayed notes use the receiving app's bridge. The released
+fallback paths include headless and CLI delivery:
 
 | Tier | Claude Code | Codex |
 | --- | --- | --- |
@@ -71,8 +87,9 @@ and every ring walks that app's **degradation ladder**:
 | 3, headless or CLI | One confined headless run | One CLI queue straight to the thread |
 | 4, alarm | A note to the Oracle, then one push to you per outage | Same |
 
-A broken tier adds latency, is logged on the delivery's row and is flagged
-once per cause. Details: [Mailroom](docs/operations/mailroom.md).
+Fallback and alarm records do not prove delivery or recovery. CLI queue
+submission is distinct from native delivery and recipient acceptance.
+Details: [Mailroom](docs/operations/mailroom.md).
 
 ## Install
 
@@ -194,7 +211,7 @@ applies the same host steps from the Node side.
    command. The full walkthrough is in [Examples](examples/README.md) and
    [SKILL.md](SKILL.md).
 
-## Guarantees and defaults
+## Rules and defaults
 
 - **Claim only what is proven** (K-10): requested, received, working,
   returned, merged, deployed, accepted. Done means the whole user-visible
@@ -205,8 +222,9 @@ applies the same host steps from the Node side.
   until the target app's approvals match ([Grants](docs/operations/grants.md)).
   Money, trades, sending as you, deletes and force-pushes are never relayed
   (K-03).
-- **Degrade, never stop** (K-37): every delivery path falls back to a slower
-  one; the last tier reaches you.
+- **Degrade, never stop** ([K-37](kit/KIT.md)): the delivery requirement.
+  The [support matrix](#support-matrix) records how far the released
+  implementation has been proved against it.
 - **One active side** (K-13): each operator runs in exactly one app, and one
   app holds the Oracle; the other side stays parked and redirects.
 - **Models are set at creation** with you, for both apps, and never changed
@@ -323,7 +341,8 @@ codes: 0 done, 1 a failure or findings, 2 a usage or configuration error,
   per-process peer key in memory only, never logs it, sends only mailroom
   rings, and has a kill switch. The Codex watcher uses the app's tool server
   from inside a bridge chat. Either can break with a client update; tier 2
-  then carries the load and the supervisor flags it.
+  is the intended fallback, with supervisor reporting. Live restart
+  recovery remains unverified in the support matrix.
 - **What the grants renderer may write:** only tagged entries of Claude
   Code's `autoMode.allow`, and one managed `[auto_review]` block in each
   home's own `.codex/config.toml` (never the user config). It keeps every

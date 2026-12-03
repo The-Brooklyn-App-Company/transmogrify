@@ -9,6 +9,27 @@ daemon or an agent runtime.
 
 Part of Transmogrify 2.0 (kit 0.3.1 imported). [Changelog](../../CHANGELOG.md).
 
+The [design target](../../README.md#design-target-and-release-boundary)
+extends the same interfaces to Antigravity. The released package and the
+proof table below remain narrower. Local history ingestion, recovery output
+or provider-adapter work is not package support until its reusable source,
+synthetic fixtures and measured limits are reviewed and released.
+
+## Capability routing and replacement
+
+For authorized defensive security work, select a configured, approved
+specialist capability eligible for the exact scope. Preserve refusal and
+eligibility records, unresolved restrictions and required approvals. Do not
+automatically switch providers or models to obtain a refused effect.
+
+Before replacing an unavailable or failed session, checkpoint its task,
+result and operation ownership; settle or explicitly retain unknown
+outcomes. Carry blocked-task records and their restrictions into the
+replacement. Operational rollover does not erase a refusal, authorize
+replay or expand scope. A single flag does not establish that a thread is
+permanently unusable. Recheck only through an approved diagnostic or
+recovery path, keeping the original evidence.
+
 ## Who it is for
 
 A person, or a team of up to about five, who already use coding agents and
@@ -50,13 +71,12 @@ Overlays hold deltas only: a parameter, an added rule, or
   operator; a digest goes to the Oracle.
 - **Mail is a notification, never authority.** The relay tells a session
   where its new notes are; it never puts note text in front of a model.
-- **Mailroom, experimental:** the relay routes, an in-app bridge per
-  desktop app (both titled "Mailroom") delivers, and a model-free
-  supervisor keeps both armed through app restarts and reboots. **Graceful
-  degradation is built in** ([K-37](../../kit/KIT.md)): every delivery walks a
-  ladder (model-free, a bridge model turn, headless or CLI queue, an alarm
-  and then a push to you), so a broken tier only adds latency, logged per
-  delivery and flagged once per cause ([mailroom](mailroom.md)).
+- **Mailroom, experimental:** the released two-client implementation uses
+  a relay, in-app bridges, a supervisor and fallback paths
+  ([K-37](../../kit/KIT.md)). Headless or CLI fallback is distinct from
+  native delivery. Live restart recovery and universal recipient delivery
+  are not established; preserve unknown outcomes and use the measured
+  limits in [mailroom](mailroom.md).
 - **Turnkey host:** `install.sh host --apply` sets App Nap, folders, both
   launchd units and both bridge homes, then lists the few in-app steps a
   person must do ([hosts](hosts-and-ci.md#always-on-host)).

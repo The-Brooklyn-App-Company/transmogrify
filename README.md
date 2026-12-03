@@ -40,15 +40,15 @@ secret, and needs no server or account of its own.
 The target is one reusable lifecycle, mail, approval, history and recovery
 contract across Claude Code, Codex and Antigravity, with a native adapter
 for each client. This target does not add a supported client. The released
-package covers Claude Code and Codex; Antigravity remains unverified here.
+package covers Claude Code and Codex; Antigravity is not supported yet.
 The [support matrix](#support-matrix) records the evidence for each piece.
 
-Reusable interfaces, code and synthetic fixtures belong in this public
-package. Team agreements belong in a private team overlay; exact grants,
-identities, account and machine bindings, commitments and personal context
-belong in the instance. Product procedures and release evidence stay with
-the product. Import generic mechanisms through review and a pinned release;
-an instance-specific implementation is not a released package capability.
+The public Kit layer holds reusable interfaces, code, synthetic fixtures
+and this package's release evidence. The private Team layer holds team
+agreements; the private Personal layer holds exact grants, identities,
+account and machine bindings, commitments and personal context. Import
+generic mechanisms through review and a pinned release; a private
+implementation is not a released package capability.
 
 ## The picture
 
@@ -75,7 +75,7 @@ an instance-specific implementation is not a released package capability.
              -> the recipient session
 ```
 
-The diagram and ladder below describe the released two-client experimental
+The diagram above and ladder below describe the released two-client experimental
 implementation, not the full design target. Same-app messages use the
 app's own tool; relayed notes use the receiving app's bridge. The released
 fallback paths include headless and CLI delivery:
@@ -87,9 +87,9 @@ fallback paths include headless and CLI delivery:
 | 3, headless or CLI | One confined headless run | One CLI queue straight to the thread |
 | 4, alarm | A note to the Oracle, then one push to you per outage | Same |
 
-Fallback and alarm records do not prove delivery or recovery. Preserve
-unknown outcomes and report unsupported native behavior; do not describe a
-CLI queue as native delivery. Details: [Mailroom](docs/operations/mailroom.md).
+Fallback and alarm records do not prove delivery or recovery. CLI queue
+submission is distinct from native delivery and recipient acceptance.
+Details: [Mailroom](docs/operations/mailroom.md).
 
 ## Install
 
@@ -211,7 +211,7 @@ applies the same host steps from the Node side.
    command. The full walkthrough is in [Examples](examples/README.md) and
    [SKILL.md](SKILL.md).
 
-## Guarantees and defaults
+## Rules and defaults
 
 - **Claim only what is proven** (K-10): requested, received, working,
   returned, merged, deployed, accepted. Done means the whole user-visible
@@ -222,9 +222,9 @@ applies the same host steps from the Node side.
   until the target app's approvals match ([Grants](docs/operations/grants.md)).
   Money, trades, sending as you, deletes and force-pushes are never relayed
   (K-03).
-- **Degradation reporting** (K-37): experimental fallback paths retain
-  custody and report outages; the support matrix does not establish a
-  universal recipient-delivery or restart-recovery guarantee.
+- **Degrade, never stop** ([K-37](kit/KIT.md)): the delivery requirement.
+  The [support matrix](#support-matrix) records how far the released
+  implementation has been proved against it.
 - **One active side** (K-13): each operator runs in exactly one app, and one
   app holds the Oracle; the other side stays parked and redirects.
 - **Models are set at creation** with you, for both apps, and never changed
@@ -341,7 +341,8 @@ codes: 0 done, 1 a failure or findings, 2 a usage or configuration error,
   per-process peer key in memory only, never logs it, sends only mailroom
   rings, and has a kill switch. The Codex watcher uses the app's tool server
   from inside a bridge chat. Either can break with a client update; tier 2
-  then carries the load and the supervisor flags it.
+  is the intended fallback, with supervisor reporting. Live restart
+  recovery remains unverified in the support matrix.
 - **What the grants renderer may write:** only tagged entries of Claude
   Code's `autoMode.allow`, and one managed `[auto_review]` block in each
   home's own `.codex/config.toml` (never the user config). It keeps every

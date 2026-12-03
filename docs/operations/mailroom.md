@@ -218,8 +218,9 @@ reconciliation needs full provenance.
 
 ## Degradation reporting
 
-"The whole system keeps working with slightly higher latency, and you get
-a flag." No hourly model probes: these checks cost nothing.
+The reporting mechanisms below record fallback attempts and outages;
+they do not establish continued delivery. No hourly model probes: these
+checks cost nothing.
 
 - **Version fingerprint**, every supervisor pass, no model: Claude, the CLI
   version and peer protocol of the newest live session record plus the

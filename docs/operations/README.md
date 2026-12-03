@@ -11,24 +11,23 @@ Part of Transmogrify 2.0 (kit 0.3.1 imported). [Changelog](../../CHANGELOG.md).
 
 The [design target](../../README.md#design-target-and-release-boundary)
 extends the same interfaces to Antigravity. The released package and the
-proof table below remain narrower. Local history ingestion, recovery output
-or provider-adapter work is not package support until its reusable source,
-synthetic fixtures and measured limits are reviewed and released.
+proof table below remain narrower. Additional history, recovery or adapter
+work belongs to the design target until reviewed and released; the proof
+table still records the shipped recovery digest and its measured limits.
 
-## Capability routing and replacement
+## Capability routing and replacement target
 
-For authorized defensive security work, select a configured, approved
-specialist capability eligible for the exact scope. Preserve refusal and
-eligibility records, unresolved restrictions and required approvals. Do not
-automatically switch providers or models to obtain a refused effect.
+This is a design target, not implemented specialist routing or new recovery
+support. An instance's approved configuration would select any specialist
+worker role for authorized defensive work at creation, within the task's
+scope. The operator's own model stays unchanged; missing roles or access
+follow [K-26](../../kit/KIT.md), without model, provider or billing fallback.
 
-Before replacing an unavailable or failed session, checkpoint its task,
-result and operation ownership; settle or explicitly retain unknown
-outcomes. Carry blocked-task records and their restrictions into the
-replacement. Operational rollover does not erase a refusal, authorize
-replay or expand scope. A single flag does not establish that a thread is
-permanently unusable. Recheck only through an approved diagnostic or
-recovery path, keeping the original evidence.
+The target carries existing tasks, results, refusal evidence, restrictions
+and unresolved operation ownership through a checkpointed replacement.
+Unknown outcomes remain unknown; replacement supplies no replay or expanded
+scope. A single failure flag is not a permanent usability verdict. Any
+diagnostic or recovery still needs its own authorization and evidence.
 
 ## Who it is for
 

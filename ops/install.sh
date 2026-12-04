@@ -15,13 +15,14 @@
 #        install.sh [--dry-run] precommit [--denylist FILE] [--require-denylist | --no-denylist] [REPO]
 #
 # --dry-run lists every directory, file, link, worktree and timer the
-# command would create, and changes nothing. Without it the same list is
-# printed as the work is done. The installer only ever creates what is
-# missing: an existing file is kept as it is and reported. It never uses
+# command would create or unlink, and changes nothing. Without it the same
+# list is printed as the work is done. Apart from the exceptions below,
+# the installer only creates what is missing: an existing file is kept as it is and reported. It never uses
 # sudo, never edits a client's settings, never loads a timer and never
 # clones over the network; it prints those steps for you instead. The
-# exceptions are all in `host`: the per-app App Nap default, and, with
-# `host --apply`, writing and loading the kit's own two launchd units.
+# exceptions are `host`: the per-app App Nap default and, with
+# `host --apply`, writing and loading the kit's own two launchd units; and
+# `skills`: unlinking this kit's exact former return-to-desk link.
 #
 # oracle    Creates the Oracle home: AGENTS.md, CLAUDE.md, MANDATE.md,
 #           NOTES.md, BACKLOG.md, JOURNAL.md, FACTS.md, SCHEDULES.md,
@@ -48,7 +49,8 @@
 #           home is reported, never created. Check with status.sh --drift.
 # skills    Links each kit skill into DIR (a client's skills folder); an
 #           existing entry that is not this kit's link is reported, never
-#           replaced.
+#           replaced. The exact former return-to-desk link to this kit
+#           is removed, leaving that name available for a host skill.
 # timers    Needs the profile. Renders the tick unit and the relay unit
 #           (the mailroom's trigger: every inbox folder watched, plus a run
 #           every minute) for this machine (launchd on macOS, systemd user

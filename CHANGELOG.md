@@ -2,16 +2,16 @@
 
 ## Unreleased
 
+Source changes only; native hook delivery, actual model context, clean-machine
+execution and client adoption remain unproved. Installing or upgrading this
+source does not change client settings, grant policy or running hooks.
+
 - **Portable catch-up skill name** (K-14, K-15): rename the bundled
   `return-to-desk` skill to `transmogrify-catch-up` so a host-specific skill
   can retain the former name. Package upgrades remove the nested old copy;
   rerunning the skills-link installer removes only this package's exact
   legacy symlink and leaves unrelated skills intact. See the
   [skill upgrade steps](skills/README.md#upgrading-the-catch-up-skill).
-
-Source changes only; native hook delivery, actual model context, clean-machine
-execution and client adoption remain unproved. Installing or upgrading this
-source does not change client settings, grant policy or running hooks.
 
 - **Recovery context budgets** (K-10, K-11, K-15): add client-neutral
   `--measure` byte accounting, a 4096-byte UTF-8 current-state preview and

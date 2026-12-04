@@ -17,7 +17,8 @@
 # --dry-run lists every directory, file, link, worktree and timer the
 # command would create or unlink, and changes nothing. Without it the same
 # list is printed as the work is done. Apart from the exceptions below,
-# the installer only creates what is missing: an existing file is kept as it is and reported. It never uses
+# the installer only creates what is missing: an existing file is kept
+# as it is and reported. It never uses
 # sudo, never edits a client's settings, never loads a timer and never
 # clones over the network; it prints those steps for you instead. The
 # exceptions are `host`: the per-app App Nap default and, with

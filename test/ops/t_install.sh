@@ -331,6 +331,27 @@ test_skills_are_linked_never_replaced() {
   assert_has "$T/out" "keep    $T/skills/operator-setup (already linked)"
 }
 
+test_skills_migrates_only_its_exact_legacy_catch_up_link() {
+  fresh
+  mkdir -p "$T/skills"
+  ln -s "$KIT_DIR/skills/return-to-desk" "$T/skills/return-to-desk"
+  run install.sh --dry-run skills --target "$T/skills"
+  assert_rc 0
+  [ -L "$T/skills/return-to-desk" ] || _fail "dry-run removed legacy link"
+  assert_no_file "$T/skills/transmogrify-catch-up"
+  run install.sh skills --target "$T/skills"
+  assert_rc 0
+  [ ! -L "$T/skills/return-to-desk" ] || _fail "legacy link remains"
+  assert_eq "$(readlink "$T/skills/transmogrify-catch-up")" "$KIT_DIR/skills/transmogrify-catch-up"
+  mkdir -p "$T/host-catch-up"
+  printf 'Host catch-up.\n' >"$T/host-catch-up/SKILL.md"
+  ln -s "$T/host-catch-up" "$T/skills/return-to-desk"
+  run install.sh skills --target "$T/skills"
+  assert_rc 0
+  assert_eq "$(readlink "$T/skills/return-to-desk")" "$T/host-catch-up"
+  assert_eq "$(cat "$T/skills/return-to-desk/SKILL.md")" "Host catch-up."
+}
+
 test_timers_are_rendered_not_loaded() {
   oracle_home
   run install.sh timers --launchd

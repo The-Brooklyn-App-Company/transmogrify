@@ -1,9 +1,9 @@
 ---
-name: return-to-desk
+name: transmogrify-catch-up
 description: Use when the human comes back after time away ("I'm back", "what did I miss", "what do you need from me") to give one scannable catch-up.
 ---
 
-# Return to desk
+# Transmogrify catch-up
 
 `<kit>`: two levels above this skill's real path.
 Stop if it does not resolve.

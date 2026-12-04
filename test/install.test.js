@@ -86,6 +86,32 @@ test('installer stages complete fresh installs for Claude and Codex', async (t) 
   }
 });
 
+test('package upgrades replace the legacy nested catch-up and preserve host skills', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'transmogrify-catch-up-upgrade-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home);
+  const first = await runInstaller({ HOME: home });
+  assert.equal(first.code, 0, first.stderr);
+  for (const provider of ['.claude', '.agents']) {
+    const skills = path.join(home, provider, 'skills');
+    const hostSkill = path.join(skills, 'return-to-desk');
+    fs.mkdirSync(hostSkill);
+    fs.writeFileSync(path.join(hostSkill, 'SKILL.md'), 'Host catch-up.');
+    const legacy = path.join(skills, 'transmogrify', 'skills', 'return-to-desk');
+    fs.mkdirSync(legacy);
+    fs.writeFileSync(path.join(legacy, 'SKILL.md'), 'Legacy catch-up.');
+  }
+  const upgraded = await runInstaller({ HOME: home });
+  assert.equal(upgraded.code, 0, upgraded.stderr);
+  for (const provider of ['.claude', '.agents']) {
+    const skills = path.join(home, provider, 'skills');
+    assert.equal(fs.readFileSync(path.join(skills, 'return-to-desk', 'SKILL.md'), 'utf8'), 'Host catch-up.');
+    assert.equal(fs.existsSync(path.join(skills, 'transmogrify', 'skills', 'return-to-desk')), false);
+    assert.match(fs.readFileSync(path.join(skills, 'transmogrify', 'skills', 'transmogrify-catch-up', 'SKILL.md'), 'utf8'), /name: transmogrify-catch-up/);
+  }
+});
+
 test('installer replaces rather than overlays and preserves a backup', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'transmogrify-reinstall-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -562,6 +562,12 @@ inst_skills() {
   [ "${1-}" = --target ] && [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "usage: install.sh skills --target DIR"
   target=$(inst_abs "$2")
   inst_dir "$target"
+  # The namespaced catch-up skill leaves the old name to host-owned skills.
+  _legacy=$target/return-to-desk
+  if [ -L "$_legacy" ] && [ "$(readlink "$_legacy")" = "$KIT/skills/return-to-desk" ]; then
+    inst_say "unlink  $_legacy (renamed to transmogrify-catch-up)"
+    [ -n "$dry_run" ] || rm "$_legacy" || { ao_warn "cannot unlink $_legacy"; failures=$((failures + 1)); }
+  fi
   for _s in "$KIT"/skills/*/; do
     _s=${_s%/}
     _n=${_s##*/}

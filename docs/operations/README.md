@@ -199,7 +199,7 @@ ops/profiles/      claude-only, codex-only, both, custom
 ops/adapters/      CONTRACT.md, none.sh, git-gh.sh
 ops/examples/      two-operators/, tracker-linear/, security-auto-ship.md, hooks/
 skills/            operator-setup, review-handoff, release-closeout,
-                   return-to-desk, model-bakeoff
+                   transmogrify-catch-up, model-bakeoff
 test/ops/          sh test suite with fake agent CLIs
 ```
 

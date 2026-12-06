@@ -334,13 +334,15 @@ ao_inbox_put() {
   fi
 }
 
-# ao_note_meta_ok VALUE  True for one line of note metadata: not blank, no
-# leading or trailing space, no control characters (C0, DEL, or C1 in UTF-8),
-# so it can never add a line or a field to a note's envelope.
+# ao_note_meta_ok VALUE  True for one line of note metadata: not blank (in
+# ASCII or Unicode whitespace: U+0020, U+00A0, U+1680, U+2000-U+200A,
+# U+2028-U+2029, U+202F, U+205F, U+3000; C0/C1 whitespace is rejected below),
+# no leading or trailing ASCII space, and no control characters (C0, DEL, or
+# C1 in UTF-8), so it can never add a line or a field to a note's envelope.
 ao_note_meta_ok() {
   case $1 in '' | ' '* | *' ') return 1 ;; esac
   [ "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')" = "$1" ] || return 1
-  ! printf '%s' "$1" | LC_ALL=C grep -q "$(printf '\302[\200-\237]')"
+  ! printf '%s\n' "$1" | LC_ALL=C grep -Eq -e "$(printf '\302[\200-\237]|^( |\302\240|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200)+$')"
 }
 
 # ao_inbox_put_canonical KEY TOPIC SOURCE  Publish stdin as a canonical note

@@ -122,7 +122,11 @@ test_inbox_put_canonical_rejects_bad_metadata_and_writes_nothing() {
   nl='
 '
   for bad in "" " " " lead" "trail " "two${nl}lines" "$(printf 'a\tb')" "$(printf 'a\033[31m')" \
-    "$(printf 'a\177b')" "$(printf 'a\302\205b')"; do
+    "$(printf 'a\177b')" "$(printf 'a\302\205b')" \
+    "$(printf '\302\240')" "$(printf '\341\232\200')" "$(printf '\342\200\200')" \
+    "$(printf '\342\200\203')" "$(printf '\342\200\212')" "$(printf '\342\200\250')" \
+    "$(printf '\342\200\251')" "$(printf '\342\200\257')" "$(printf '\342\201\237')" \
+    "$(printf '\343\200\200')" "$(printf '\302\240 \342\200\203\343\200\200')"; do
     printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha "$bad" --from src 2>"$T/err"
     assert_eq "$?" 2 "bad topic"
     assert_has "$T/err" "nothing written"
@@ -141,6 +145,40 @@ test_inbox_put_canonical_rejects_bad_metadata_and_writes_nothing() {
   assert_eq "$?" 2 "unknown recipient"
   assert_has "$T/err" "not in the registry"
   assert_no_file "$T/home/inbox/nobody"
+}
+
+test_inbox_put_canonical_preserves_valid_utf8() {
+  # Non-ASCII UTF-8 topic, source (including interior NBSP and neighbors of
+  # C1 / Unicode-whitespace UTF-8 lead bytes) and body are retained verbatim.
+  topic=$(printf 'R\303\251sum\303\251\302\240: build \342\200\224 \343\200\214\343\203\206\343\202\271\343\203\210\343\200\215 \302\267 ok')
+  source=$(printf '\303\211quipe\302\240alpha\302\267\302\241ci')
+  printf 'D\303\251tail\302\240: caf\303\251 \342\200\224 \343\203\206\343\202\271\343\203\210\nno trailing lf' >"$T/body"
+  AO_NOW=$(epoch_of "2026-11-17 12:00")
+  AO_NOW=$AO_NOW "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha "$topic" --from "$source" \
+    <"$T/body" >"$T/out" 2>"$T/err"
+  assert_eq "$?" 0 "valid utf8 note"
+  f=$(cat "$T/out")
+  strict_mail "$f" "$T/body"
+  w=$(date -u -r "$AO_NOW" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$AO_NOW" +%Y-%m-%dT%H:%M:%SZ)
+  id=${f##*/}
+  id=${id%--queue.md}
+  { printf '# %s\n\nFrom: %s\nWritten: %s\nNote-ID: %s\n\n' "$topic" "$source" "$w" "$id"; cat "$T/body"; } >"$T/expect"
+  cmp -s "$T/expect" "$f" || _fail "utf8 canonical note bytes differ"
+  # Single non-whitespace characters sharing UTF-8 prefixes with C1 / spaces
+  # (U+2014 em dash and U+00A1 inverted exclamation) are not collapsed.
+  topic2=$(printf '\342\200\224')
+  source2=$(printf '\302\241')
+  printf 'ok\n' >"$T/body2"
+  AO_NOW=$AO_NOW "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha "$topic2" --from "$source2" \
+    <"$T/body2" >"$T/out2" 2>"$T/err"
+  assert_eq "$?" 0 "single non-ascii char metadata"
+  f2=$(cat "$T/out2")
+  strict_mail "$f2" "$T/body2"
+  assert_eq "$(sed -n 1p "$f2")" "# $topic2" "single utf8 topic"
+  assert_eq "$(sed -n 3p "$f2")" "From: $source2" "single utf8 source"
+  assert_count "$T/home/inbox/alpha" 2
+  set -- "$T/home/inbox/alpha"/.tmp.*
+  assert_no_file "$1"
 }
 
 test_inbox_put_canonical_concurrent_writers_never_collide() {

@@ -23,7 +23,9 @@ the history module fixtures (the installed module itself remains opt-in). Provid
 do not create native chats, authenticate, load host jobs or prove delivery.
 A maintainer also runs the private-denylist check before publication. CI defines
 the required platform/version matrix and additional syntax, shellcheck and
-package checks; a local pass does not replace those jobs.
+package checks; a local pass does not replace those jobs. On macOS, CI splits
+the operations suite by `AO_TEST_SHELLS` into an `sh` job and a `dash` job; each
+fails if its shell is missing and each still runs the Python suites.
 
 Use a temporary fixture directory outside every Git worktree. Set `TMPDIR` on
 the actual test child if a job wrapper supplies its own environment. Installation

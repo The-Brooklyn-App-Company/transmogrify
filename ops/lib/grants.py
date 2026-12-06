@@ -25,6 +25,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,7 @@ AGENTS_END = "<!-- GRANTS:END -->"
 AGY_CONTINUED = os.path.join(".agents", "rules", "AGENTS-continued.md")
 AGY_CONTINUED_BEGIN = "<!-- AGENTS-CONTINUED:BEGIN managed by ops/grants.sh from the grants file; do not edit by hand -->"
 AGY_CONTINUED_END = "<!-- AGENTS-CONTINUED:END -->"
+AGY_CONTINUED_HEADING = "# AGENTS.md, continued (Antigravity rule-size cap)"
 AGY_FRONTMATTER = "---\ntrigger: always_on\n---\n"
 AGY_RULE_CAP = 24000
 AGY_RULE_SAFE = 23000
@@ -1330,9 +1332,34 @@ def compose_agents(existing, block):
 
 
 def is_managed_continued(text):
+    """True only for a structurally renderer-owned continuation file (never fenced examples or foreign outer text)."""
     lines = text.split("\n")
-    return (lines.count(AGY_CONTINUED_BEGIN) == 1 and lines.count(AGY_CONTINUED_END) == 1
-            and lines.index(AGY_CONTINUED_BEGIN) < lines.index(AGY_CONTINUED_END))
+    top = md_toplevel_lines(text)
+    begins = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGY_CONTINUED_BEGIN and top[i]]
+    if len(begins) != 1:
+        return False
+    b = begins[0]
+    before = [line.rstrip("\r") for line in lines[:b]]
+    if before:
+        if len(before) == 2:
+            if before != ["---", "---"]:
+                return False
+        elif len(before) == 3:
+            if before[0] != "---" or before[2] != "---" or not re.fullmatch(r"trigger:[ \t]*\S*", before[1]):
+                return False
+        else:
+            return False
+    end_idx = len(lines) - 2 if len(lines) >= 2 and lines[-1] == "" else len(lines) - 1
+    if end_idx <= b + 1 or lines[end_idx].rstrip("\r") != AGY_CONTINUED_END:
+        return False
+    if lines[b + 1].rstrip("\r") != AGY_CONTINUED_HEADING:
+        return False
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGY_CONTINUED_END and top[i]]
+    if any(i != end_idx for i in ends):
+        return False
+    if top[end_idx] and ends != [end_idx]:
+        return False
+    return True
 
 
 def agy_continuation(home, agents_text):
@@ -1365,7 +1392,7 @@ def agy_continuation(home, agents_text):
         "trigger: always_on",
         "---",
         AGY_CONTINUED_BEGIN,
-        "# AGENTS.md, continued (Antigravity rule-size cap)",
+        AGY_CONTINUED_HEADING,
         "",
         "Antigravity loads at most %d bytes per always-on rule file (`AGENTS.md`, `.agents/rules/*.md`), "
         "truncated on line boundaries. Lines %d-%d of `%s/AGENTS.md`, ending with the managed standing-grants "
@@ -1445,18 +1472,51 @@ def agy_targets(src, reg):
     return sorted(keys)
 
 
-def _restore_file(path, before, mode, written):
-    """Restore path to before only if path still holds written."""
-    if current(path) != written:
-        return "NOT rolled back: %s changed after the write" % path
+def _custody_note(before, pre_path):
+    if before is None:
+        return "file was newly created"
+    if not pre_path:
+        return "no preimage artifact retained"
+    try:
+        st = os.lstat(pre_path)
+    except FileNotFoundError:
+        return "no preimage artifact retained"
+    except OSError as err:
+        return "preimage staged at %s (unverifiable: %s)" % (pre_path, type(err).__name__)
+    if stat.S_ISREG(st.st_mode):
+        return "preimage retained at %s" % pre_path
+    return "no preimage artifact retained"
+
+
+def _restore_file(path, before, mode, written, pre_path=None):
+    """Restore path to before only if path still holds written; returns (ok, note)."""
+    if os.path.islink(path):
+        return False, "NOT rolled back %s: replaced by a symlink (%s)" % (path, _custody_note(before, pre_path))
+    try:
+        now = current(path)
+    except (OSError, UnicodeDecodeError) as err:
+        detail = "%s: %s" % (type(err).__name__, err) if str(err) else type(err).__name__
+        return False, "FAILED to roll back %s (%s; %s)" % (path, detail, _custody_note(before, pre_path))
+    if now != written:
+        return False, "NOT rolled back %s: changed after the write (%s)" % (path, _custody_note(before, pre_path))
     if before is not None:
-        os.replace(write_temp(path, before, mode), path)
+        src_tmp = pre_path
+        try:
+            if src_tmp is None:
+                src_tmp = write_temp(path, before, mode)
+            os.replace(src_tmp, path)
+        except OSError as err:
+            detail = "%s: %s" % (type(err).__name__, err) if str(err) else type(err).__name__
+            return False, "FAILED to roll back %s (%s; %s)" % (path, detail, _custody_note(before, src_tmp))
     else:
         try:
             os.unlink(path)
         except FileNotFoundError:
             pass
-    return "rolled back %s" % path
+        except OSError as err:
+            detail = "%s: %s" % (type(err).__name__, err) if str(err) else type(err).__name__
+            return False, "FAILED to roll back %s (%s; file was newly created)" % (path, detail)
+    return True, "rolled back %s" % path
 
 
 def render_agy(src, reg, key, out_dir=None, dry=False):
@@ -1526,10 +1586,19 @@ def render_agy(src, reg, key, out_dir=None, dry=False):
         raise Fail("agy %s: unmanaged %s exists; refusing to overwrite or remove" % (key, cont_path))
     agents_mode = (os.stat(agents_path).st_mode & 0o7777) if before_agents is not None else 0o644
     cont_mode = (os.stat(cont_path).st_mode & 0o7777) if before_cont is not None else 0o644
-    tmp_agents = write_temp(agents_path, new_agents, agents_mode) if not agents_unchanged else None
-    tmp_cont = write_temp(cont_path, cont_text, cont_mode) if (not cont_unchanged and cont_text is not None) else None
+    pre_agents, pre_cont = None, None
+    tmp_agents, tmp_cont = None, None
     wrote_agents, wrote_cont = False, False
     try:
+        if not agents_unchanged:
+            if before_agents is not None:
+                pre_agents = write_temp(agents_path, before_agents, agents_mode)
+            tmp_agents = write_temp(agents_path, new_agents, agents_mode)
+        if not cont_unchanged:
+            if before_cont is not None:
+                pre_cont = write_temp(cont_path, before_cont, cont_mode)
+            if cont_text is not None:
+                tmp_cont = write_temp(cont_path, cont_text, cont_mode)
         if tmp_agents is not None:
             replace_if_unchanged(tmp_agents, agents_path, before_agents)
             tmp_agents = None
@@ -1560,17 +1629,48 @@ def render_agy(src, reg, key, out_dir=None, dry=False):
                     os.unlink(t)
                 except OSError:
                     pass
+        if not wrote_cont and pre_cont is not None:
+            try:
+                os.unlink(pre_cont)
+            except OSError:
+                pass
+        if not wrote_agents and pre_agents is not None:
+            try:
+                os.unlink(pre_agents)
+            except OSError:
+                pass
         notes = []
+        rollback_ok = True
         if wrote_cont:
-            notes.append(_restore_file(cont_path, before_cont, cont_mode, cont_text))
+            ok, note = _restore_file(cont_path, before_cont, cont_mode, cont_text, pre_cont)
+            rollback_ok = rollback_ok and ok
+            notes.append(note)
         if wrote_agents:
-            notes.append(_restore_file(agents_path, before_agents, agents_mode, new_agents))
+            ok, note = _restore_file(agents_path, before_agents, agents_mode, new_agents, pre_agents)
+            rollback_ok = rollback_ok and ok
+            notes.append(note)
         msg = "; ".join(notes) if notes else "nothing written"
         if not isinstance(e, Exception):
             print("agy %s: interrupted; %s" % (key, msg), file=sys.stderr)
             raise
-        log("render-agy", "agy", key, "rolled-back", proj_sha or "-")
-        raise Fail("agy %s: %s; %s" % (key, e if isinstance(e, Fail) else "write failed: %s" % type(e).__name__, msg))
+        status = "failed" if not notes else ("rolled-back" if rollback_ok else "rollback-incomplete")
+        if status == "rollback-incomplete":
+            log("render-agy", "agy", key, status, proj_sha or "-", "detail=" + re.sub(r"[\t\r\n]+", " ", msg))
+        else:
+            log("render-agy", "agy", key, status, proj_sha or "-")
+        if isinstance(e, Fail):
+            initial = str(e)
+        elif isinstance(e, OSError) and str(e):
+            initial = "write failed: %s: %s" % (type(e).__name__, e)
+        else:
+            initial = "write failed: %s" % type(e).__name__
+        raise Fail("agy %s: %s; %s" % (key, initial, msg))
+    for p in (pre_agents, pre_cont):
+        if p is not None:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
     dest = agents_path + (" + " + cont_path if cont_text is not None else "")
     print(tag + "; written (structural projection only; no live runtime readback): " + dest)
     log("render-agy", "agy", key, "written", proj_sha or "-")
@@ -1667,6 +1767,8 @@ def agy_state(src, reg, key, resolve=True):
         if cont_disk is None:
             st["rendered"] = (False, "missing continuation %s (%d bytes through GRANTS:END > %d-byte safe budget)" % (
                 cont_path, info["prefix_bytes"], AGY_RULE_SAFE))
+        elif not is_managed_continued(cont_disk):
+            st["rendered"] = (False, "unmanaged %s exists; reconcile by hand" % cont_path)
         elif cont_disk != want_cont:
             st["rendered"] = (False, "continuation %s sha %s differs from rendering %s" % (
                 cont_path, short(sha(cont_disk)), short(sha(want_cont))))

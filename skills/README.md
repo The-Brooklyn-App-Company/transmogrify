@@ -39,6 +39,25 @@ link only when it points exactly to this package's former skill path;
 other links and folders stay untouched. The package upgrade replaces the
 nested old copy rather than leaving both names discoverable.
 
+## Portable skill manifest
+
+To inventory, symlink, and drift-check your own canonical skill folders
+alongside the bundled skills, copy
+[the synthetic manifest template](../ops/templates/skills/MANIFEST.tsv) and run
+`ops/skills-sync.py` with an explicit `--manifest` path (see
+[Skill inventory and sync](../ops/README.md#skill-inventory-and-sync)):
+
+```sh
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv check
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv install --dry-run
+```
+
+`./install.sh` still owns installing and upgrading the `transmogrify` bundle
+itself, and `ops/install.sh skills` still links the bundled operations skills
+above. `skills-sync.py` reports external bundle version drift without copying
+or upgrading it, leaves divergent folders and foreign or broken links
+untouched, and does not query native client catalogs or prove adoption.
+
 ## Adding a skill
 
 One folder per skill, `skills/<name>/SKILL.md`, with `name` and

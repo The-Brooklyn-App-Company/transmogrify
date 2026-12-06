@@ -1,0 +1,14 @@
+# Portable skill manifest for ops/skills-sync.py.
+# Copy into your own home repository and edit the paths for your setup.
+# Relative paths resolve against this manifest's directory; ~ expands to HOME.
+# Columns are tab-separated: kind, name, path, use, owner, note.
+#   root     path is a skill root directory (or glob for ignore-only roots); use is comma-separated providers
+#   skill    path is a canonical skill folder containing SKILL.md; use is comma-separated concrete root ids
+#   external path is an optional local checkout (or -) for version drift warnings; updated by its own installer
+#   ignore   path is -; suppresses stray warnings for an unmanaged entry in the listed roots
+kind	name	path	use	owner	note
+root	claude-skills	~/.claude/skills	claude	owner	Claude Code personal skills root
+root	agents-skills	~/.agents/skills	codex	owner	Codex personal skills root
+external	transmogrify	../transmogrify	claude-skills,agents-skills	package	Installed and upgraded by ./install.sh, never copied here
+skill	team-handbook	./team-handbook	claude-skills,agents-skills	team	Example canonical skill resolved relative to this manifest
+ignore	local-scratch	-	claude-skills	owner	Example unmanaged folder kept out of drift alerts

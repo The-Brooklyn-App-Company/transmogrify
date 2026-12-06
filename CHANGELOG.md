@@ -6,6 +6,19 @@ Source changes only; native hook delivery, actual model context, clean-machine
 execution and client adoption remain unproved. Installing or upgrading this
 source does not change client settings, grant policy or running hooks.
 
+- **Portable skill inventory and sync** (K-10, K-14, K-15): add
+  `ops/skills-sync.py` and the synthetic
+  [manifest template](ops/templates/skills/MANIFEST.tsv) for local-only,
+  model-free `check`, `install`, and `inventory` against an explicit TSV
+  manifest. Relative paths resolve against the manifest directory with `~`
+  expansion and `--provider` filtering; `install` symlinks configured canonical
+  skills, preserves byte-identical real copies only into a configured
+  outside-catalog `--backup-dir`, leaves divergent folders, files, and foreign
+  or broken links untouched, and warns on external bundle version drift without
+  copying or upgrading it. Verified against isolated fixture directories only;
+  native client catalog acceptance and new native provider support remain out
+  of scope.
+
 - **Portable catch-up skill name** (K-14, K-15): rename the bundled
   `return-to-desk` skill to `transmogrify-catch-up` so a host-specific skill
   can retain the former name. Package upgrades remove the nested old copy;

@@ -7,10 +7,34 @@ ancestry (see post.py), never here.
 """
 
 import os
+import posixpath
 import re
+import shlex
 
 from ..util import flatten_text, jdump
 from .base import load, occ_native, parse_ts, unparseable
+
+# Mailroom doorbell transport text: the whole message is exactly the prefix followed by one
+# canonical mail-next command. Parsed as data only: never executed, no path is read or
+# resolved, no lane, grant or identity table is consulted. The producer serializes the
+# command with shlex.join, so the command must round-trip to the identical string (no
+# unquoted expansion, operators, comments, extra spacing or trailing text).
+DOORBELL_PREFIX = "You have mail. Run: "
+DOORBELL_MAX = 8192
+DOORBELL_PROVIDERS = {"claude", "codex", "antigravity"}
+DOORBELL_KEY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
+DOORBELL_RESERVED_KEYS = {"state", "logs", "sent", "doorbell"}
+DOORBELL_PLACEHOLDERS = {"none", "pending", "-", "null", "unknown"}
+DOORBELL_INT_RE = re.compile(r"[1-9][0-9]{0,9}")
+DOORBELL_INT_MAX = 2147483647
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+DOORBELL_ADDRESS_RE = {
+    "codex": re.compile(_UUID),
+    "claude": re.compile("local_" + _UUID),
+    # Opaque native ids; only characters shlex never quotes, so nothing here can be shell syntax.
+    "antigravity": re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+=-]{0,199}"),
+}
+DOORBELL_NEXT_FLAGS = ["next", "--lane", "--gen", "--provider", "--address"]
 
 AGENT_THREAD_SOURCES = {"automation", "guardian_review", "subagent"}
 COMPOSER_TRIGGERS = {"composer"}   # what started the turn; not per-message human proof
@@ -26,6 +50,63 @@ def _stem(path):
         if b.endswith(suf):
             return b[: -len(suf)]
     return b
+
+
+def _doorbell_path(v, suffix=""):
+    """Absolute, already-normalized path text without control characters (data only)."""
+    return (isinstance(v, str) and 1 < len(v) <= 4096 and v.startswith("/") and posixpath.normpath(v) == v
+            and not any(ord(c) < 32 or ord(c) == 127 for c in v) and v.endswith(suffix))
+
+
+def _doorbell_int(v):
+    return bool(DOORBELL_INT_RE.fullmatch(v)) and int(v) <= DOORBELL_INT_MAX
+
+
+def _doorbell_next(a):
+    """next --lane KEY --gen N --provider P --address A [--ring N], in exactly that order."""
+    if len(a) not in (9, 11) or [a[0], a[1], a[3], a[5], a[7]] != DOORBELL_NEXT_FLAGS:
+        return False
+    key, gen, provider, address = a[2], a[4], a[6], a[8]
+    if not DOORBELL_KEY_RE.fullmatch(key) or key in DOORBELL_RESERVED_KEYS or not _doorbell_int(gen):
+        return False
+    if provider not in DOORBELL_PROVIDERS or address.lower() in DOORBELL_PLACEHOLDERS:
+        return False
+    if not DOORBELL_ADDRESS_RE[provider].fullmatch(address):
+        return False
+    return len(a) == 9 or (a[9] == "--ring" and _doorbell_int(a[10]))
+
+
+def mail_doorbell(text):
+    """True only when text is, in its entirety, a canonical Mailroom doorbell:
+    'You have mail. Run: ' + one of
+      env AO_PROFILE=/abs/profile /abs/.../ops/mail [--root /abs/root] next <args>
+      /abs/.../scripts/mail --root /abs/root next <args>            (retained legacy)
+    This classifies transport input as machine-delivered. It is not a verified sender, an
+    approval, proof of consumption, or evidence about any other message."""
+    if not isinstance(text, str) or len(text) > DOORBELL_MAX or not text.startswith(DOORBELL_PREFIX):
+        return False
+    cmd = text[len(DOORBELL_PREFIX):]
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        return False
+    if len(argv) < 3 or shlex.join(argv) != cmd:
+        return False
+    if argv[0] == "env":
+        profile = argv[1]
+        if not (profile.startswith("AO_PROFILE=") and _doorbell_path(profile[len("AO_PROFILE="):])
+                and _doorbell_path(argv[2], "/ops/mail")):
+            return False
+        rest = argv[3:]
+        if rest[:1] == ["--root"]:
+            if len(rest) < 2 or not _doorbell_path(rest[1]):
+                return False
+            rest = rest[2:]
+    else:
+        if not (_doorbell_path(argv[0], "/scripts/mail") and argv[1] == "--root" and _doorbell_path(argv[2])):
+            return False
+        rest = argv[3:]
+    return _doorbell_next(rest)
 
 
 class Codex:
@@ -49,8 +130,11 @@ class Codex:
         user-shaped message in it, so neither composer, being the turn's only candidate, nor
         the absence of machine indicators proves a typed human message. (Intentional
         change: composer used to give human here.) So:
-        - per-message machine evidence (injected wording) gives agent, and so
-          does pending inter-agent metadata for the next user-shaped message of the metadata's
+        - per-message machine evidence (injected wording, or a message that is in its
+          entirety one exact canonical Mailroom doorbell, see mail_doorbell) gives agent,
+          whatever the turn's trigger or thread source; a doorbell mentioned, quoted, fenced
+          or altered in any way is not evidence. This classifies that one transport message,
+          nothing about other messages in the turn or thread. So does pending inter-agent metadata for the next user-shaped message of the metadata's
           own turn (state["iacm"] = [turn, "trigger_turn"]); only explicit trigger_turn=true
           marks incoming communication. Outgoing trigger_turn=false metadata binds nothing.
           It is dropped when that turn completes or another
@@ -72,7 +156,7 @@ class Codex:
           message-author evidence, so it supplies no origin inference.
           Native per-item user provenance and client_authored are not treated as proof of a
           human either."""
-        if ctx.matches(ctx.injected_patterns, text):
+        if ctx.matches(ctx.injected_patterns, text) or self._doorbell(p):
             return "agent"
         if self._iacm_for(state, turn):
             return "agent"
@@ -88,6 +172,15 @@ class Codex:
         if ctx.matches(ctx.agent_patterns, text):
             return "agent"
         return "unknown"
+
+    @staticmethod
+    def _doorbell(p):
+        """The message's whole content is one text item that is an exact doorbell."""
+        ct = p.get("content")
+        if isinstance(ct, list) and len(ct) == 1 and isinstance(ct[0], dict) and \
+                ct[0].get("type") in ("input_text", "text"):
+            ct = ct[0].get("text")
+        return isinstance(ct, str) and mail_doorbell(ct)
 
     @staticmethod
     def _iacm_for(state, turn):

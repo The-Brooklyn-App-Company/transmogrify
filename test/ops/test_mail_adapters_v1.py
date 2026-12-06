@@ -212,28 +212,97 @@ class Adapters(unittest.TestCase):
         sends=[]
         result=A.claude_ring(self.root,LOCAL,'steer','exact',1,resolver=lambda a:{'address':a},sender=lambda r,t:sends.append((r,t)))
         self.assertEqual(result['path'],'claude-socket');self.assertEqual(sends,[({'address':LOCAL},'exact')])
-    def test_claude_cold_and_attempt_two_use_existing_verified_bridge(self):
-        for attempt in (1,2):
-            sends=[]
+    def ring_attempt(self,ring=9):
+        """The dispatcher's existing reservation row, recorded before any adapter effect."""
+        import mail_dispatch as D
+        (self.root/'inbox/bridge-claude').mkdir(exist_ok=True)
+        D.record(self.root,dt.datetime.now(C.UTC),'alpha','ring-attempt','20260101T000000Z-'+'a'*32,
+            {'class':'first','episode':'e'*64,'provider':'claude','generation':7,'mode':'queue','attempt':1,
+             'ring':ring,'lease_seconds':900,'target':D.native_target('claude',LOCAL)})
+        return 'You have mail. Run: '+D.command(self.root,L.resolve(L.read_lanes(self.root/'operators/LANES.tsv'),'alpha'),ring)
+    def ledger(self,kind):
+        import mail_dispatch as D
+        return [e for e in D.bounded_events(self.root) if e['event']==kind]
+    def test_claude_cold_and_attempt_two_commission_own_bridge_lane_with_zero_bridge_sends(self):
+        for attempt,ring in ((1,9),(2,10)):
+            text=self.ring_attempt(ring);resolved=[]
             def resolve(a):
+                resolved.append(a)
                 if a==LOCAL:raise A.TransportError('cold-target')
-                self.assertEqual(a,CBRIDGE);return {'address':a}
-            result=A.claude_ring(self.root,LOCAL,'queue','exact',attempt,resolver=resolve,sender=lambda r,t:sends.append((r,t)))
-            self.assertEqual(result['path'],'claude-bridge');self.assertEqual(result['fallback_count'],1)
-            self.assertIn('exact existing local session id '+LOCAL,sends[0][1]);self.assertNotIn('alpha',sends[0][1]);self.assertIn(LOCAL,sends[0][1]);self.assertTrue(sends[0][1].endswith('exact'))
+                self.fail('bridge resolved')
+            result=A.claude_ring(self.root,LOCAL,'queue',text,attempt,resolver=resolve,sender=self.no_effect)
+            # The durable commission request only: no bridge wake, target delivery or ACK.
+            self.assertEqual(result,{'path':'claude-bridge','reason':'cold-target' if attempt==1 else 'second-path',
+                                     'fallback_count':1,'outcome':'submitted'})
+            self.assertEqual(resolved,[LOCAL] if attempt==1 else [])
+            # Staged only: the adapter takes no bridge-lane lock; the post-lock seam publishes.
+            self.assertEqual(len(list((self.root/'inbox/bridge-claude').iterdir())),attempt-1)
+            self.assertEqual(A.relay.publish_reserved(self.root,'alpha'),'published')
+        notes=sorted((self.root/'inbox/bridge-claude').iterdir())
+        self.assertEqual(len(notes),2)
+        body=notes[0].read_text()
+        self.assertIn('From: Mail transport\n',body);self.assertIn('Mail-Relay: v1\n',body);self.assertIn(' relay claim ',body)
+        for secret in (LOCAL,'--lane alpha','SendMessage with to'):self.assertNotIn(secret,body)
+        self.assertEqual(len(self.ledger('relay-commission')),2)
     def test_claude_ambiguous_write_never_falls_to_second_send(self):
         sends=[]
         def send(r,t):sends.append(t);raise A.TransportError('socket-write-unknown')
         with self.assertRaisesRegex(A.TransportError,'socket-write-unknown'):
             A.claude_ring(self.root,LOCAL,'queue','exact',1,resolver=lambda a:{},sender=send)
         self.assertEqual(len(sends),1)
-    def test_claude_prewrite_connect_failure_may_use_bridge(self):
-        sends=[]
+    def test_claude_prewrite_connect_failure_commissions_bridge_never_raw_instruction(self):
+        text=self.ring_attempt();sends=[]
         def send(r,t):
             sends.append(t)
             if len(sends)==1:raise A.TransportError('socket-connect')
-        result=A.claude_ring(self.root,LOCAL,'queue','exact',1,resolver=lambda a:{'address':a},sender=send)
-        self.assertEqual(result['reason'],'warm-unavailable');self.assertEqual(len(sends),2)
+        result=A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=lambda a:{'address':a},sender=send)
+        self.assertEqual(result['reason'],'warm-unavailable')
+        # Only the refused-before-write target attempt; the fallback sends no bridge input.
+        self.assertEqual(sends,[text])
+        A.relay.publish_reserved(self.root,'alpha')
+        self.assertEqual(len(list((self.root/'inbox/bridge-claude').iterdir())),1)
+    def test_claude_steer_commission_is_steer_note_and_sends_nothing(self):
+        text=self.ring_attempt();cold=lambda a:(_ for _ in ()).throw(A.TransportError('cold-target'))
+        result=A.claude_ring(self.root,LOCAL,'steer',text,1,resolver=cold,sender=self.no_effect)
+        self.assertEqual(result,{'path':'claude-bridge','reason':'cold-target','fallback_count':1,'outcome':'submitted'})
+        A.relay.publish_reserved(self.root,'alpha')
+        [note]=(self.root/'inbox/bridge-claude').iterdir()
+        self.assertTrue(note.name.endswith('--steer.md'))
+    def test_claude_fallback_refuses_arbitrary_text_or_unreserved_ring_before_any_write(self):
+        text=self.ring_attempt()
+        cold=lambda a:(_ for _ in ()).throw(A.TransportError('cold-target'))
+        for bad in ('exact',text.replace('--lane alpha','--lane bridge-claude'),text.replace('--ring 9','--ring 8'),
+                    'Use SendMessage now. '+text,text.replace('--gen 7','--gen 6')):
+            with self.assertRaisesRegex(A.TransportError,'^invalid-ring$'):
+                A.claude_ring(self.root,LOCAL,'queue',bad,1,resolver=cold,sender=self.no_effect)
+        self.assertEqual(self.ledger('relay-commission'),[])
+        self.assertEqual(list((self.root/'inbox/bridge-claude').iterdir()),[])
+    def test_claude_fallback_bridge_hold_is_not_sent_and_repeat_ring_keeps_reservation(self):
+        text=self.ring_attempt();cold=lambda a:(_ for _ in ()).throw(A.TransportError('cold-target'))
+        (self.root/'inbox/logs/hold-bridge-claude').write_text('held')
+        with self.assertRaisesRegex(A.TransportError,'^helper-refused$'):
+            A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=cold,sender=self.no_effect)
+        self.assertEqual(self.ledger('relay-commission'),[])
+        (self.root/'inbox/logs/hold-bridge-claude').unlink()
+        A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=cold,sender=lambda r,t:None)
+        with self.assertRaisesRegex(A.TransportError,'^transport-refused$'):
+            A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=cold,sender=self.no_effect)
+        self.assertEqual(len(self.ledger('relay-commission')),1)
+    def test_claude_commission_publication_unknown_never_frees_or_sends(self):
+        text=self.ring_attempt();cold=lambda a:(_ for _ in ()).throw(A.TransportError('cold-target'))
+        real=C.append_ledger_unlocked
+        def crash(root,now,lane,event,*rest):
+            real(root,now,lane,event,*rest)
+            if event=='relay-commission':raise OSError('fixture after reservation')
+        with patch.object(C,'append_ledger_unlocked',side_effect=crash):
+            result=A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=cold,sender=self.no_effect)
+        self.assertEqual(result,{'path':'claude-bridge','reason':'unknown','fallback_count':1,'outcome':'unknown'})
+        self.assertEqual(len(self.ledger('relay-commission')),1)
+        # The surviving reservation publishes its one reserved Note-ID, idempotently.
+        [commission]=[json.loads(e['detail'])['commission'] for e in self.ledger('relay-commission')]
+        self.assertEqual(A.relay.publish_reserved(self.root,'alpha'),'published')
+        self.assertIsNone(A.relay.publish_reserved(self.root,'alpha'))
+        self.assertEqual([p.name for p in (self.root/'inbox/bridge-claude').iterdir()],[commission+'--queue.md'])
     def test_claude_kill_switch_no_session_or_key_read(self):
         (self.root/'inbox/logs/claude-socket-off').write_text('held')
         with self.assertRaisesRegex(A.TransportError,'socket-held'):
@@ -273,6 +342,7 @@ class Adapters(unittest.TestCase):
         self.assertEqual(auth,{'type':'auth','token':'SYNTHETIC_TEST_TOKEN'})
         self.assertEqual(msg['priority'],'next');self.assertEqual(msg['msgV'],1)
         self.assertIn('exact approval',msg['message']['content']);self.assertTrue(ch.closed)
+        self.assertIn('from-name="Mail transport"',msg['message']['content']);self.assertNotIn('Mailroom',msg['message']['content'])
         self.assertNotIn('from',msg)
     def test_bounds_refuse_before_any_effect(self):
         with self.assertRaises(A.TransportError):A.codex_ring(self.root,ID,'queue','x'*(A.TEXT_LIMIT+1),1,runner=lambda *a,**kw:self.fail('effect'))

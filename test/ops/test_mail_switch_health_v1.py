@@ -175,22 +175,44 @@ class Journey(unittest.TestCase):
         self.assertEqual(len(list((self.root/'inbox/oracle').iterdir())),1)
         alias=self.root/'alias';alias.symlink_to(session)
         self.assertEqual(self.health(session_files={'alpha':alias})['observations'][0]['session_size'],'unknown-invalid-owner-pointer')
-    def test_three_firsts_second_paths_aggregate_one_oracle_note_and_truthful_summary(self):
+    def test_three_failed_firsts_one_degradation_note_zero_second_paths_unknown_latency(self):
+        # Single-slot custody: a manual fetch or later urgency never frees a ring or buys
+        # a second path. Only the exact ring ack releases an ambiguous first failure.
         self.row['active_provider']='codex';self.row['generation']=2
         self.table.write_bytes(L.encode_lanes({'alpha':self.row}))
+        failed={'outcome':'returned-nonzero','path':'none','reason':'unknown','fallback_count':0,'submission':'unavailable'}
+        report=[failed]
+        self.adapter.ring=lambda *a:dict(report[0])
+        def mail(body,at,steer=False):
+            sent=M.send(self.root,'alpha','test','topic',body,now=at,steer=steer)
+            os.utime(self.root/'inbox/alpha'/sent['filename'],(at.timestamp(),at.timestamp()))
+        def dispatch(at):
+            return D.dispatch(self.root,lane='alpha',now=at,adapter_factory=lambda *a:self.adapter)['lanes'][0]
         for episode in range(3):
             at=NOW+dt.timedelta(seconds=episode*1000)
-            sent=M.send(self.root,'alpha','test','topic','body',now=at)
-            os.utime(self.root/'inbox/alpha'/sent['filename'],(at.timestamp(),at.timestamp()))
-            D.dispatch(self.root,lane='alpha',now=at,adapter_factory=lambda *a:self.adapter)
-            D.dispatch(self.root,lane='alpha',now=at+dt.timedelta(seconds=180),adapter_factory=lambda *a:self.adapter)
-            D.dispatch(self.root,lane='alpha',now=at+dt.timedelta(seconds=360),adapter_factory=lambda *a:self.adapter)
-            self.fetch()
-        D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=3000),adapter_factory=lambda *a:self.adapter)
+            mail('body',at)
+            [first]=dispatch(at)['attempts']
+            self.assertEqual(first['class'],'first');self.assertNotIn('custody',first)  # process failure: slot kept
+            self.fetch()  # manual fetch without --ring is never an ack
+            mail('urgent after manual fetch',at+dt.timedelta(seconds=90),steer=True)
+            kept=dispatch(at+dt.timedelta(seconds=120))
+            self.assertEqual((kept['attempts'],kept['reason']),([],'ring-lease-active'))
+            M.next_mail(self.root,'alpha',2,'codex',CX,io.BytesIO(),ring=first['ring'])  # the exact ack
         self.assertEqual(len(list((self.root/'inbox/oracle').iterdir())),1)
-        summary=M.status(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=3001))
-        self.assertEqual(summary['provider_summary']['codex']['first_episodes'],3)
-        self.assertEqual(summary['provider_summary']['codex']['second_path_attempts'],3)
+        # Proven refused-before-write firsts are freed custody, not degradation or a second path.
+        report[0]={**failed,'reason':'helper-unavailable'}
+        at=NOW+dt.timedelta(seconds=3000)
+        mail('refused',at)
+        [first]=dispatch(at)['attempts'];self.assertEqual(first['custody'],'not-sent')
+        self.assertEqual(dispatch(at+dt.timedelta(seconds=30))['reason'],'not-sent-retry-cooldown')
+        [retry]=dispatch(at+dt.timedelta(seconds=61))['attempts']
+        self.assertEqual((retry['class'],retry['custody']),('first','not-sent'))
+        self.assertEqual(len(list((self.root/'inbox/oracle').iterdir())),1)
+        summary=M.status(self.root,lane='alpha',now=at+dt.timedelta(seconds=62))
+        codex=summary['provider_summary']['codex']
+        self.assertEqual((codex['first_episodes'],codex['second_path_attempts']),(4,0))
+        self.assertEqual(codex['process_outcomes'],{'returned-nonzero':5})
+        self.assertIsNone(codex['degradation'])
         self.assertEqual(summary['ring_to_read_latency'],'unknown')
         self.assertTrue(all(r['read_at']=='unknown' for r in summary['notes']))
     def test_model_gap_is_explicit_and_held_or_blocked_work_never_idle_signal(self):

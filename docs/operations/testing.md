@@ -117,6 +117,10 @@ doorbell fallback notification through it.
 
 ## 1. Automated suite (no models, no network)
 
+The worker-layer Node suite uses the host scratch-directory and child-umask
+setup in [Contributing: Verification](../../CONTRIBUTING.md#verification).
+The commands below exercise the operations layer with isolated fakes.
+
 ```sh
 test/ops/run.sh                       # every test, under sh and dash
 test/ops/run.sh test/ops/t_lease.sh test/ops/t_ask.sh test/ops/t_mail.sh   # this layer only

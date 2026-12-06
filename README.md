@@ -249,6 +249,10 @@ Report vulnerabilities privately through [SECURITY.md](SECURITY.md).
 
 ## Documentation
 
+For repository checks, use the short private scratch-directory setup in
+[Contributing: Verification](CONTRIBUTING.md#verification); it keeps socket,
+Git-boundary and permission fixtures representative.
+
 Follow the path that matches what you need:
 
 - **Start here:** [Product contract](docs/PRODUCT.md) ·

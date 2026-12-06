@@ -1,10 +1,19 @@
 # Onboarding: one paste, everywhere it lands
 
 The start prompt has to work wherever it is pasted: a desktop app, a terminal
-session, an IDE agent, or a plain shell. This document is the contract behind
-that, as implemented in 0.6.0 and hardened in 0.6.1. The fresh-machine live
-acceptance pass is still outstanding; see the recorded exceptions and the
-retained release gate in
+session, an IDE agent, or a plain shell. This document is the onboarding
+contract—implemented for worker lanes in 0.6.0/0.6.1 and extended in 2.0 to
+cover the operations layer in the same first run.
+
+Installing copies both layers and optional modules, without activating
+anything on its own: an adopter can stop after worker-lane setup
+(`scripts/setup.js`), continue into the operations layer (`ops/bootstrap.sh`),
+and separately enable opt-in local modules only if needed. Public `v2.0.1`
+onboarding covers Claude Code and Codex; Antigravity onboarding and all-three
+live acceptance remain design targets ([Product contract](PRODUCT.md),
+[release boundary](../README.md#design-target-and-release-boundary)). The
+fresh-machine live acceptance pass is still outstanding; see the recorded
+exceptions and the retained release gate in
 [ROADMAP.md](../ROADMAP.md#release-gate-and-recorded-exceptions).
 
 ## Goals
@@ -223,16 +232,24 @@ actual steering fails closed on the vendor acknowledgment and transcript); and
 the Desktop's bundled CLI may not support `app-server --listen` on every
 version, so it is probed before use.
 
-## The operations layer in the same first run (2.0, in progress)
+## The operations layer in the same first run
 
 `doctor.js --operations` adds the operations layer's host checks to the
 same report: it runs `ops/install.sh --dry-run host`, which only reads (App
 Nap, power, the launchd units, the mailroom bridges, the Oracle lock), and
 lists what it finds as owner actions with provider `operations`; none of
-them blocks a lane. Without an operations profile the one action is to run
-`ops/bootstrap.sh`, the guided first run of that layer. `setup.js
---apply-host` is the consent for `ops/install.sh host --apply`; it runs on
-its own, after the same read-only check, and only when there is host work
-to do; `--dry-run` shows what it would run. The in-app steps that only a
-person can do stay owner actions. Tested with fakes and a sandbox profile
-only (2026-11-20).
+them blocks a worker lane. Without an operations profile the one action is
+to run `ops/bootstrap.sh`, the guided first run of that layer
+([First run](operations/hosts-and-ci.md#first-run),
+[Setup manual](operations/manual.md)). `setup.js --apply-host` is the
+consent for `ops/install.sh host --apply`; it runs on its own, after the
+same read-only check, and only when there is host work to do; `--dry-run`
+shows what it would run. The in-app steps that only a person can do stay
+owner actions.
+
+Optional local modules—such as conversation history
+([modules/history](../modules/history/README.md)) and local session helpers
+([file delivery](operations/file-delivery.md))—remain inactive until
+explicitly enabled and configured; neither `/start` nor `bootstrap.sh`
+activates them automatically. Tested with fakes and a sandbox profile only
+(2026-11-20); no clean-account live run yet.

@@ -10,7 +10,7 @@ def main():
     verb = args.pop(0)
     modules = {'check':'mail_check','tick':'mail_tick','health':'mail_health',
                'switch':'mail_switch','lanes':'mail_lanes','migrate':'mail_migrate',
-               'relay':'mail_relay'}  # Claude bridge commission claim/result only
+               'capability':'mail_capabilities','relay':'mail_relay'}
     try:
         import os
         if os.environ.get('AO_MAIL_VERSION') != '1' and verb not in ('migrate','lanes'):

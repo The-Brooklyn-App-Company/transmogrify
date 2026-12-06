@@ -65,10 +65,22 @@ For Claude Code changes:
 
 ## Verification
 
-Run:
+Run host tests with a short, private temporary directory outside every Git
+checkout and outside `/tmp`. Socket fixtures exercise the real Unix path limit;
+the sandbox smoke test explicitly grants `/tmp` write access, so a clone there
+would invalidate its denial probe. Permission-negative fixtures expect a child
+umask of `022`. These are test inputs, not changes to runtime permissions.
 
 ```bash
-npm test
+test_tmp_dir="$(mktemp -d /var/tmp/tmg.XXXXXX)"
+chmod 700 "$test_tmp_dir"
+(umask 022; TMPDIR="$test_tmp_dir" npm test)
+rmdir "$test_tmp_dir"  # succeeds only when fixture cleanup left it empty
+```
+
+Then run:
+
+```bash
 find scripts -name '*.js' -print0 | xargs -0 -n1 node --check
 bash -n scripts/*.sh install.sh
 git diff --check

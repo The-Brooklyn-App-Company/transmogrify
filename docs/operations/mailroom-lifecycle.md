@@ -32,7 +32,8 @@ and native tool admission.
 
 ## Pre-CAS creation and designated executor
 
-`--create-plan PATH` opts into fresh registered-role creation before any target
+Without `--create-plan`, a switch moves the role to an already-existing
+address and requests no fresh creation. `--create-plan PATH` opts into fresh registered-role creation before any target
 policy check, route CAS, keeper write, claim release, retirement or switch-in.
 The plan JSON must carry exact fields: `key`, `role`, `home`, `provider`,
 `model`, `effort`, `handoff`, `settled: true`, and bounded `custody`. The
@@ -155,8 +156,10 @@ and an unpublished switch-in note.
   both the old and the incoming tuple park. No body is printed, no receipt is
   written and no ring is acknowledged; unread mail stays. A missing, malformed
   or mismatched keeper also parks. Fetch never creates or repairs the keeper;
-  only the controller's exact recorded pair resume publishes it. Operator and
-  bridge fetch admission is unchanged and never reads the keeper.
+  only the controller's exact recorded pair resume publishes it. `mail
+  dispatch` and the Claude relay apply the same admission to the primary lane
+  and park (`primary-holder-unpaired`) without ringing or commissioning.
+  Operator and bridge fetch admission is unchanged and never reads the keeper.
 
 ## Commission custody and terminal results
 
@@ -193,9 +196,16 @@ defaults:
 
 - **No `version 5` primary lifecycle journey is natively accepted yet.** All
   coverage in this checkout is synthetic unit/fixture testing only.
-- **Claude native creation is gated:** automated-origin session creation is
-  subject to native client refusal (`BLOCKED`); do not relabel origin, proxy
-  human origin, fall back to UI/CLI or replay a refused create.
+- **Claude native creation is gated per operation by user origin:** it needs
+  the owner's own user turn or acceptance of a proposal card for that
+  operation; no standing delegation is currently established. Automated-origin
+  creation is refused (`BLOCKED`). Do not relabel origin, proxy human origin,
+  repeat archive/unarchive, hand-edit trust files, fall back to UI/CLI or
+  replay a refused create.
+- **Hooks are not authorization:** an unset or failing seam below yields
+  `BLOCKED` or a typed `unsupported` refusal; a configured seam supplies data
+  only. Codex and Antigravity grant applicability and actual native admission
+  remain instance-specific and unproved.
 - **Codex native creation and archive remain manual today:** full native
   commission execution, complete paginated enumeration and readback are not
   live-accepted.
@@ -214,3 +224,12 @@ defaults:
   The generic capability contract ([`ops/lib/mail_capabilities.py`](../../ops/lib/mail_capabilities.py))
   and this lifecycle controller represent implemented source design, not
   measured cross-app native acceptance.
+
+## Existing host integrations
+
+The portable CLI does not migrate an installation's custom approval-relay,
+retired-address parking, standby-notice or Bridge-rearm adapters. Preserve
+those host-owned interfaces during adoption; a profile is not a compatibility
+shim for missing commands. This release supplies the documented portable
+contracts and read-only seams only. Convergence of additional host adapters
+remains separate work, with its own compatibility and native acceptance proof.

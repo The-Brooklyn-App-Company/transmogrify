@@ -89,9 +89,11 @@ Overlays hold deltas only: a parameter, an added rule, or
   ([K-37](../../kit/KIT.md)). Headless or CLI queue submission is permitted
   where verified and remains distinct from native observation, fetch and
   recipient acceptance. Live restart recovery, automatic fast-path restoration
-  and universal recipient delivery remain unverified; coalesce queued handoffs,
-  preserve unknown outcomes and never replay an unknown send
-  ([mailroom](mailroom.md), [product contract](../PRODUCT.md#the-experience)).
+  and universal recipient delivery remain unverified. Unreleased canonical
+  `ops/mail` keeps one ring reservation per exact native target with explicit
+  settlement, preserves unknown outcomes and never replays an unknown send
+  ([mailroom](mailroom.md#canonical-mail-dispatch-and-claude-relay),
+  [product contract](../PRODUCT.md#the-experience)).
 - **Opt-in local modules:** local conversation history
   ([modules/history](../../modules/history/README.md)) and session helpers
   ([file delivery](file-delivery.md)) ship inactive in local source; origin

@@ -49,12 +49,48 @@ source does not change client settings, grant policy or running hooks.
   changes; installer output does not prove automatic adoption by existing
   chats.
 
-## 2.0.2 (in progress)
+- **One reservation per exact native target** (K-28, K-37): canonical
+  `ops/mail dispatch` reserves each ring in the existing ledger before any
+  adapter effect, keyed by the target's provider and native address across
+  lanes, ordinary/urgent notes, fetch epochs and restarts; urgency selects
+  steer where supported and a shorter alarm lease, without another slot. Settlement is explicit: the exact
+  `ops/mail next --ring N` fetch, a proven not-sent refusal before any write,
+  or a committed route transition (released, never consumed). Exact
+  cooperative fetch is not a provider-consumed receipt; native queue/UI
+  absence remains unproved and unknown sends are never replayed
+  ([Mailroom](docs/operations/mailroom.md#canonical-mail-dispatch-and-claude-relay)).
+- **Claude relay commissions** (K-28): warm delivery retains the
+  native socket path. The cold bridge fallback stages a `bridge-claude`
+  commission in the same ledger; the dispatcher publishes it after releasing
+  the recipient lock. The bridge claims (`ops/mail relay claim`) before its one native `SendMessage`
+  and records one result that frees nothing. No direct unreserved bridge wake.
+- **Mailroom lifecycle `version 4`/`version 5`** (K-01, K-08, K-26): operator
+  and paired primary switches with Mailroom commissions, a designated creation
+  executor whose call ends at `creation-returned`, separate owner continuation
+  that checks observed role/model/home, joint `LANES.tsv`+keeper admission
+  before primary fetch, dispatch, relay and commissions, and an exact incoming
+  task claim before pins and retirement. Four read-only profile seams
+  (`x_mail_grant_reader`, `x_mail_primary_gate`, `x_mail_primary_docs`,
+  `x_mail_keeper`) grant nothing. Unconfigured grant-reader/primary-gate hooks
+  block; documents have a bounded built-in list and keeper defaults beside
+  the configured lane table.
+  Claude creation stays per-operation user-origin gated; Antigravity primary
+  remains unsupported ([lifecycle](docs/operations/mailroom-lifecycle.md)).
+- **Native capability request/result** (K-37): `ops/mail capability
+  describe|request|result` serializes cross-app requests over file mail.
+  Actual artifact or Sites publication is unproved; the publisher full-file-read
+  contract applies, with no checksum or summary substitute
+  ([native capabilities](docs/operations/native-capabilities.md)).
+- **History and effort forwarding:** the opt-in
+  [history module](modules/history/README.md) indexes canonical mail as
+  evidence, never authority; explicit model/effort choices are forwarded
+  without substitution ([execution profiles](docs/EXECUTION-PROFILES.md)).
 
-- **Per-recipient Codex queued-handoff fence** (K-28, K-37): native queue
-  and CLI fallback share a durable slot; urgent native steer remains immediate
-  with its per-ring no-replay guard. Re-arm requires exact target input and a
-  later same-turn completion or abort. Stable snapshots and pre-effect lineage
+- **Codex doorbell watcher queued-handoff fence** (K-28, K-37): for the
+  doorbell watcher path only, native queue and CLI fallback share a durable
+  per-recipient slot and urgent native steer keeps its per-ring no-replay
+  guard (canonical `ops/mail` uses the per-target reservation above). Re-arm
+  requires exact target input and a later same-turn completion or abort. Stable snapshots and pre-effect lineage
   prevent old input clearing a new attempt. Migration adopts actual active
   queued custody, without inventing holds over settled history or adding a
   reconciliation ledger. Synthetic tests follow the native input contract;

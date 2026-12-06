@@ -279,6 +279,13 @@ test_a_home_another_repository_tracks_is_not_committed() {
   assert_has "$T/err" "is not its own repository"
   assert_no_file "$o/claimed/.git"
   outer_unchanged
+  # The rerun creates nothing (every file is kept) and is refused all the same.
+  run install.sh oracle "$o/claimed"
+  assert_rc 1
+  assert_has "$T/out" "keep    $o/claimed/AGENTS.md (exists)"
+  assert_has "$T/err" "is not its own repository"
+  assert_no_file "$o/claimed/.git"
+  outer_unchanged
 }
 
 test_sync_brings_a_second_client_up_to_date() {

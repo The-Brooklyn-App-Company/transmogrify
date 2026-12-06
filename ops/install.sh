@@ -229,13 +229,10 @@ inst_top() {
 # inst_commit DIR MESSAGE  Commit the files this run created under DIR in
 # DIR's own repository: DIR must be its work tree's root (created with git
 # init if needed, also below another repository, which is never touched).
+# The root is checked on every run, a rerun that created nothing included:
+# a home another repository tracks is refused again, never passed as done.
 inst_commit() {
   [ -z "$dry_run" ] || { inst_say "commit  $1: $2"; return 0; }
-  _any=
-  while IFS= read -r _f; do
-    case $_f in "$1"/*) _any=1; break ;; esac
-  done <"$created"
-  [ -n "$_any" ] || return 0
   _here=$(CDPATH='' cd -- "$1" && pwd -P) || { ao_warn "cannot open $1"; failures=$((failures + 1)); return 0; }
   _top=$(inst_top "$1")
   if [ "$_top" != "$_here" ]; then
@@ -248,7 +245,8 @@ inst_commit() {
     fi
     git -C "$1" init -q || { ao_warn "git init failed in $1"; failures=$((failures + 1)); return 0; }
   fi
-  # Only files of this repository, not of one nested in it.
+  # Only files of this repository, not of one nested in it; none (an
+  # unchanged rerun) means nothing to stage or commit.
   _mine=$(ao_tmp mine)
   while IFS= read -r _f; do
     case $_f in "$1"/*)

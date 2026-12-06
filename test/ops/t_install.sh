@@ -27,6 +27,37 @@ repo() { # DIR ORIGIN
     git -C "$1" remote add origin "$2"
 }
 
+# own_repo DIR  True when DIR is its own repository's root; a test writes to
+# a home's index only then, never to a repository around the sandbox.
+own_repo() {
+  [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$1" ] && return 0
+  _fail "$1 is not its own repository's root"
+  return 1
+}
+
+# outer_repo  An unrelated repository $o in the sandbox: a committed
+# sentinel under claimed/, an unstaged edit to it and a staged new file.
+outer_repo() {
+  o=$T/outer
+  mkdir -p "$o/claimed" && git -C "$o" init -q &&
+    printf 'sentinel\n' >"$o/claimed/sentinel.txt" && git -C "$o" add claimed/sentinel.txt &&
+    git -C "$o" commit -q -m sentinel &&
+    printf 'foreign edit\n' >>"$o/claimed/sentinel.txt" &&
+    printf 'staged\n' >"$o/staged.txt" && git -C "$o" add staged.txt || _fail "outer repository setup"
+  git -C "$o" for-each-ref >"$T/outer.refs"
+  git -C "$o" ls-files -s >"$T/outer.index"
+}
+
+outer_unchanged() {
+  assert_eq "$(git -C "$o" for-each-ref)" "$(cat "$T/outer.refs")" "outer refs"
+  assert_eq "$(git -C "$o" ls-files -s)" "$(cat "$T/outer.index")" "outer index"
+  assert_eq "$(git -C "$o" diff --cached --name-only)" staged.txt "outer staged"
+  assert_eq "$(git -C "$o" diff --name-only)" claimed/sentinel.txt "outer unstaged"
+  assert_eq "$(cat "$o/claimed/sentinel.txt")" "sentinel
+foreign edit" "outer sentinel bytes"
+  assert_eq "$(cat "$o/staged.txt")" staged "outer staged bytes"
+}
+
 test_dry_run_lists_everything_and_writes_nothing() {
   fresh
   run install.sh --dry-run oracle "$T/ops/oracle"
@@ -200,6 +231,7 @@ test_oracle_client_follows_the_profile_example() {
 test_commits_only_what_it_created() {
   oracle_home
   printf 'private\n' >"$T/ops/oracle/private.txt"
+  own_repo "$T/ops/oracle" || return 0
   git -C "$T/ops/oracle" add private.txt
   run install.sh operator web --embedded
   assert_rc 0
@@ -209,12 +241,53 @@ test_commits_only_what_it_created() {
   assert_eq "$(git -C "$T/ops/oracle" diff --cached --name-only)" "private.txt" "still staged"
 }
 
+test_homes_below_another_repository_get_their_own() {
+  fresh
+  outer_repo
+  n=$o/nest
+  run install.sh oracle "$n/oracle"
+  assert_rc 0
+  printf 'work_root=%s\n' "$T/src" >>"$AO_PROFILE"
+  own_repo "$n/oracle" || return 0
+  assert_eq "$(git -C "$n/oracle" log --oneline | wc -l | tr -d ' ')" 1 "oracle commits"
+  run install.sh operator web
+  assert_rc 0
+  own_repo "$n/web" || return 0
+  assert_eq "$(git -C "$n/web" log --oneline | wc -l | tr -d ' ')" 1 "operator home commits"
+  run install.sh bridge claude
+  assert_rc 0
+  own_repo "$n/mailroom-claude" || return 0
+  assert_eq "$(git -C "$n/oracle" status --porcelain | wc -l | tr -d ' ')" 0 "oracle home clean"
+  # --embedded stays in the Oracle home's repository: only what it created.
+  printf 'private\n' >"$n/oracle/private.txt"
+  git -C "$n/oracle" add private.txt
+  run install.sh operator api --embedded
+  assert_rc 0
+  assert_no_file "$n/oracle/operators/api/.git"
+  git -C "$n/oracle" show --format= --name-only HEAD >"$T/files"
+  assert_has "$T/files" "operators/api/AGENTS.md"
+  assert_lacks "$T/files" "private.txt"
+  assert_eq "$(git -C "$n/oracle" diff --cached --name-only)" "private.txt" "oracle still staged"
+  outer_unchanged
+}
+
+test_a_home_another_repository_tracks_is_not_committed() {
+  fresh
+  outer_repo
+  run install.sh oracle "$o/claimed"
+  assert_rc 1
+  assert_has "$T/err" "is not its own repository"
+  assert_no_file "$o/claimed/.git"
+  outer_unchanged
+}
+
 test_sync_brings_a_second_client_up_to_date() {
   oracle_home
   run install.sh operator web --name Web
   assert_rc 0
   w=$T/ops/web
   rm "$w/CLAUDE.md" "$w/settings/handoff.md"
+  own_repo "$w" || return 0
   git -C "$w" commit -q -am "lose pointers"
   printf 'x\tX\t%s\tpending\tclaude\n' "$T/ops/gone" >>"$T/ops/oracle/operators/REGISTRY.tsv"
   run status.sh --drift
@@ -297,6 +370,7 @@ test_sync_leaves_a_dirty_operator_conf_alone() {
   assert_has "$T/err" "operator.conf has uncommitted changes or is untracked; not touched"
   assert_lacks "$w/operator.conf" "session.codex"
   # Committed, without a final newline: the new line is not glued on.
+  own_repo "$w" || return 0
   git -C "$w" commit -q -am "local edit"
   run install.sh sync codex
   assert_rc 0

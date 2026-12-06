@@ -221,18 +221,41 @@ inst_append() {
   fi
 }
 
+# inst_top DIR  The physical root of DIR's work tree; nothing outside one.
+inst_top() {
+  _it=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) && CDPATH='' cd -- "$_it" && pwd -P
+}
+
 # inst_commit DIR MESSAGE  Commit the files this run created under DIR in
-# DIR's repository (created with git init if needed).
+# DIR's own repository: DIR must be its work tree's root (created with git
+# init if needed, also below another repository, which is never touched).
 inst_commit() {
   [ -z "$dry_run" ] || { inst_say "commit  $1: $2"; return 0; }
-  _mine=$(ao_tmp mine)
+  _any=
   while IFS= read -r _f; do
-    case $_f in "$1"/*) printf '%s\n' "$_f" >>"$_mine" ;; esac
+    case $_f in "$1"/*) _any=1; break ;; esac
   done <"$created"
-  [ -s "$_mine" ] || return 0
-  if ! git -C "$1" rev-parse --git-dir >/dev/null 2>&1; then
+  [ -n "$_any" ] || return 0
+  _here=$(CDPATH='' cd -- "$1" && pwd -P) || { ao_warn "cannot open $1"; failures=$((failures + 1)); return 0; }
+  _top=$(inst_top "$1")
+  if [ "$_top" != "$_here" ]; then
+    # Inside another repository: refuse if it already tracks files here.
+    if git -C "$1" rev-parse --git-dir >/dev/null 2>&1 &&
+      { [ -z "$_top" ] || [ -n "$(git -C "$1" ls-files -- . 2>/dev/null)" ]; }; then
+      ao_warn "$1 is not its own repository and ${_top:-the repository around it} tracks files there; nothing committed (commit it yourself)"
+      failures=$((failures + 1))
+      return 0
+    fi
     git -C "$1" init -q || { ao_warn "git init failed in $1"; failures=$((failures + 1)); return 0; }
   fi
+  # Only files of this repository, not of one nested in it.
+  _mine=$(ao_tmp mine)
+  while IFS= read -r _f; do
+    case $_f in "$1"/*)
+      [ "$(inst_top "$(dirname -- "$_f")")" != "$_here" ] || printf '%s\n' "$_f" >>"$_mine" ;;
+    esac
+  done <"$created"
+  [ -s "$_mine" ] || return 0
   # Only these paths: anything else already staged stays out of the commit.
   if git -C "$1" add --pathspec-from-file="$_mine" >/dev/null 2>&1 &&
     git -C "$1" commit -q -m "$2" --pathspec-from-file="$_mine" >/dev/null 2>&1; then

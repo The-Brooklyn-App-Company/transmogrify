@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -27,7 +28,7 @@ from history import cli, config, retrieve, schema, tomlmini  # noqa: E402
 from history.adapters import claude_code  # noqa: E402
 from history.adapters.base import Ctx  # noqa: E402
 from history.adapters.claude_code import ClaudeCode  # noqa: E402
-from history.adapters.codex import Codex  # noqa: E402
+from history.adapters.codex import Codex, mail_doorbell  # noqa: E402
 from history.adapters.antigravity import Antigravity  # noqa: E402
 from history.ingest import Ingester  # noqa: E402
 from history.rebuild import rebuild  # noqa: E402
@@ -333,6 +334,69 @@ def _user_origins(items):
             if ev.get("role") == "user" and ev.get("kind") == "text" and ev.get("block") == 0}
 
 
+BELL_CX = "11111111-1111-4111-8111-111111111111"
+BELL_PREFIX = "You have mail. Run: "
+
+
+def _bell_argv(form="public", root=True, ring=None, lane="alpha", gen="7", provider="codex", address=BELL_CX,
+               profile="/synthetic/profiles/demo", mail=None, home="/synthetic/home"):
+    """Fictional Mailroom doorbell argv in the producer's shapes (public profile / legacy)."""
+    if form == "public":
+        argv = ["env", "AO_PROFILE=" + profile, mail or "/synthetic/checkout/ops/mail"]
+        argv += ["--root", home] if root else []
+    else:
+        argv = [mail or "/synthetic/private/scripts/mail", "--root", home]
+    argv += ["next", "--lane", lane, "--gen", gen, "--provider", provider, "--address", address]
+    return argv + (["--ring", ring] if ring is not None else [])
+
+
+def _bell(*a, **kw):
+    return BELL_PREFIX + shlex.join(_bell_argv(*a, **kw))
+
+
+def _bell_negatives():
+    """Doorbell look-alikes that are not one exact canonical doorbell message."""
+    good = _bell(ring="9")
+    cmd = good[len(BELL_PREFIX):]
+    argv = _bell_argv(ring="9")
+    j = lambda v: BELL_PREFIX + shlex.join(v)
+    neg = {
+        "bare": "You have mail", "prose": "You have mail. Run the mail command when you get a chance.",
+        "empty command": BELL_PREFIX, "env only": BELL_PREFIX + "env", "suffix": good + " thanks",
+        "trailing newline": good + "\n", "leading space": " " + good, "prefix": "FYI: " + good,
+        "quoted": '"%s"' % good, "fenced": "```\n%s\n```" % good, "blockquote": "> " + good,
+        "inline code": BELL_PREFIX + "`%s`" % cmd, "lowercase": "you" + good[3:],
+        "and": good + " && echo done", "semicolon": good + "; echo done", "pipe": good + " | cat",
+        "substitution": good.replace(BELL_CX, "$(id)"), "backtick": good.replace(BELL_CX, "`id`"),
+        "variable": good.replace("/synthetic/profiles/demo", "$HOME/profile"),
+        "double space": good.replace(" next ", "  next "), "unclosed quote": good + " '",
+        "status verb": good.replace(" next ", " status "), "send verb": good.replace(" next ", " send "),
+        "unknown flag": j(argv + ["--max-bytes", "10"]),
+        "reordered": j(argv[:6] + ["--gen", "7", "--lane", "alpha"] + argv[10:]),
+        "extra env": j(argv[:1] + ["EXTRA=1"] + argv[1:]),
+        "legacy without root": j(_bell_argv("legacy")[:1] + _bell_argv("legacy")[3:]),
+        "public root without value": j(argv[:3] + ["--root"] + argv[5:]),
+        "relative mail": _bell(mail="ops/mail"), "other program": _bell(mail="/synthetic/checkout/ops/mailer"),
+        "public legacy program": _bell(mail="/synthetic/checkout/scripts/mail"),
+        "legacy public program": _bell("legacy", mail="/synthetic/checkout/ops/mail"),
+        "relative profile": _bell(profile="profiles/demo"), "empty profile": _bell(profile=""),
+        "unnormalized root": _bell(home="/synthetic/../home"),
+        "ring without value": j(argv[:-1]), "oversized": _bell(home="/synthetic/" + "h" * 9000),
+    }
+    for g in ("0", "07", "-1", "x", "", "2147483648", "99999999999"):
+        neg["gen " + g] = _bell(gen=g)
+        neg["ring " + g] = _bell(ring=g)
+    for p in ("gemini", "Codex", ""):
+        neg["provider " + p] = _bell(provider=p)
+    for p, a in (("codex", "not-a-uuid"), ("codex", "local_" + BELL_CX), ("claude", BELL_CX),
+                 ("antigravity", "pending"), ("antigravity", "a b"), ("antigravity", "$(id)"),
+                 ("antigravity", "-flag"), ("codex", "")):
+        neg["address %s %r" % (p, a)] = _bell(provider=p, address=a)
+    for k in ("doorbell", "-x", "a/b", ""):
+        neg["lane %r" % k] = _bell(lane=k)
+    return neg
+
+
 class TestClaudeOriginTable(unittest.TestCase):
     """Claude origin from the record's own fields, under the fixture schema. A human label
     survives only without contradiction; contradiction gives unknown, never human."""
@@ -628,6 +692,94 @@ class TestCodexOriginSequence(unittest.TestCase):
                 whole, _ = self.resumed_everywhere(b.recs)
                 self.assertEqual(_user_origins(whole), {"creation-only input": "unknown"})
                 self.assertTrue(all(e["origin"] != "human" for e in self.evs(whole)))
+
+    def test_mail_doorbell_recognizes_only_exact_canonical_forms(self):
+        positives = [
+            _bell(), _bell(ring="9"), _bell(root=False, ring="9"), _bell("legacy"),
+            _bell("legacy", ring="2147483647"), _bell(lane="bridge-codex", gen="12"),
+            _bell(provider="claude", address="local_" + BELL_CX),
+            _bell(provider="antigravity", address="fictional-agy-session"),
+            _bell(profile="/synthetic/Profile Ünïcode/demo", mail="/synthetic/check out/ops/mail",
+                  home="/synthetic/hôme dir", ring="3"),
+            _bell("legacy", mail="/synthetic/prívate dir/scripts/mail", home="/synthetic/hôme dir"),
+        ]
+        self.assertIn("'/synthetic/check out/ops/mail'", positives[-2])
+        for text in positives:
+            with self.subTest(positive=text):
+                self.assertIs(mail_doorbell(text), True)
+        for name, text in _bell_negatives().items():
+            with self.subTest(negative=name):
+                self.assertIs(mail_doorbell(text), False)
+        for value in (None, 7, b"You have mail. Run: env"):
+            self.assertIs(mail_doorbell(value), False)
+
+    def test_mail_doorbell_is_per_message_agent_evidence_only(self):
+        # Exact doorbells are machine transport inside agent-created, remote, composer and
+        # queue turns; ordinary inputs around them, including approvals, stay unknown and the
+        # doorbell lends nothing to its turn or thread. Nothing becomes human.
+        pub, legacy, noroot = _bell(ring="9"), _bell("legacy", ring="4"), _bell(root=False, ring="10")
+        claude = _bell(provider="claude", address="local_" + BELL_CX)
+        quoted = "please run this: " + pub
+        b = make.CodexRecs("0c000000-0000-7000-8000-0000000000cb")
+        b.meta(thread_source="agent_created_thread")
+        b.started("kickoff-turn", trigger="queue", iap="/synthetic/coordinator")
+        b.user("kickoff ledger task from coordinator", turn="kickoff-turn")
+        b.done("kickoff-turn")
+        b.started("remote-turn", trigger="remote_ios")
+        b.context("remote-turn")
+        approval = "yes, approved: go ahead and merge the ledger branch"
+        self.attributed_user(b, approval, "remote-turn", sources=0)["metadata"].pop("mcp_attribution", None)
+        b.rec("response_item", {"type": "function_call", "namespace": "codex_app", "name": "send_message_to_thread",
+                                "arguments": "{\"thread_id\":\"synthetic-peer\",\"message\":\"ping\"}",
+                                "call_id": "call-send-1"})
+        b.rec("response_item", {"type": "function_call_output", "name": "codex_app.send_message_to_thread",
+                                "call_id": "call-send-1", "output": "{\"ok\":true}"})
+        self.attributed_user(b, pub, "remote-turn", sources=0)["metadata"].pop("mcp_attribution", None)
+        b.user('"%s"' % pub, turn="remote-turn")
+        b.done("remote-turn")
+        b.started("composer-turn", trigger="composer")
+        b.user(legacy, turn="composer-turn")
+        b.assistant("checking mail")
+        b.user(noroot, turn="composer-turn")          # delivered mid-turn, as a steer would be
+        b.user("ordinary composer note", turn="composer-turn")
+        b.done("composer-turn")
+        b.started("queue-turn", trigger="queue")
+        b.user(claude, turn="queue-turn")
+        self.attributed_user(b, "bare queued item", "queue-turn", sources=0)
+        b.user(pub, turn="queue-turn")["payload"]["content"].append({"type": "input_text", "text": "and this"})
+        b.done("queue-turn")
+        b.started("exec-turn", trigger="exec")
+        b.user(quoted, turn="exec-turn")              # independent machine evidence: the trigger
+        b.done("exec-turn")
+        whole, _ = self.resumed_everywhere(b.recs)
+        self.assertEqual(self.user_turns(whole), [
+            ("kickoff ledger task from coordinator", "agent", "kickoff-turn"),
+            (approval, "unknown", "remote-turn"),
+            (pub, "agent", "remote-turn"),
+            ('"%s"' % pub, "unknown", "remote-turn"),
+            (legacy, "agent", "composer-turn"),
+            (noroot, "agent", "composer-turn"),
+            ("ordinary composer note", "unknown", "composer-turn"),
+            (claude, "agent", "queue-turn"),
+            ("bare queued item", "unknown", "queue-turn"),
+            (pub, "unknown", "queue-turn"),
+            (quoted, "agent", "exec-turn"),
+        ])
+        tools = [(e["call_id"], e["origin"], e["turn"]) for e in self.evs(whole) if e.get("kind") == "tool_result"]
+        self.assertEqual(tools, [("call-send-1", "agent", "remote-turn")])
+        self.assertTrue(all(e["origin"] != "human" for e in self.evs(whole)))
+
+    def test_mail_doorbell_lookalikes_stay_unknown(self):
+        negatives = [t for t in _bell_negatives().values() if t.strip()]
+        for trigger, tsrc in (("remote_ios", "agent_created_thread"), ("composer", "user"), ("queue", "user")):
+            with self.subTest(trigger=trigger):
+                b = make.CodexRecs("0c000000-0000-7000-8000-0000000000cc")
+                b.meta(thread_source=tsrc)
+                b.started("t1", trigger=trigger)
+                for text in negatives:
+                    b.user(text, turn="t1")
+                items, _ = self.parse(b.recs)
+                self.assertEqual(_user_origins(items), {t: "unknown" for t in negatives})
 
     def test_mcp_does_not_remove_independent_machine_precedence(self):
         cases = [("injected", "<system-reminder>synthetic</system-reminder>"),
@@ -962,6 +1114,44 @@ class TestOriginEndToEnd(Base):
         self.assertIn("1 agent-origin match(es) hidden", out)
         self.assertNotIn("== human", out)
         dest = os.path.join(self.tmp, "rebuilt-agent-created.db")
+        self.assertEqual(rebuild(self.cfg(), dest)["errors"], 0)
+        rc, out = self.hist("compare", self.cfg().db_path, dest)
+        self.assertEqual(rc, 0, out)
+        res = json.loads(out)
+        self.assertEqual(res["only_a"] + res["only_b"] + res["attr_diff"], 0, out)
+
+    def test_mail_doorbell_ingest_said_and_rebuild(self):
+        tid = "0c000000-0000-7000-8000-0000000000a3"
+        bell = _bell(lane="harbourlane", ring="9")
+        mention = "harbourlane note, quoted: " + _bell(lane="harbourlane")
+        approval = "harbour approval: yes go ahead"
+        b = make.CodexRecs(tid)
+        b.meta(thread_source="agent_created_thread")
+        b.started("remote-turn", trigger="remote_ios")
+        b.user(approval, turn="remote-turn")
+        b.write(self.codex)
+        self.assertEqual(self.ingest()["errors"], 0)
+        split = len(b.recs)
+        b.user(bell, turn="remote-turn")
+        b.user(mention, turn="remote-turn")
+        b.done("remote-turn")
+        b.write(self.codex, recs=b.recs[split:], mode="a")
+        self.assertEqual(self.ingest()["errors"], 0)
+        self.assertEqual(self.ev("s.sid=? AND e.origin='human'", (tid,)), [])
+        self.assertEqual(self.origins(tid), {approval: "unknown", bell: "agent", mention: "unknown"})
+        rc, out = self.hist("said", "harbour approval", "--who", "human", "--client", "codex")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("unknown origin (not proven human): 1", out)
+        self.assertNotIn("== human", out)
+        rc, out = self.hist("said", "harbourlane", "--who", "human", "--client", "codex")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 agent-origin match(es) hidden", out)
+        self.assertIn("unknown origin (not proven human): 1", out)
+        self.assertNotIn("== human", out)
+        rc, out = self.hist("said", "harbourlane", "--who", "human", "--client", "codex", "--json")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([(h["origin"], h["role"]) for h in json.loads(out)["hits"]], [("unknown", "user")])
+        dest = os.path.join(self.tmp, "rebuilt-doorbell.db")
         self.assertEqual(rebuild(self.cfg(), dest)["errors"], 0)
         rc, out = self.hist("compare", self.cfg().db_path, dest)
         self.assertEqual(rc, 0, out)

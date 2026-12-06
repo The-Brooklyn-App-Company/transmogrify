@@ -11,16 +11,19 @@ Usage:
                                          [--dry-run]
 
 Commands:
-  check       Verify configured canonical skills are symlinked in their roots,
-              external bundles exist and match across roots (with version drift
-              warnings against a local checkout when configured), and no
-              unignored stray entries sit in configured roots.
-  install     Create missing symlinks for configured canonical skills. Replace a
-              real directory only when it is byte-identical to its canonical
-              copy and --backup-dir is configured outside all configured roots
-              (the copy is moved there, never deleted). Leave divergent folders,
-              files, and foreign or broken links untouched and report them.
-              Never copies or upgrades external bundles.
+  check       Verify configured canonical skills are symlinked in their roots
+              (or already seated in place at their canonical path), external
+              bundles exist and match across roots (with version drift warnings
+              against a local checkout when configured), and no unignored stray
+              entries sit in configured roots.
+  install     Create missing symlinks for configured canonical skills, leaving
+              a canonical directory that already sits at its own root path
+              untouched in place. Replace a separate real directory only when
+              it is byte-identical to its canonical copy and --backup-dir is
+              configured outside all configured roots (the copy is moved there,
+              never deleted). Leave divergent folders, files, and foreign or
+              broken links untouched and report them. Never copies or upgrades
+              external bundles.
   inventory   List every entry in configured roots and every canonical skill
               with its content hash.
 
@@ -71,6 +74,21 @@ def is_within(child, parent):
     try:
         return os.path.commonpath([str(child), str(parent)]) == str(parent)
     except ValueError:
+        return False
+
+
+def destination_location(dest):
+    return canonical_path(dest.parent) / dest.name
+
+
+def is_same_canonical_dir(source_real, dest):
+    if dest.is_symlink() or not dest.is_dir():
+        return False
+    if destination_location(dest) == source_real:
+        return True
+    try:
+        return os.path.samefile(source_real, dest)
+    except OSError:
         return False
 
 
@@ -314,20 +332,34 @@ def check(roots, rows, provider=None):
                 expected[(Path(roots[rid]['pattern']), row['name'])] = row
     for row in rows:
         if row['kind'] == 'skill':
+            selected_roots = [rid for rid in row['roots'] if rid in wanted]
+            if not selected_roots:
+                continue
             source = Path(row['path'])
-            if source.is_symlink() or not source.is_dir() or not (source / 'SKILL.md').is_file():
+            try:
+                bad_source = source.is_symlink() or not source.is_dir() or not (source / 'SKILL.md').is_file()
+            except OSError as exc:
+                fails.append(f'{row["name"]}: cannot read canonical copy ({source}): {exc}')
+                continue
+            if bad_source:
                 fails.append(f'{row["name"]}: canonical copy missing or itself a link: {source}')
                 continue
-            for rid in row['roots']:
-                if rid not in wanted:
-                    continue
+            source_real = canonical_path(source)
+            for rid in selected_roots:
                 dest = Path(roots[rid]['pattern']) / row['name']
                 try:
                     kind, target, _digest = describe(dest)
                 except OSError as exc:
                     fails.append(f'{row["name"]}: cannot read {rid} ({dest}): {exc}')
                     continue
-                if kind == 'link' and os.path.realpath(dest) == os.path.realpath(source):
+                if kind == 'real' and is_same_canonical_dir(source_real, dest):
+                    ok += 1
+                    continue
+                dest_loc = destination_location(dest)
+                if is_within(dest_loc, source_real) or is_within(source_real, dest_loc):
+                    fails.append(f'{row["name"]}: {rid} ({dest}) overlaps canonical source {source_real}')
+                    continue
+                if kind == 'link' and os.path.realpath(dest) == str(source_real):
                     ok += 1
                 elif kind == 'missing':
                     fails.append(f'{row["name"]}: not installed in {rid} ({dest})')
@@ -348,10 +380,11 @@ def check(roots, rows, provider=None):
                 else:
                     fails.append(f'{row["name"]}: {rid} holds a divergent {kind} copy; remove or merge into {source} first')
         elif row['kind'] == 'external':
+            selected_roots = [rid for rid in row['roots'] if rid in wanted]
+            if not selected_roots:
+                continue
             copies = {}
-            for rid in row['roots']:
-                if rid not in wanted:
-                    continue
+            for rid in selected_roots:
                 dest = Path(roots[rid]['pattern']) / row['name']
                 if not dest.is_dir():
                     fails.append(f'{row["name"]}: installer copy missing in {rid} ({dest})')
@@ -421,19 +454,36 @@ def install(roots, rows, provider=None, backup_root=None, dry_run=False):
     for row in rows:
         if row['kind'] != 'skill':
             continue
+        selected_roots = [
+            rid for rid in row['roots']
+            if not provider or provider in roots[rid]['providers']
+        ]
+        if not selected_roots:
+            continue
         raw_source = Path(row['path'])
-        if raw_source.is_symlink() or not raw_source.is_dir() or not (raw_source / 'SKILL.md').is_file():
+        try:
+            bad_source = raw_source.is_symlink() or not raw_source.is_dir() or not (raw_source / 'SKILL.md').is_file()
+        except OSError as exc:
+            refused.append(f'{row["name"]}: cannot read canonical copy ({raw_source}): {exc}')
+            continue
+        if bad_source:
             refused.append(f'{row["name"]}: canonical copy missing or itself a link: {raw_source}')
             continue
-        source = Path(os.path.realpath(raw_source))
-        for rid in row['roots']:
-            if provider and provider not in roots[rid]['providers']:
-                continue
+        source = canonical_path(raw_source)
+        for rid in selected_roots:
             dest = Path(roots[rid]['pattern']) / row['name']
             try:
                 kind, target, _digest = describe(dest)
             except OSError as exc:
                 refused.append(f'{row["name"]}: cannot read {dest}: {exc}')
+                continue
+            if kind == 'real' and is_same_canonical_dir(source, dest):
+                continue
+            dest_loc = destination_location(dest)
+            if is_within(dest_loc, source) or is_within(source, dest_loc):
+                refused.append(
+                    f'{row["name"]}: destination {dest} overlaps canonical source {source}; leave untouched'
+                )
                 continue
             if kind == 'link' and os.path.realpath(dest) == str(source):
                 continue
@@ -517,7 +567,13 @@ def inventory(roots, rows, provider=None):
         if provider and not (set(row['roots']) & wanted):
             continue
         source = Path(row['path'])
-        if not source.is_dir() or source.is_symlink():
+        try:
+            missing_source = not source.is_dir() or source.is_symlink()
+        except OSError as exc:
+            lines.append(f'canonical\t{row["name"]}\t{source}\tUNREADABLE')
+            errors.append(f'cannot read canonical {row["name"]} ({source}): {exc}')
+            continue
+        if missing_source:
             lines.append(f'canonical\t{row["name"]}\t{source}\tMISSING')
             continue
         try:

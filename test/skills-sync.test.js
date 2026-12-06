@@ -451,6 +451,190 @@ test('provider filtering scopes install, check, and inventory to one provider', 
   assert.doesNotMatch(claudeInv.stdout, /codex-only/);
 });
 
+test('destination resolving to canonical source stays real content without backup or self-link', (t) => {
+  const base = makeTempDir(t);
+  const home = path.join(base, 'home');
+  const backupDir = path.join(base, 'backups');
+  fs.mkdirSync(home, { recursive: true });
+
+  const catalog = path.join(base, 'catalog');
+  const gamma = createSkill(catalog, 'gamma', 'Canonical gamma body.\n', {
+    'notes/keep.txt': 'Preserved canonical note.\n',
+  });
+  const originalSkillMd = fs.readFileSync(path.join(gamma, 'SKILL.md'), 'utf8');
+
+  // Direct lexical equality: root ./catalog and canonical ./catalog/gamma
+  const directManifest = writeManifest(path.join(base, 'direct.tsv'), [
+    'root\tcatalog-root\t./catalog\tclaude\towner\tCatalog root',
+    'skill\tgamma\t./catalog/gamma\tcatalog-root\towner\tCanonical in place',
+  ]);
+
+  const dryDirect = runSync(
+    ['--manifest', directManifest, 'install', '--dry-run', '--backup-dir', backupDir],
+    { home },
+  );
+  assert.equal(dryDirect.code, 0);
+  assert.match(dryDirect.stdout, /skills: nothing to install/);
+  assert.doesNotMatch(dryDirect.stdout, /would move|would link/);
+  assert.equal(fs.existsSync(backupDir), false);
+
+  const directInstall = runSync(
+    ['--manifest', directManifest, 'install', '--backup-dir', backupDir],
+    { home },
+  );
+  assert.equal(directInstall.code, 0);
+  assert.match(directInstall.stdout, /skills: nothing to install/);
+  assert.match(directInstall.stdout, /skills: 1 installs verified for all providers; 0 drift, 0 warnings/);
+  assert.equal(fs.lstatSync(gamma).isSymbolicLink(), false);
+  assert.equal(fs.lstatSync(gamma).isDirectory(), true);
+  assert.equal(fs.readFileSync(path.join(gamma, 'SKILL.md'), 'utf8'), originalSkillMd);
+  assert.equal(fs.readFileSync(path.join(gamma, 'notes', 'keep.txt'), 'utf8'), 'Preserved canonical note.\n');
+  assert.equal(fs.existsSync(backupDir), false);
+
+  const directCheck = runSync(['--manifest', directManifest, 'check'], { home });
+  assert.equal(directCheck.code, 0);
+  assert.match(directCheck.stdout, /skills: 1 installs verified for all providers; 0 drift, 0 warnings/);
+
+  // Symlinked parent root resolving to the same canonical directory, alongside a normal symlink root
+  const catalogAlias = path.join(base, 'catalog-alias');
+  fs.symlinkSync(catalog, catalogAlias);
+  const aliasManifest = writeManifest(path.join(base, 'alias.tsv'), [
+    'root\talias-root\t./catalog-alias\tclaude\towner\tSymlinked parent root',
+    'root\tcodex-skills\t~/.agents/skills\tcodex\towner\tSeparate symlink root',
+    'skill\tgamma\t./catalog/gamma\talias-root,codex-skills\towner\tCanonical via symlinked root',
+  ]);
+
+  const aliasInstall = runSync(
+    ['--manifest', aliasManifest, 'install', '--backup-dir', backupDir],
+    { home },
+  );
+  assert.equal(aliasInstall.code, 0);
+  assert.match(aliasInstall.stdout, /skills: 2 installs verified for all providers; 0 drift, 0 warnings/);
+  assert.doesNotMatch(aliasInstall.stdout, /move identical copy/);
+  assert.equal(fs.lstatSync(gamma).isSymbolicLink(), false);
+  assert.equal(fs.lstatSync(gamma).isDirectory(), true);
+  assert.equal(fs.lstatSync(catalogAlias).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(path.join(gamma, 'SKILL.md'), 'utf8'), originalSkillMd);
+  assert.equal(fs.existsSync(backupDir), false);
+  const codexLink = path.join(home, '.agents', 'skills', 'gamma');
+  assert.equal(fs.lstatSync(codexLink).isSymbolicLink(), true);
+  assert.equal(fs.realpathSync(codexLink), fs.realpathSync(gamma));
+
+  // Idempotent rerun through symlinked parent root
+  const aliasRerun = runSync(
+    ['--manifest', aliasManifest, 'install', '--backup-dir', backupDir],
+    { home },
+  );
+  assert.equal(aliasRerun.code, 0);
+  assert.match(aliasRerun.stdout, /skills: nothing to install/);
+  assert.match(aliasRerun.stdout, /skills: 2 installs verified for all providers; 0 drift, 0 warnings/);
+  assert.equal(fs.existsSync(backupDir), false);
+
+  // Reversed direction: canonical path traverses symlinked parent, root is real directory
+  const reversedManifest = writeManifest(path.join(base, 'reversed.tsv'), [
+    'root\tcatalog-root\t./catalog\tclaude\towner\tReal catalog root',
+    'skill\tgamma\t./catalog-alias/gamma\tcatalog-root\towner\tSource via symlinked parent',
+  ]);
+  const reversedInstall = runSync(
+    ['--manifest', reversedManifest, 'install', '--backup-dir', backupDir],
+    { home },
+  );
+  assert.equal(reversedInstall.code, 0);
+  assert.match(reversedInstall.stdout, /skills: nothing to install/);
+  assert.equal(fs.lstatSync(gamma).isSymbolicLink(), false);
+  assert.equal(fs.existsSync(backupDir), false);
+
+  // Nested destination strictly inside canonical source is refused without creating a symlink loop
+  const nestedManifest = writeManifest(path.join(base, 'nested.tsv'), [
+    'root\tinside-skill\t./catalog/gamma\tclaude\towner\tRoot inside skill',
+    'skill\tgamma\t./catalog/gamma\tinside-skill\towner\tNested destination',
+  ]);
+  const nestedInstall = runSync(['--manifest', nestedManifest, 'install'], { home });
+  assert.equal(nestedInstall.code, 1);
+  assert.match(nestedInstall.stdout, /REFUSED gamma: destination .* overlaps canonical source/);
+  assert.equal(fs.existsSync(path.join(gamma, 'gamma')), false);
+});
+
+test('provider filtering skips excluded providers missing or unreadable canonical sources', (t) => {
+  const base = makeTempDir(t);
+  const home = path.join(base, 'home');
+  fs.mkdirSync(home, { recursive: true });
+
+  const alpha = createSkill(path.join(base, 'skills'), 'alpha', 'Claude skill.\n');
+  const lockedDir = path.join(base, 'locked');
+  createSkill(lockedDir, 'locked-skill', 'Unreadable excluded skill.\n');
+  fs.chmodSync(lockedDir, 0o000);
+
+  try {
+    const manifestPath = writeManifest(path.join(base, 'MANIFEST.tsv'), [
+      'root\tclaude-skills\t~/.claude/skills\tclaude\towner\tClaude root',
+      'root\tagents-skills\t~/.agents/skills\tcodex\towner\tCodex root',
+      'skill\talpha\t./skills/alpha\tclaude-skills\towner\tClaude skill',
+      'skill\tmissing-codex\t./skills/does-not-exist\tagents-skills\towner\tMissing Codex-only skill',
+      'skill\tlocked-skill\t./locked/locked-skill\tagents-skills\towner\tUnreadable Codex-only skill',
+    ]);
+
+    // Dry-run for claude succeeds without touching excluded-provider sources or roots
+    const claudeDry = runSync(['--manifest', manifestPath, 'install', '--provider', 'claude', '--dry-run'], { home });
+    assert.equal(claudeDry.code, 0);
+    assert.match(claudeDry.stdout, /would link .*\.claude\/skills\/alpha -> /);
+    assert.doesNotMatch(claudeDry.stdout, /missing-codex|locked-skill|REFUSED/);
+    assert.equal(fs.existsSync(path.join(home, '.claude')), false);
+    assert.equal(fs.existsSync(path.join(home, '.agents')), false);
+
+    // Install for claude links alpha, skips excluded missing/unreadable codex sources, and passes check
+    const claudeInstall = runSync(['--manifest', manifestPath, 'install', '--provider', 'claude'], { home });
+    assert.equal(claudeInstall.code, 0);
+    assert.match(claudeInstall.stdout, /skills: 1 installs verified for claude; 0 drift, 0 warnings/);
+    assert.doesNotMatch(claudeInstall.stdout, /missing-codex|locked-skill|REFUSED/);
+    assert.equal(fs.lstatSync(path.join(home, '.claude', 'skills', 'alpha')).isSymbolicLink(), true);
+    assert.equal(fs.realpathSync(path.join(home, '.claude', 'skills', 'alpha')), fs.realpathSync(alpha));
+    assert.equal(fs.existsSync(path.join(home, '.agents')), false);
+
+    // Check and inventory for claude agree with install
+    const claudeCheck = runSync(['--manifest', manifestPath, 'check', '--provider', 'claude'], { home });
+    assert.equal(claudeCheck.code, 0);
+    assert.match(claudeCheck.stdout, /skills: 1 installs verified for claude; 0 drift, 0 warnings/);
+
+    const claudeInv = runSync(['--manifest', manifestPath, 'inventory', '--provider', 'claude'], { home });
+    assert.equal(claudeInv.code, 0);
+    assert.match(claudeInv.stdout, /^claude-skills\t/m);
+    assert.match(claudeInv.stdout, /^canonical\talpha\t/m);
+    assert.doesNotMatch(claudeInv.stdout, /agents-skills|missing-codex|locked-skill/);
+
+    // Selecting codex (or all providers) still fails cleanly on the missing/unreadable codex canonical sources
+    const codexCheck = runSync(['--manifest', manifestPath, 'check', '--provider', 'codex'], { home });
+    assert.equal(codexCheck.code, 1);
+    assert.match(codexCheck.stdout, /FAIL missing-codex: canonical copy missing/);
+    assert.match(codexCheck.stdout, /FAIL locked-skill: cannot read canonical copy/);
+
+    const codexInstall = runSync(['--manifest', manifestPath, 'install', '--provider', 'codex'], { home });
+    assert.equal(codexInstall.code, 1);
+    assert.match(codexInstall.stdout, /REFUSED missing-codex: canonical copy missing/);
+    assert.match(codexInstall.stdout, /REFUSED locked-skill: cannot read canonical copy/);
+    assert.equal(fs.existsSync(path.join(home, '.agents')), false);
+
+    const codexInv = runSync(['--manifest', manifestPath, 'inventory', '--provider', 'codex'], { home });
+    assert.equal(codexInv.code, 1);
+    assert.match(codexInv.stdout, /^canonical\tmissing-codex\t.*\tMISSING$/m);
+    assert.match(codexInv.stdout, /^canonical\tlocked-skill\t.*\tUNREADABLE$/m);
+    assert.match(codexInv.stderr, /ERROR cannot read canonical locked-skill/);
+
+    // Whole-manifest syntax/reference validation remains intact even when filtering by provider
+    const badRefManifest = writeManifest(path.join(base, 'bad-ref.tsv'), [
+      'root\tclaude-skills\t~/.claude/skills\tclaude\towner\tClaude root',
+      'root\tagents-skills\t~/.agents/skills\tcodex\towner\tCodex root',
+      'skill\talpha\t./skills/alpha\tclaude-skills\towner\tClaude skill',
+      'skill\tbroken-ref\t./skills/does-not-exist\tunknown-root\towner\tInvalid root ref',
+    ]);
+    const badRefCheck = runSync(['--manifest', badRefManifest, 'check', '--provider', 'claude'], { home });
+    assert.equal(badRefCheck.code, 2);
+    assert.match(badRefCheck.stderr, /unknown root/);
+  } finally {
+    fs.chmodSync(lockedDir, 0o700);
+  }
+});
+
 test('shipped ops/templates/skills/MANIFEST.tsv parses and works end to end in an isolated fixture', (t) => {
   const base = makeTempDir(t);
   const home = path.join(base, 'home');

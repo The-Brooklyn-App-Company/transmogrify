@@ -1,6 +1,6 @@
 #!/bin/sh
 # mail - one profile-driven interface for three-provider file mail (schema v1).
-# Usage: mail send|next|steer|approve|status|hold|dispatch|check|maintain|tick|health|lanes|migrate|switch ...
+# Usage: mail send|next|steer|approve|status|hold|dispatch|check|maintain|tick|health|lanes|migrate|switch|capability ...
 # See docs/operations/mailroom-v1.md. Profile required; no provider probe on --help.
 set -eu
 AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)

@@ -17,6 +17,7 @@ import mail_cli as M
 import mail_dispatch as D
 import mail_lanes as L
 import mail_maintenance as K
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_mail_reliability_v1 as fixture
 NOW=fixture.NOW
 

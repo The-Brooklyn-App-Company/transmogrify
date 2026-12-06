@@ -735,6 +735,36 @@ test_only_the_original_note_name_sets_steer() {
   case $(rings codex) in *--queue.md) ;; *) _fail "the key made it steer: $(rings codex)" ;; esac
 }
 
+test_canonical_notes_ring_by_their_own_mode_never_by_the_key() {
+  mr_setup
+  printf 'urgent-steer\tUrgent Op\t%s\tthread-urgent\tcodex\n' "$T/proj/beta" >>"$T/home/operators/REGISTRY.tsv"
+  # A canonical note (archived as urgent-steer/<id>--queue.md) and a plain
+  # legacy note: the key folder never makes the ring urgent.
+  printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" urgent-steer "Synthetic topic" --from example-watch >"$T/cn" ||
+    _fail "inbox-put --from failed"
+  note urgent-steer plain.md "y"
+  run relay.sh
+  assert_rc 0
+  cn=$(cat "$T/cn")
+  assert_file "$T/home/inbox/sent/urgent-steer/${cn##*/}"
+  case $(rings codex) in thread-urgent--urgent-steer-*--queue.md) ;; *) _fail "the key made a canonical note steer: $(rings codex)" ;; esac
+  # An explicit steer name still steers, beside a canonical note.
+  rm -f "$MR/codex"/*.md
+  printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" urgent-steer "Synthetic topic" --from example-watch >/dev/null
+  note urgent-steer 003-steer-now.md "z"
+  later 2
+  run relay.sh
+  assert_rc 0
+  case $(rings codex) in thread-urgent--urgent-steer-*--steer.md) ;; *) _fail "an explicit steer name lost: $(rings codex)" ;; esac
+  # A canonical entry steers only by its own --steer mode suffix.
+  rm -f "$MR/codex"/*.md
+  printf 'urgent-steer/20261117T120000Z-0123456789abcdef0123456789abcdef--steer.md\n' >"$T/home/inbox/urgent-steer/.relay-pending"
+  later 4
+  run relay.sh
+  assert_rc 0
+  case $(rings codex) in thread-urgent--urgent-steer-*--steer.md) ;; *) _fail "a canonical steer mode lost: $(rings codex)" ;; esac
+}
+
 test_metrics_report_tier_share_and_percentiles() {
   mr_setup
   mkdir -p "$MR/codex/delivered" "$T/state"

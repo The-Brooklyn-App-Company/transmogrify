@@ -116,6 +116,59 @@ test_switch_refusals_cold_handoff_and_same_family() {
   assert_has "$T/out" "PASS  ack          token quoted in"
 }
 
+# switch_to_ack_step  Open a same-family switch of alpha with a cold
+# handoff and every in-app step marked, so only the ack is left; sets tok.
+switch_to_ack_step() {
+  run switch.sh switch alpha --to claude --session sid-new
+  assert_rc 0
+  run switch.sh mark alpha handoff --cold "session lost in a restart"
+  for s in labels pins-claude models; do run switch.sh mark alpha "$s" --evidence "gap: test"; done
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "WAIT  ack"
+  tok=$(st token)
+  [ -n "$tok" ] || _fail "no switch token"
+}
+
+test_ack_quoted_in_a_canonical_note_the_relay_archived() {
+  switch_to_ack_step
+  # The token quoted to another key, or a canonical note to the Oracle
+  # without it, is no ack, even once archived.
+  printf 'got it %s\n' "$tok" | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha "Switch reply" --from example-watch >/dev/null
+  printf 'no token here\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" oracle "Unrelated" --from example-watch >/dev/null
+  FAKE_MODE=sent run relay.sh
+  assert_rc 0
+  assert_count "$T/home/inbox/sent/oracle" 1
+  assert_count "$T/home/inbox/sent/alpha" 1
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "WAIT  ack"
+  # The reply, published canonically and archived under sent/oracle/.
+  printf 'got it %s\n' "$tok" | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" oracle "Switch reply" --from example-watch >"$T/cn"
+  cn=$(cat "$T/cn")
+  FAKE_MODE=sent run relay.sh --key oracle
+  assert_rc 0
+  assert_no_file "$cn"
+  assert_file "$T/home/inbox/sent/oracle/${cn##*/}"
+  run switch.sh verify alpha
+  assert_rc 0
+  assert_has "$T/out" "PASS  ack          token quoted in ${cn##*/}"
+}
+
+test_ack_quoted_in_a_legacy_note_archived_flat_still_counts() {
+  switch_to_ack_step
+  printf 'got it %s\n' "$tok" | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" oracle ack-note >/dev/null
+  FAKE_MODE=sent run relay.sh --key oracle
+  assert_rc 0
+  assert_count "$T/home/inbox/oracle" 0
+  assert_no_file "$T/home/inbox/sent/oracle"
+  run switch.sh verify alpha
+  assert_rc 0
+  assert_has "$T/out" "PASS  ack          token quoted in "
+  assert_has "$T/out" "-oracle-"
+  assert_has "$T/out" "-ack-note.md"
+}
+
 test_side_check_holds_and_the_oracle_lock() {
   run switch.sh side alpha
   assert_rc 0

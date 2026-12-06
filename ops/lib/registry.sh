@@ -337,6 +337,58 @@ ao_inbox_put() {
   fi
 }
 
+# ao_note_meta_ok VALUE  True for one line of note metadata: not blank (in
+# ASCII or Unicode whitespace: U+0020, U+00A0, U+1680, U+2000-U+200A,
+# U+2028-U+2029, U+202F, U+205F, U+3000; C0/C1 whitespace is rejected below),
+# no leading or trailing ASCII space, and no control characters (C0, DEL, or
+# C1 in UTF-8), so it can never add a line or a field to a note's envelope.
+ao_note_meta_ok() {
+  case $1 in '' | ' '* | *' ') return 1 ;; esac
+  [ "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')" = "$1" ] || return 1
+  ! printf '%s\n' "$1" | LC_ALL=C grep -Eq -e "$(printf '\302[\200-\237]|^( |\302\240|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200)+$')"
+}
+
+# ao_inbox_put_canonical KEY TOPIC SOURCE  Publish stdin as a canonical note
+# in KEY's inbox, named <note id>--queue.md, where the note id is
+# <UTC stamp>-<hex> (stamp YYYYMMDDTHHMMSSZ, hex 32 lowercase from ao_hex).
+# The file is this envelope, then the body's exact bytes:
+#   # TOPIC
+#
+#   From: SOURCE
+#   Written: <the same clock reading as the stamp, RFC 3339 UTC>
+#   Note-ID: <note id, the whole <UTC stamp>-<hex>, as in the name>
+#
+# SOURCE is the writer's attribution claim, never an approval. Callers check
+# TOPIC and SOURCE (ao_note_meta_ok) and KEY before reading the body. The
+# note is written to a hidden temp file and hard-linked to its exact name:
+# never a numbered suffix, never an overwrite. Publication is not delivery.
+# Prints the path written.
+ao_inbox_put_canonical() {
+  ao_is_name "$1" || ao_die "$AO_E_USAGE" "invalid inbox key '$1'"
+  _ao_id=$(ao_hex 16)
+  case $_ao_id in *[!0-9a-f]* | '') _ao_id= ;; esac
+  [ "${#_ao_id}" -eq 32 ] || ao_die "$AO_E_FAIL" "cannot read random bytes for a note id"
+  _ao_fmt='+%Y%m%dT%H%M%SZ %Y-%m-%dT%H:%M:%SZ'
+  if date -u -d "@$AO_T_EPOCH" +%s >/dev/null 2>&1; then
+    _ao_utc=$(date -u -d "@$AO_T_EPOCH" "$_ao_fmt")
+  else
+    _ao_utc=$(date -u -r "$AO_T_EPOCH" "$_ao_fmt")
+  fi || ao_die "$AO_E_FAIL" "cannot format the clock"
+  # One identity, <stamp>-<hex>, names the file and fills Note-ID.
+  _ao_nid=${_ao_utc% *}-$_ao_id
+  _ao_dir=$AO_INBOX/$1
+  _ao_dest=$_ao_dir/$_ao_nid--queue.md
+  mkdir -p "$_ao_dir" || ao_die "$AO_E_FAIL" "cannot create $_ao_dir"
+  _ao_tmp=$(mktemp "$_ao_dir/.tmp.XXXXXX") || ao_die "$AO_E_FAIL" "cannot write in $_ao_dir"
+  if ! { printf '# %s\n\nFrom: %s\nWritten: %s\nNote-ID: %s\n\n' "$2" "$3" "${_ao_utc#* }" "$_ao_nid" && cat; } >"$_ao_tmp" ||
+    ! ln "$_ao_tmp" "$_ao_dest" 2>/dev/null; then
+    rm -f "$_ao_tmp"
+    ao_die "$AO_E_FAIL" "cannot publish a note in $_ao_dir"
+  fi
+  rm -f "$_ao_tmp" || ao_warn "cannot remove $_ao_tmp"
+  printf '%s\n' "$_ao_dest"
+}
+
 # ao_note_oracle SLUG TEXT...  One-paragraph note to the Oracle's inbox.
 # Returns non-zero (with the reason on stderr) instead of exiting, so a
 # scheduled run can count the failure and carry on.

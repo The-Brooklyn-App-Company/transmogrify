@@ -5,7 +5,10 @@
 #
 # For every registry row whose inbox (<inbox_dir>/<key>/*.md) has new
 # notes, the notes are moved to <sent_dir> as <stamp>-<key>-<name>.md
-# (never overwriting; names reduced to [A-Za-z0-9._-]) and the row's session
+# (never overwriting; names reduced to [A-Za-z0-9._-]); a canonical note
+# (inbox-put.sh --from) keeps its name and bytes as <sent_dir>/<key>/<name>,
+# listed as <key>/<name>, and a different file already archived under that
+# note id stops it, claimed, with nothing overwritten. The row's session
 # gets one short, fixed-shape message: the automated label, how many notes,
 # where they now are and their file names, and a relay id. Note text is
 # never put in the message, so the delivering model never sees it; the
@@ -88,7 +91,16 @@ relay_claim() {
 # leaves the claimed copy for the next run (at worst archived twice), so a
 # note is never lost unannounced.
 relay_archive() {
-  _n=$(printf '%s\n' "${1##*/}" | sed 's/^[0-9][0-9]*\.[0-9][0-9]*\.//')
+  _n=${1##*/}
+  # shellcheck disable=SC2254 # RELAY_CANONICAL is a pattern on purpose
+  case $_n in $RELAY_CANONICAL)
+    # The note id is the whole <stamp>-<hex>, as inbox-put.sh writes it.
+    if relay_canonical_envelope "$1" "${_n%--queue.md}"; then
+      relay_archive_canonical "$1" "$_n"
+      return 0
+    fi ;;
+  esac
+  _n=$(printf '%s\n' "$_n" | sed 's/^[0-9][0-9]*\.[0-9][0-9]*\.//')
   _slug=$(ao_slug "${_n%.md}")
   _base=$AO_SENT/$AO_T_STAMP-$OP_KEY-${_slug:-note}
   if ! _dest=$(_ao_link_noclobber "$1" "$_base" .md); then
@@ -104,6 +116,68 @@ relay_archive() {
     rm -f "$_stage"
   fi
   printf '%s\n' "${_dest##*/}" >>"$pending" || ao_die "$AO_E_FAIL" "cannot write $pending"
+  rm -f "$1" || ao_warn "cannot remove claimed copy $1"
+  [ "${1%/*}" = "$claimdir" ] || rmdir "${1%/*}" 2>/dev/null
+}
+
+# A canonical note's name (inbox-put.sh --from): <id>--queue.md, the note id
+# being <UTC stamp>-<32 lowercase hex>.
+_d='[0-9]' _x='[0-9a-f]'
+_x8=$_x$_x$_x$_x$_x$_x$_x$_x
+RELAY_CANONICAL=$_d$_d$_d$_d$_d$_d$_d$_d'T'$_d$_d$_d$_d$_d$_d'Z-'$_x8$_x8$_x8$_x8'--queue.md'
+
+# relay_canonical_envelope FILE ID  True when FILE starts with the canonical
+# envelope for note ID (heading, From, Written, Note-ID: ID, blank line),
+# ID being the whole <stamp>-<hex> of the file's name. A file
+# that only looks canonical by name is archived the legacy way.
+relay_canonical_envelope() {
+  awk -v id="$2" '
+    NR == 1 && !/^# ./ { exit 1 }
+    (NR == 2 || NR == 6) && $0 != "" { exit 1 }
+    NR == 3 && !/^From: ./ { exit 1 }
+    NR == 4 && !/^Written: ./ { exit 1 }
+    NR == 5 && $0 != "Note-ID: " id { exit 1 }
+    NR == 6 { exit 0 }
+    END { if (NR < 6) exit 1 }' "$1"
+}
+
+# relay_archive_canonical CLAIMED NAME  Archive a canonical note under its
+# own name and exact bytes in <sent_dir>/KEY/, record KEY/NAME in the same
+# pending list (once), then drop the claimed copy. The name is never
+# suffixed and an archived file never replaced: a file already there with
+# the same bytes (a run that stopped after linking) is reused; a different
+# file under the same note id is a conflict, and both stay where they are.
+relay_archive_canonical() {
+  _adir=$AO_SENT/$OP_KEY _dest=$AO_SENT/$OP_KEY/$2
+  if [ "$_adir" = "$AO_INBOX/$OP_KEY" ] || ! mkdir -p "$_adir"; then
+    ao_log "$log" "to=$OP_KEY FAILED: cannot archive $2 in $_adir; left claimed"
+    failures=$((failures + 1))
+    return 0
+  fi
+  _taken=
+  if [ -e "$_dest" ] || [ -L "$_dest" ]; then
+    _taken=1
+  elif ! ln "$1" "$_dest" 2>/dev/null; then
+    # An archive on another filesystem: copy beside it, then link that.
+    _stage=$(mktemp "$_adir/.tmp.XXXXXX") || _stage=
+    if [ -z "$_stage" ] || ! cp "$1" "$_stage" || ! ln "$_stage" "$_dest" 2>/dev/null; then
+      [ -z "$_stage" ] || rm -f "$_stage"
+      ao_log "$log" "to=$OP_KEY FAILED: cannot archive $2 in $_adir; left claimed"
+      failures=$((failures + 1))
+      return 0
+    fi
+    rm -f "$_stage"
+  fi
+  if [ -n "$_taken" ] && ! cmp -s "$1" "$_dest"; then
+    ao_log "$log" "to=$OP_KEY FAILED: $OP_KEY/$2 is already archived with different content; both kept, nothing overwritten; left claimed at $1 for a person to resolve"
+    failures=$((failures + 1))
+    return 0
+  fi
+  _ao_crash relay-archived
+  if ! grep -qxF -- "$OP_KEY/$2" "$pending" 2>/dev/null; then
+    printf '%s\n' "$OP_KEY/$2" >>"$pending" || ao_die "$AO_E_FAIL" "cannot write $pending"
+  fi
+  _ao_crash relay-pending
   rm -f "$1" || ao_warn "cannot remove claimed copy $1"
   [ "${1%/*}" = "$claimdir" ] || rmdir "${1%/*}" 2>/dev/null
 }

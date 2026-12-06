@@ -350,9 +350,11 @@ EOF
 }
 
 # sw_reply SINCE TOKEN  Print a note to the Oracle placed since SINCE that
-# quotes TOKEN (inbox or the relay's archive).
+# quotes TOKEN (inbox or the relay's archive: flat <stamp>-KEY-<name>.md, or
+# a canonical note kept under its own name in <sent_dir>/KEY/).
 sw_reply() {
-  for _f in "$AO_INBOX/$AO_ORACLE_KEY"/*.md "$AO_SENT"/*-"$AO_ORACLE_KEY"-*.md; do
+  for _f in "$AO_INBOX/$AO_ORACLE_KEY"/*.md "$AO_SENT"/*-"$AO_ORACLE_KEY"-*.md \
+    "$AO_SENT/$AO_ORACLE_KEY"/*--queue.md; do
     [ -f "$_f" ] || continue
     [ "$(ao_mtime "$_f")" -ge "$1" ] || continue
     grep -qF -- "$2" "$_f" && { printf '%s\n' "$_f"; return 0; }

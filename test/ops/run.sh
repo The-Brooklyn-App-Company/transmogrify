@@ -26,6 +26,10 @@ done
 . "$here/../../ops/lib/core.sh"
 ao_python
 if [ -n "$AO_PYTHON" ]; then
+  # Isolate each canonical-mail test file: module fakes must not leak between suites.
+  for mail_test in "$here"/test_mail_*_v1.py; do
+    "$AO_PYTHON" -I -B "$mail_test" || status=1
+  done
   for history_test in test_history.py test_coverage.py test_query_revision.py; do
     ( unset CONTINUITY_CONFIG; cd "$here/../../modules/history" && "$AO_PYTHON" -I -B "tests/$history_test" ) || status=1
   done

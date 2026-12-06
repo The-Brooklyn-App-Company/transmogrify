@@ -27,6 +27,10 @@ and exit codes.
 | `inbox-put.sh` | Atomic note into an inbox, for hooks and adapters |
 | `jobs.sh` | Validate explicit schedule snapshots and plan safe owning-side job cutovers; no scheduler apply |
 | `skills-sync.py` | Manifest-driven skill `inventory`, symlink `install` (outside-catalog backup for byte-identical copies), and drift `check` (`--help`) |
+| `for-owner` | Stage accessible local files inside an explicit configured session root (`--help`; [file delivery](../docs/operations/file-delivery.md)) |
+| `for-owner-guard` | Fail-open Claude Code `PreToolUse` (`SendUserFile`) / `Stop` guard for the objective file-root invariant only; never approves or grants authority (`--help`) |
+| `clock-stamp.sh` | Print the observed actual system clock in configured `owner_tz` (default `UTC`) and UTC in plain, `--codex`, or `--agy` hook payload shapes (`--help`) |
+| `journal-add` | Safely append a system-timestamped entry to an existing configured regular journal file with bounded UTF-8 input (`--help`) |
 | `worktree.sh` | Create a scoped repo-local worktree after verified macOS churn exclusions; see `--help` |
 | `pr-watch.sh` | Deterministic change-only PR snapshots into the owning inbox; see `--help` |
 | `check.sh` | Links, duplicate rule text, skill shape, home layout, privacy scan, host settings (App Nap, launchd priority) |
@@ -36,7 +40,7 @@ and exit codes.
 | `doorbell-claude.sh`, `doorbell-codex.sh` | **Experimental.** "You have mail", never the mail; a mailroom ring when the mailroom is on |
 | `ask.sh` | **Experimental.** Asks and the approvals ledger, bound to the lease |
 | `units/` | launchd (macOS) and systemd (Linux, untested) templates for the tick and the relay unit |
-| `lib/` | Shared code: `core.sh`, `registry.sh`, `vendor.sh`, `mailroom.sh`, `guide.sh` (the guided scripts), one `vendor-<client>.sh` per harness |
+| `lib/` | Shared code: `core.sh`, `registry.sh`, `vendor.sh`, `mailroom.sh`, `guide.sh` (the guided scripts), `session-helpers.py` (local-session utilities), one `vendor-<client>.sh` per harness |
 
 ## Quickstart
 
@@ -426,3 +430,35 @@ cross-root consistency, and checkout version warnings only; `./install.sh` owns
 installing and upgrading the package, never this tool. This slice does not
 query native client catalogs, establish client adoption, or add native provider
 support.
+
+## Session helpers
+
+Optional local-session utilities backed by `ops/lib/session-helpers.py` and the
+existing profile parser in `ops/lib/core.sh` (no hooks, settings, grants, or
+schedules are activated automatically; see
+[file delivery and session helpers](../docs/operations/file-delivery.md)):
+
+- Optional profile keys: `x_session_root` (explicit local session root
+  directory, required before `for-owner` writes unless `--root` is passed),
+  `x_delivery_dir` (staging folder inside `x_session_root`, default
+  `for-owner`), `x_journal_path` (existing regular user-owned journal file,
+  required before `journal-add` writes unless `--file` is passed), and
+  `owner_tz` (IANA timezone, default `UTC`). The configured root is a local
+  path setting, not an authenticated native session root.
+- `for-owner` copies accessible regular files into
+  `<delivery_dir>/<YYYY-MM-DD>/<basename>` (`0700`/`0600`) via an atomic temp
+  file and no-clobber link, preserves originals, reuses identical regular
+  copies, and refuses conflicting collisions, symlinks, foreign paths, and
+  secrets-looking names. No network, upload, or send occurs.
+- `for-owner-guard` checks only the objective file-root invariant on documented
+  Claude Code `PreToolUse` (`SendUserFile`) and `Stop` hook payloads, fails
+  open on errors or unknown payloads, and never approves operations or grants
+  authority. Codex and Antigravity native file-tool boundaries remain
+  unverified (gap).
+- `clock-stamp.sh` reads the actual system clock in `owner_tz` and UTC and
+  emits generic text in plain, `--codex`, or `--agy` hook shapes with no
+  recovery calls or caller-identity claims.
+- `journal-add` stamps actual system time, bounds UTF-8 heading (240 bytes) and
+  stdin body (65536 bytes), refuses leading flags including `--help` as
+  headings (`--help` exits `0` with no effect), and appends only to an existing
+  regular user-owned file under `flock` with `O_APPEND | O_NOFOLLOW`.

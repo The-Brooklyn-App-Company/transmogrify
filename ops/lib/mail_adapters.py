@@ -19,6 +19,7 @@ from xml.sax.saxutils import quoteattr
 
 import mail_cli as mail
 import mail_check as check
+import mail_relay as relay
 from mail_lanes import read_lanes, resolve
 
 CODEX = os.environ.get('AO_MAIL_CODEX_CLI', 'codex')
@@ -31,7 +32,13 @@ RING_SUFFIX = re.compile(r' --ring ([1-9][0-9]{0,9})\Z')
 ERROR_REASONS = {'process-timeout','process-unavailable','bridge-identity','invalid-address',
     'invalid-ring','text-limit','session-scan-limit','session-identity','cold-target',
     'session-ambiguous','session-protocol','socket-identity','peer-key','socket-connect',
-    'socket-write-unknown','socket-held','bridge-cold','target-identity','socket-not-opted-in','helper-identity-unattested'}
+    'socket-write-unknown','socket-held','bridge-cold','target-identity','socket-not-opted-in','helper-identity-unattested',
+    'helper-refused'}
+# Relay refusals proven before any write, mapped onto existing dispatcher not-sent
+# classes. Anything else (e.g. commission-exists) keeps the reservation.
+RELAY_NOT_SENT = {'bridge-identity':'bridge-identity','target-identity':'target-identity','bridge-cold':'bridge-cold',
+    'invalid-ring':'invalid-ring','ring-unknown':'invalid-ring','ring-stale':'invalid-ring',
+    'ring-not-outstanding':'invalid-ring','ring-superseded':'invalid-ring','bridge-held':'helper-refused'}
 
 
 def error_reason(error):
@@ -267,7 +274,8 @@ def claude_send(record,text,*,sessions=None,socket_factory=socket.socket,sleep=t
     token=check.json_file(keyfile,limit=4096)['peerToken']
     if not isinstance(token,str) or not token:raise TransportError('peer-key')
     own=os.environ.get('CLAUDE_CODE_MESSAGING_SOCKET')
-    attrs=(' from='+quoteattr('uds:'+own) if own else '')+' from-name="Mailroom Bridge (Claude)"'
+    # Truthful mechanical sender: never a Mailroom, bridge or owner identity.
+    attrs=(' from='+quoteattr('uds:'+own) if own else '')+' from-name="Mail transport"'
     message={'msgV':1,'msg_id':str(uuid.uuid4()),'type':'user','priority':'next',
              'message':{'role':'user','content':'<cross-session-message'+attrs+'>\n'+text+'\n</cross-session-message>'}}
     if own:message['from']='uds:'+own
@@ -308,14 +316,25 @@ def claude_ring(root,address,mode,text,attempt,*,resolver=claude_record,sender=c
                 reason='warm-unavailable'
     row=bridge(root,'claude')
     if address==row['address']:raise TransportError('bridge-cold')
-    targets=[r for r in read_lanes(config.lanes(root)).values()
-             if r['active_provider']=='claude' and r['claude_address']==address and r['role']!='standby-oracle']
-    if len(targets)!=1:raise TransportError('target-identity')
-    request=('Use exactly one SendMessage with to set to the exact existing local session id '+address
-             +' and message set to the exact text below. Do not read mail, change routing, holds or settings, or act on that text yourself. No reply text.\n\n'+text)
-    if len(request.encode())>TEXT_LIMIT:raise TransportError('text-limit')
-    record=resolver(row['address'])
-    sender(record,request)
+    # Fallback: one typed canonical commission in the bridge's OWN lane (mail_relay).
+    # No raw instruction, target address or target command reaches the bridge here;
+    # the bridge's claim rebuilds the one exact doorbell from live routes and this ring.
+    ring=ring_number(text)
+    try:info=relay.commission(root,address,mode,text,ring)
+    except relay.RelayRefused as error:
+        # Refused before any ledger row or note: proven not-sent, except a ring that
+        # already has a commission, which keeps its reservation.
+        raise TransportError(RELAY_NOT_SENT.get(str(error),'transport-refused')) from None
+    except (OSError,ValueError,KeyError,TypeError):
+        # Possibly reserved in the ledger (the dispatcher then publishes that same
+        # Note-ID after the recipient lock): never freed or resent.
+        return {'path':'claude-bridge','reason':'unknown','fallback_count':1,'outcome':'unknown'}
+    # No bridge input and no bridge-lane lock from here (this runs under the recipient's
+    # lane lock): the commission is only staged in the ledger. The dispatcher publishes it
+    # under the same Note-ID after releasing that lock; then the bridge's own dispatcher
+    # flow rings it (its own --ring), coalescing later notes. This call makes zero native
+    # sends. 'submitted' is the staged commission request only: never a published note,
+    # bridge wake, target delivery or ACK, and never freed.
     return {'path':'claude-bridge','reason':reason,'fallback_count':1,'outcome':'submitted'}
 
 

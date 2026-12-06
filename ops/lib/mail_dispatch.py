@@ -13,7 +13,7 @@ import tempfile
 
 import mail_cli as mail
 import mail_check as check
-from mail_lanes import read_lanes, resolve
+from mail_lanes import read_lanes, resolve, fetch_admitted
 
 # Ring custody: at most ONE reserved input per exact native target, across lanes,
 # fetch epochs and urgency. The lease only times the existing not-consuming alarm;
@@ -445,10 +445,23 @@ def transition_report(root, route, released):
 def dispatch_lane(root, lane, adapter_factory, now):
     alarm = []
     result = _dispatch_lane_locked(root, lane, adapter_factory, now, alarm)
+    if result.get('parked'):
+        return result
     if alarm:
         # notify takes the Oracle inbox lock: publish only after the lane lock is released,
         # or dispatching the Oracle lane itself would wait on its own lock forever.
         result['oracle_note'] = consumption_alarm(root, now, lane, *alarm)
+    # Same seam for the Claude relay: a commission reserved under this lane's lock is
+    # published to the bridge lane only now, with no lane lock held (never nested
+    # cross-lane locks), also completing one interrupted before publication. Unknown
+    # keeps the reservation; it never replays a native effect or dispatches the bridge.
+    from mail_relay import publish_reserved
+    try:
+        published = publish_reserved(root, lane)
+    except (OSError, ValueError, TypeError, KeyError):
+        published = 'unknown'
+    if published:
+        result['relay_commission'] = published
     return result
 
 
@@ -456,6 +469,12 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm):
     with mail.lane_lock(root, lane) as directory:
         lanes = read_lanes(config.lanes(root))
         route = resolve(lanes, lane)
+        # A primary parked in the paired-publication gap must not acquire an
+        # input it cannot acknowledge; use the same admission as canonical fetch.
+        if route['role'] == 'oracle' and not fetch_admitted(
+                root, lanes, lane, route['generation'], route['provider'], route['address']):
+            return {'lane': lane, 'unread': None, 'attempts': [], 'parked': True,
+                    'reason': 'primary-holder-unpaired'}
         receipts = receipt_ids(root, lane)
         # Custody is per exact native target across every ledger lane; observations stay per lane.
         everything = bounded_events(root)

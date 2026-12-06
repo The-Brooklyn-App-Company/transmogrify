@@ -47,6 +47,8 @@ class Repair(unittest.TestCase):
         oracle={**alpha,'key':'oracle','name':'Oracle','home':str(self.root),'role':'oracle','active_provider':'claude','claude_address':OC,'codex_address':'','antigravity_address':''}
         bridge={**alpha,'key':'bridge-codex','name':'Bridge','role':'bridge','claude_address':'','codex_address':'33333333-3333-4333-8333-333333333333','antigravity_address':''}
         self.rows={'alpha':alpha,'oracle':oracle,'bridge-codex':bridge};self.write()
+        # Faithful fictional keeper preimage: primary fetch needs LANES+keeper joint match.
+        (self.root/'operators/ORACLE-LOCK').write_bytes(L.encode_keeper(dict(holder='claude',session=OC,since=NOW.isoformat(),note='Synthetic settled holder')))
     def write(self):(self.root/'operators/LANES.tsv').write_bytes(L.encode_lanes(self.rows))
     def send(self,body='body',**kwargs):
         clock=kwargs.pop('now',NOW)

@@ -17,7 +17,7 @@ import re
 import stat
 import sys
 import tempfile
-from mail_check import KEY, RESERVED
+from mail_check import KEY, RESERVED, instant
 
 FIELDS = ('key', 'name', 'home', 'role', 'active_provider', 'claude_address',
           'codex_address', 'antigravity_address', 'generation')
@@ -94,23 +94,23 @@ def validate_rows(rows):
     return lanes
 
 
-def read_bytes(path):
+def read_bytes(path, limit=MAX_TABLE):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_TABLE:
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
             raise ValueError('lane metadata is not a bounded regular file')
         chunks, total = [], 0
         while True:
             chunk = stream.read(16 * 1024)
             if not chunk: break
             total += len(chunk)
-            if total > MAX_TABLE: raise ValueError('lane metadata exceeds size bound')
+            if total > limit: raise ValueError('lane metadata exceeds size bound')
             chunks.append(chunk)
         data = b''.join(chunks)
         after = os.fstat(stream.fileno())
         signature = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-        if len(data) > MAX_TABLE or signature(before) != signature(after):
+        if len(data) > limit or signature(before) != signature(after):
             raise ValueError('lane metadata changed during read')
         return data
 
@@ -159,6 +159,83 @@ def validate_caller(lanes, key, generation, provider, address):
     return (row['role'] != 'standby-oracle' and provider in PROVIDERS
             and row['generation'] == generation and row['active_provider'] == provider
             and row[provider + '_address'] == address)
+
+
+KEEPER_FIELDS = ('holder', 'session', 'since', 'note')
+KEEPER_MAX = 4096
+
+
+def parse_keeper(raw):
+    """The existing four-line configured Oracle keeper (ORACLE-LOCK) format."""
+    if len(raw) > KEEPER_MAX:
+        raise ValueError('Oracle keeper exceeds bound')
+    lines = raw.decode('utf-8').splitlines()
+    if len(lines) != len(KEEPER_FIELDS) or not raw.endswith(b'\n'):
+        raise ValueError('invalid Oracle keeper')
+    keeper = {}
+    for name, line in zip(KEEPER_FIELDS, lines):
+        key, sep, value = line.partition('=')
+        if key != name or not sep or not value or not clean(value):
+            raise ValueError('invalid Oracle keeper')
+        keeper[key] = value
+    if keeper['holder'] not in PROVIDERS:
+        raise ValueError('invalid Oracle keeper provider')
+    address = keeper['session']
+    if (any(c.isspace() for c in address) or address.lower() in PLACEHOLDERS
+            or (keeper['holder'] == 'codex' and not re.fullmatch(UUID, address))
+            or (keeper['holder'] == 'claude' and not re.fullmatch('local_' + UUID, address))):
+        raise ValueError('invalid Oracle keeper address')
+    instant(keeper['since'])
+    return keeper
+
+
+def encode_keeper(keeper):
+    if not isinstance(keeper, dict) or set(keeper) != set(KEEPER_FIELDS):
+        raise ValueError('invalid Oracle keeper fields')
+    raw = ''.join(k + '=' + keeper[k] + '\n' for k in KEEPER_FIELDS).encode('utf-8')
+    parse_keeper(raw)
+    return raw
+
+
+def read_keeper(root):
+    """Existing keeper at the configured path; never a routing projection or approval."""
+    raw = read_bytes(config.keeper(root), KEEPER_MAX)
+    return parse_keeper(raw), digest(raw)
+
+
+def keeper_matches(root, route):
+    """Joint role/route/keeper check, NOT caller or native authentication.
+
+    Shared by the switch controller and canonical fetch admission so both use
+    one predicate. Non-Oracle roles never read the keeper; missing, malformed or
+    mismatched keeper fails closed for the primary role.
+    """
+    if route['role'] == 'standby-oracle':
+        return False
+    if route['role'] != 'oracle':
+        return True
+    try:
+        keeper, _ = read_keeper(root)
+        return keeper['holder'] == route['provider'] and keeper['session'] == route['address']
+    except (OSError, ValueError, UnicodeError):
+        return False
+
+
+def fetch_admitted(root, lanes, key, generation, provider, address):
+    """Canonical fetch admission: exact LANES routing claim, plus, for the primary
+    role only, the configured Oracle key and an exact keeper provider/address match.
+
+    Metadata consistency only; never caller authentication, approval or native
+    authority. Ordinary operator/bridge admission is exactly validate_caller.
+    """
+    if not validate_caller(lanes, key, generation, provider, address):
+        return False
+    row = lanes[key]
+    if row['role'] != 'oracle':
+        return True
+    if key != config.oracle_key():
+        return False
+    return keeper_matches(root, resolve(lanes, key))
 
 
 @contextmanager

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Bundled frontend only; physical links and the shared no-installer Python chooser.
+set -eu
+_hist=$0
+_hops=0
+while [ -L "$_hist" ]; do
+  _hops=$((_hops + 1))
+  [ "$_hops" -le 20 ] || { echo "history backend unavailable: link loop" >&2; exit 4; }
+  _parent=$(CDPATH='' cd -- "$(dirname -- "$_hist")" && pwd -P)
+  _link=$(readlink "$_hist")
+  case $_link in /*) _hist=$_link ;; *) _hist=$_parent/$_link ;; esac
+done
+_module=$(CDPATH='' cd -- "$(dirname -- "$_hist")/.." && pwd -P)
+AO_SCRIPTS=$(CDPATH='' cd -- "$_module/../../ops" && pwd -P)
+# shellcheck source=../../../ops/lib/core.sh
+. "$AO_SCRIPTS/lib/core.sh"
+ao_python
+[ -n "$AO_PYTHON" ] || { echo "history backend unavailable: supported Python 3 required" >&2; exit 4; }
+ao_cleanup
+exec "$AO_PYTHON" -I -B -c 'import sys;sys.path.insert(0,sys.argv.pop(1));from history.cli import main;raise SystemExit(main())' "$_module" "$@"

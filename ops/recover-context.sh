@@ -84,27 +84,8 @@ rc_operator() { # KEY NAME HOME
   echo "Then: your inbox, your open pull requests and tasks, and the next step toward your mandate's finish line."
 }
 
-# Never invoke macOS's /usr/bin/python3 shim: without selected developer tools
-# it can open an installer. xcode-select -p only reads the selected path.
-rc_python() {
-  RC_PYTHON=
-  _uname=$(command -v uname 2>/dev/null) || _uname=
-  if [ -z "$_uname" ]; then
-    if [ -x /usr/bin/uname ]; then _uname=/usr/bin/uname
-    elif [ -x /bin/uname ]; then _uname=/bin/uname
-    else return 0; fi
-  fi
-  _os=$("$_uname" -s 2>/dev/null) || return 0
-  case $_os in
-    Darwin)
-      _dev=$(xcode-select -p 2>/dev/null) || return 0
-      case $_dev in /*) [ ! -x "$_dev/usr/bin/python3" ] || RC_PYTHON=$_dev/usr/bin/python3 ;; esac
-      ;;
-    Linux)
-      [ ! -x /usr/bin/python3 ] || RC_PYTHON=/usr/bin/python3
-      ;;
-  esac
-}
+# Shared chooser never invokes the macOS installer shim.
+rc_python() { ao_python; RC_PYTHON=$AO_PYTHON; }
 
 # No UTF-8 truncation without Python: emit the complete mandatory line or
 # nothing. This is a read-first pointer, explicitly not a ready state preview.

@@ -10,6 +10,7 @@
 #        install.sh [--dry-run] sync CLIENT
 #        install.sh [--dry-run] skills --target DIR
 #        install.sh [--dry-run] timers [--launchd | --systemd]
+#        install.sh [--dry-run] history [--target DIR]
 #        install.sh [--dry-run] bridge claude|codex [--home DIR] [--name NAME]
 #        install.sh [--dry-run] host [--apply]
 #        install.sh [--dry-run] precommit [--denylist FILE] [--require-denylist | --no-denylist] [REPO]
@@ -52,6 +53,8 @@
 #           existing entry that is not this kit's link is reported, never
 #           replaced. The exact former return-to-desk link to this kit
 #           is removed, leaving that name available for a host skill.
+# history   Opt in to a hist frontend link (default ~/.local/bin); never
+#           creates history config/data, ingests, loads jobs or changes backups.
 # timers    Needs the profile. Renders the tick unit and the relay unit
 #           (the mailroom's trigger: every inbox folder watched, plus a run
 #           every minute) for this machine (launchd on macOS, systemd user
@@ -1016,6 +1019,34 @@ inst_unit() {
   fi
 }
 
+# Reuse the skills-link installer contract: exact link is idempotent; conflicts stay.
+inst_history() {
+  _ih_dir=$HOME/.local/bin
+  if [ "$#" -gt 0 ]; then
+    [ "$#" -eq 2 ] && [ "$1" = --target ] || ao_die "$AO_E_USAGE" "usage: install.sh history [--target DIR]"
+    _ih_dir=$(inst_abs "$2")
+  fi
+  inst_outside_kit "$_ih_dir" "history frontend"
+  _ih_source=$(inst_physical "$KIT")/modules/history/bin/hist
+  _ih_before=$failures
+  [ -x "$_ih_source" ] || ao_die "$AO_E_USAGE" "bundled history module is unavailable"
+  inst_dir "$_ih_dir"
+  _ih_dest=$_ih_dir/hist
+  if [ -L "$_ih_dest" ] && [ "$(readlink "$_ih_dest")" = "$_ih_source" ]; then
+    printf 'keep    %s (already linked)\n' "$_ih_dest"
+  elif inst_exists "$_ih_dest"; then
+    ao_warn "$_ih_dest exists and is not this kit's link; left alone"
+    failures=$((failures + 1))
+  else
+    inst_say "link    $_ih_dest -> $_ih_source"
+    [ -n "$dry_run" ] || ln -s "$_ih_source" "$_ih_dest" || { ao_warn "cannot link $_ih_dest"; failures=$((failures + 1)); }
+  fi
+  if [ "$failures" -eq "$_ih_before" ] && [ -z "$dry_run" ]; then
+    printf '\nHistory frontend is linked; backend stays inactive until invoked. Configure roots before ingest.\n'
+    case :$PATH: in *:"$_ih_dir":*) ;; *) printf 'hint: add %s to PATH to invoke hist by name.\n' "$_ih_dir" ;; esac
+  fi
+}
+
 # ---------------------------------------------------------------- main
 
 main() {
@@ -1030,6 +1061,7 @@ main() {
     operator) inst_operator "$@" ;;
     sync) inst_sync "$@" ;;
     skills) inst_skills "$@" ;;
+    history) inst_history "$@" ;;
     timers) inst_timers "$@" ;;
     host) inst_host "$@" ;;
     bridge) inst_bridge "$@" ;;

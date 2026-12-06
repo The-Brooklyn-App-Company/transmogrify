@@ -3,7 +3,8 @@
 The kit's moving parts: a scheduled **tick**, an inbox **relay**, safe
 model **runners**, a weekly **cross-review**, a **status** view,
 deterministic **checks** and an **installer**. Plain POSIX sh run by the OS
-scheduler: no daemon, no database, no listener. Every script prints its own
+scheduler. The core scripts need no database or listener; the optional history
+module uses a local SQLite index. Every script prints its own
 help with `--help`; that header is the reference for its usage, environment
 and exit codes.
 
@@ -19,6 +20,7 @@ and exit codes.
 | `relay.sh` | Move new inbox notes to the archive and route a pointer, never the note text: a ring for the app's bridge, or a direct delivery |
 | `mailroom.sh` | **Experimental.** The [mailroom](../docs/operations/mailroom.md): `cycle` (relay unit), `supervise` (timed tiers, unknown-send reconciliation, thread recovery, re-arms, fingerprint and canaries, degradation alarms, tier 4), `wait` and `file` (Claude bridge), `arm-codex` (Codex bridge), `status`, `metrics` (tier shares, p50/p90) |
 | `mailroom-wait.py`, `mailroom-codex-watcher.cjs` | **Experimental.** The tier-1 watchers: kqueue for Claude (opt-in model-free socket send to warm sessions); the Codex app's own tool server for Codex (native send; queue on the target's turn-complete event) |
+| `hist` | Optional local history frontend; code ships inactive. Explicitly install/configure it before indexing selected Claude Code, Codex, Antigravity or canonical mail sources ([history module](../modules/history/README.md)) |
 | `recover-context.sh` | SessionStart hook on either client: a recovery digest capped at 8 KB, with the operator's bounded current-state block ([client capabilities](../docs/operations/client-capabilities.md#recovery-on-both-clients)) |
 | `worker-run.sh` | One cheap read-only worker job; result to an inbox unless `NOTHING` |
 | `review-run.sh` | One independent review pass by a reviewer role |

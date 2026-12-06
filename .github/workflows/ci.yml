@@ -72,7 +72,7 @@ jobs:
       - name: shellcheck
         shell: bash
         run: |
-          shellcheck ops/*.sh ops/lib/*.sh ops/adapters/*.sh \
+          shellcheck ops/*.sh ops/lib/*.sh ops/adapters/*.sh ops/hist modules/history/bin/hist \
             ops/examples/hooks/*/* ops/examples/tracker-linear/*.sh \
             test/ops/*.sh test/ops/fakes/fake-agent
       - name: Kit suite (sh and dash)

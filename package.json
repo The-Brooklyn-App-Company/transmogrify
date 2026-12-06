@@ -36,6 +36,7 @@
     "examples/",
     "scripts/",
     "ops/",
+    "modules/",
     "kit/",
     "skills/",
     "LICENSE-agent-operations",

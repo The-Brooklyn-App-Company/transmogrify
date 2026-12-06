@@ -1,0 +1,12 @@
+# Transmogrify opt-in history module; code ships without activation.
+name = "history"
+version = "0.1.0"
+license = "MIT"
+summary = "Archive-then-index store of Claude Code, Codex, Antigravity transcripts and canonical mail notes, with the hist CLI"
+requires = ["python3 (3.9+, sqlite3 with FTS5 and trigram)", "zstd (optional, for .jsonl.zst sources)"]
+entrypoint = "bin/hist"
+config = "~/.continuity/config.toml"
+templates = ["templates/config.toml.example"]
+install = "ops/install.sh history; optionally copy the config example and explicitly select local source roots"
+uninstall = "remove only the installed hist frontend; configuration and data remain"
+check = "/usr/bin/python3 -I -B tests/test_history.py"

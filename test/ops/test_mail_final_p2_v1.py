@@ -17,6 +17,7 @@ import mail_adapters as A
 import mail_config as config
 import mail_dispatch as D
 import mail_maintenance as K
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_mail_profile_v1 as P
 import test_mail_reliability_v1 as R
 

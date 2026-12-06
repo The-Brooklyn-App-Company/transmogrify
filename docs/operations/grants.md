@@ -19,6 +19,11 @@ marked blocks:
 - **Codex preamble** (`<!-- preamble:begin -->`): the text rendered once
   per home before the grant clauses; `{key}`, `{name}` and `{home}` come
   from the registry.
+- **Antigravity preamble** (optional, `<!-- agy-preamble:begin -->`): the
+  owner-supplied preamble rendered once per configured actor home before
+  Antigravity grant clauses; `{key}`, `{name}` and `{home}` come from the
+  registry. Omit it in two-provider grants files; it is required whenever
+  any grant sets `- agy: yes`.
 - **Grants** (`<!-- grants:begin -->`): one `### grant: <id>` section each:
 
 | Line | Meaning |
@@ -26,10 +31,12 @@ marked blocks:
 | `- title:` | The name; the Claude entry starts with it |
 | `- actors:` | `oracle`, `operators` (every non-Oracle registry key) or registry keys, comma-separated |
 | `- codex:` | `yes`, or `no (reason)` for a grant that has no Codex form |
+| `- agy:` | Optional. `yes`, or `no (reason)` for Antigravity projection (omit in legacy two-provider files; never inferred from Claude or Codex clauses) |
 | `- expires:` | `YYYY-MM-DD` or `never`; an expired grant stops rendering |
 | `- words:` | `date \| provenance \| the owner's verbatim words`; one or more. Each quote must appear verbatim in the Claude text |
 | `Allowed:`, `Limits:`, `Does NOT cover:` | Bullet lists for the Codex reviewer (required with `codex: yes`). `[only: key,...]` limits a bullet to those actors; `@include <id>` repeats that grant's Does-NOT-cover list, except bullets marked `[no-include]` |
 | `Claude:` | A `~~~text` fence holding the one-line `autoMode.allow` entry, as the owner approved it |
+| `Antigravity:` | Optional `~~~text` fence (required with `agy: yes`, forbidden otherwise) holding explicit owner-supplied Antigravity instruction text; must not contain managed markers or `@[...](...)` includes |
 
 The Codex clauses restate the Claude text for the Codex reviewer and may
 only be narrower where Codex lacks a Claude mechanism (a Claude session id
@@ -69,21 +76,45 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
   interrupted, the previous file is restored. Markers, keys and tables count
   only outside TOML strings, and the text outside the managed block must
   survive byte for byte, line endings included.
+- **Antigravity (experimental/target):** `grants.sh render-agy (--actor KEY | --all)`
+  projects only explicit owner-supplied `Antigravity:` grant text (plus the
+  `agy-preamble` and verbatim owner words) into a canonical managed block
+  (`<!-- GRANTS:BEGIN ... -->` .. `<!-- GRANTS:END -->`) in each configured
+  actor home's `AGENTS.md`. It never reinterprets Claude or Codex clauses as
+  universal, never builds a command-string permission classifier or default
+  allow/deny policy, and leaves native app auto mode and native permissions
+  in charge. Because Antigravity caps each always-on rule file (`AGENTS.md`,
+  `.agents/rules/*.md`) at 24,000 bytes truncated on line boundaries,
+  `render-agy` enforces a 23,000-byte safe budget: when `AGENTS.md` through
+  `GRANTS:END` exceeds 23,000 bytes, the unloaded lines through `GRANTS:END`
+  are projected verbatim into `.agents/rules/AGENTS-continued.md` with
+  `trigger: always_on` frontmatter and a generic pointer to the remaining
+  lines of `AGENTS.md`. `@[...](...)` includes before `GRANTS:END`,
+  continuations exceeding 23,000 bytes, symlinks, paths inside `$HOME/.agents`,
+  unmanaged `.agents/rules/AGENTS-continued.md` files, and stale preimages
+  are all refused before writes. Unmanaged bytes (including line endings and
+  fenced blocks) and file modes stay intact; `--dry-run` and `--out-dir DIR`
+  never touch live homes.
 
 ## Three states
 
-`grants.sh check` reports each side:
+`grants.sh check` checks the two released sides (`claude` and `codex`) by
+default (`--side all`); pass `--side agy` explicitly for the experimental
+Antigravity projection:
 
-| State | Claude | Codex |
-| --- | --- | --- |
-| rendered | the tagged entries match the file | the home's managed block decodes to the current rendering |
-| resolved | the settings parse | `config/read` shows that policy from the home's own `.codex`, the layer is trusted, no managed layer sets `auto_review`, and `configRequirements/read` answers with no managed requirement a person has not checked (profile key `grants_managed_requirements_ok`) |
-| accepted | a fresh session passed a harmless probe, recorded with `grants.sh accept` | the same, per home |
+| State | Claude | Codex | Antigravity (experimental/target) |
+| --- | --- | --- | --- |
+| rendered | the tagged entries match the file | the home's managed block decodes to the current rendering | the home's `AGENTS.md` managed block (and `.agents/rules/AGENTS-continued.md` when needed) match the grants file |
+| resolved | the settings parse | `config/read` shows that policy from the home's own `.codex`, the layer is trusted, no managed layer sets `auto_review`, and `configRequirements/read` answers with no managed requirement a person has not checked (profile key `grants_managed_requirements_ok`) | structurally native-loadable within the 23,000-byte safe / 24,000-byte native rule cap (valid UTF-8, no symlinks, no `@[...](...)` includes through `GRANTS:END`, valid `always_on` frontmatter and exact line coverage when continued); **no live Antigravity runtime readback** |
+| accepted | a fresh session passed a harmless probe, recorded with `grants.sh accept` | the same, per home | a fresh-session probe recorded with `grants.sh accept agy KEY NOTE` for that projection hash; invalidated by any source or prefix-cap change |
 
-A file check alone does not prove what a live reviewer loaded: Codex
-resolves configuration when a session starts, and a managed policy wins
-over a local one. Accepted is recorded per policy hash, so any change makes
-the probe pending again.
+Rendered bytes, structurally native-loadable projection, and actual accepted
+native behavior are distinct states. A file check alone does not prove what
+a live reviewer loaded: Codex resolves configuration when a session starts,
+and a managed policy wins over a local one. On Antigravity, neither hash
+equality nor a recorded `accept` row proves native authentication, native
+runtime loading, or permission enforcement. Accepted is recorded per
+projection hash, so any source change makes the probe pending again.
 
 ## Standing release authority and one-off approvals
 
@@ -131,11 +162,17 @@ convention:
 
 - **Switch refusal:** `switch.sh switch` and `switch.sh verify` call
   `grants.sh check --gate KEY CLIENT` and refuse to route an operator to a
-  side that is not rendered and resolved.
+  side that is not rendered and resolved. `grants.sh check --gate KEY agy`
+  (and `antigravity`) always refuses until a concrete supported native
+  Antigravity readback gate and cross-app acceptance exist; existing switch
+  and operator refusals stay intact.
 - **Nightly hygiene** reports `grants.sh check --findings`.
 - **First run:** `bootstrap.sh` lists the grants check among the steps.
 
 Read commands (`validate`, `check`, the gate) and dry runs create nothing.
-The renderers write only these two files, only when run, and only after a
-person adds a baseline they have read. Approval configuration changes are
-the owner's call; nothing in the kit runs a renderer on a schedule.
+The released renderers write only Claude settings and each home's
+`.codex/config.toml`; the experimental `render-agy` writes only the managed
+`GRANTS` block in each configured home's `AGENTS.md` and (when over the
+23,000-byte safe budget) `.agents/rules/AGENTS-continued.md`, only when run
+explicitly. Approval configuration changes are the owner's call; nothing in
+the kit runs a renderer on a schedule.

@@ -88,7 +88,7 @@ in [Architecture](docs/operations/architecture.md) and
   an explicit alarm and owner when a capability cannot recover
   ([K-37](kit/KIT.md), [Product contract](docs/PRODUCT.md#the-experience)).
 - **Coalescing target and current fence:** the design target is one outstanding
-  nudge per native target across fetch epochs and urgency. The released fence
+  nudge per native target across fetch epochs and urgency. The current unreleased source fence
   covers one queued handoff; urgent native steering bypasses that queue. The
   global single-reservation behavior still requires native acceptance.
   Cooperative fetch acknowledgment is distinct from provider-consumed receipt.

@@ -286,4 +286,17 @@ test_r1_old_conversation_cannot_mark_changed_family_readback() {
   assert_no_file "$T/proj/alpha/.operator/lease"
 }
 
+test_home_accepts_adapter_binding_keys_but_rejects_unknown_keys() {
+  printf '# AGENTS\n' >"$T/proj/alpha/AGENTS.md"
+  printf '# MANDATE\n' >"$T/proj/alpha/MANDATE.md"
+  conf=$T/proj/alpha/operator.conf
+  printf 'key=alpha\nagy.project=fixture-project\nagy.conversation=fixture-conversation\nagy.workspace=%s\nagy.mailbox=mailbox\n' "$T/workspace" >"$conf"
+  run check.sh home "$T/proj/alpha"
+  assert_rc 0
+  printf 'agy.misspelled=unexpected\n' >>"$conf"
+  run check.sh home "$T/proj/alpha"
+  assert_rc 1
+  assert_has "$T/out" "unknown key agy.misspelled"
+}
+
 ao_test_main "$0"

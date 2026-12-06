@@ -186,6 +186,7 @@ inst_fill() {
     -e "s|@NAME@|$(inst_sed_value "${v_name-}")|g" \
     -e "s|@CLIENT@|$(inst_sed_value "${v_client-}")|g" \
     -e "s|@KIT_DIR@|$(inst_sed_value "$KIT")|g" \
+    -e "s|@PROFILE@|$(inst_sed_value "$(inst_abs "${AO_PROFILE:-$(ao_profile_path)}")")|g" \
     -e "s|@KIT_VERSION@|$(inst_sed_value "${kit_version-}")|g" \
     -e "s|@KIT_COMMIT@|$(inst_sed_value "${kit_commit-}")|g" \
     -e "s|@TEAM@|$(inst_sed_value "${v_team-}")|g" \
@@ -727,6 +728,15 @@ inst_watch_paths() {
 
 # ---------------------------------------------------------------- bridge
 
+inst_bridge_template() {
+  case "$1:$(ao_cfg mailroom_version 0)" in
+    claude:0) printf '%s\n' "$TPL/mailroom/claude-legacy-AGENTS.md" ;;
+    claude:1) printf '%s\n' "$TPL/mailroom/claude-AGENTS.md" ;;
+    codex:*) printf '%s\n' "$TPL/mailroom/codex-AGENTS.md" ;;
+    *) ao_die "$AO_E_USAGE" "unsupported Mailroom duty version" ;;
+  esac
+}
+
 inst_bridge() {
   case ${1-} in claude | codex) v_client=$1 ;; *) ao_die "$AO_E_USAGE" "usage: install.sh bridge claude|codex [--home DIR] [--name NAME]" ;; esac
   shift
@@ -757,7 +767,7 @@ inst_bridge() {
   fi
   inst_kit_facts
   inst_dir "$home"
-  inst_render "$TPL/mailroom/$v_client-AGENTS.md" "$home/AGENTS.md"
+  inst_render "$(inst_bridge_template "$v_client")" "$home/AGENTS.md"
   [ "$v_client" != claude ] || inst_render "$TPL/home/CLAUDE.md" "$home/CLAUDE.md"
   [ -n "$row" ] || inst_append "$AO_REGISTRY" "$v_key$AO_TAB$v_name$AO_TAB$(inst_tilde "$home")${AO_TAB}pending$AO_TAB$v_client"
   inst_commit "$home" "Create the $v_client mailroom bridge home from Transmogrify $kit_version"
@@ -772,6 +782,16 @@ EOT
 # inst_bridge_steps CLIENT HOME NAME  The in-app steps for one bridge.
 inst_bridge_steps() {
   if [ "$1" = claude ]; then
+    if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+      cat <<EOT
+  - Start the inexpensive Claude Mailroom in $2; keep it warm and admit its
+    own native SendMessage tool. Its v1 duty is bound to $(inst_abs "$AO_PROFILE").
+  - Configure the reviewed bridge-claude LANES.tsv row and own inbox, verify
+    CLAUDE_CODE_HOST_SESSION_ID, and explicitly opt in bridge_claude_t1=socket.
+    No legacy re-arm: prove canonical own-lane fetch -> relay claim -> native send -> result.
+EOT
+      return
+    fi
     cat <<EOT
   - Start a Claude Code session in $2 on the cheapest model, title it
     "$3", allow it to run $AO_SCRIPTS/mailroom.sh without asking, and send
@@ -873,7 +893,7 @@ host_bridge() {
   fi
   _bh=$(ao_expand_path "$(printf '%s\n' "$_row" | cut -f 3)" /)
   _duty=$(ao_tmp "duty-$1")
-  inst_fill "$TPL/mailroom/$1-AGENTS.md" >"$_duty"
+  inst_fill "$(inst_bridge_template "$1")" >"$_duty"
   if cmp -s "$_duty" "$_bh/AGENTS.md"; then host_row "bridge $1 duty file" "ok ($(wc -c <"$_duty" | tr -d ' ') bytes)"
   elif [ -n "$_apply" ] && [ -z "$dry_run" ] && mkdir -p "$_bh" && host_backup "$_bh/AGENTS.md" &&
     cp "$_duty" "$_bh/AGENTS.md.tmp.$$" && mv -f "$_bh/AGENTS.md.tmp.$$" "$_bh/AGENTS.md"; then
@@ -997,7 +1017,11 @@ inst_host() {
   case $_r in '' | - | pending) ;; *) _xs=1 ;; esac
   printf '\nIn the apps (once; a person does these):\n'
   [ -z "$_napset" ] || host_step 0 "Quit and reopen both desktop apps (App Nap takes effect)."
-  host_step "$_cs" "Claude: the Mailroom session in the bridge home, cheapest model, titled \"Mailroom\", sent \"Re-arm\"; its id in the registry."
+  if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+    host_step 0 "Claude v1: warm admitted Mailroom; profile $(inst_abs "$AO_PROFILE"); bridge-claude LANES.tsv identity and own inbox; socket opt-in; canonical fetch/claim/send/result proof still required."
+  else
+    host_step "$_cs" "Claude: the Mailroom session in the bridge home, cheapest model, titled \"Mailroom\", sent \"Re-arm\"; its id in the registry."
+  fi
   host_step "$_xs" "Codex: the Mailroom thread in the bridge home, cheapest model, titled \"Mailroom\", pinned, sent \"Re-arm doorbell watcher\"; its id in the registry."
   host_step 0 "Claude sidebar: pin the active operators; keep inactive operators in a section named \"Inactive Operators\"; the Mailroom may sit nested under the Oracle."
   host_step 0 "Codex sidebar: pin the threads of the operators active on Codex, and the Mailroom."

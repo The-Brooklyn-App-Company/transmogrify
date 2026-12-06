@@ -518,6 +518,7 @@ test_host_apply_is_turnkey_and_ends_with_the_in_app_steps() {
   grep -Eq '^unit relay +installed and loaded' "$T/out" || _fail "relay unit not installed"
   assert_has "$T/launchctl.log" "bootstrap gui/"
   assert_has "$T/ops/mailroom-claude/AGENTS.md" "Mailroom (Claude): your whole duty"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
   assert_has "$T/ops/mailroom-codex/AGENTS.md" "Mailroom (Codex): your whole duty"
   assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "mailroom-codex${TAB}Mailroom${TAB}"
   grep -Eq '^bridge claude id +pending' "$T/out" || _fail "bridge id not reported pending"
@@ -557,6 +558,20 @@ test_host_apply_is_turnkey_and_ends_with_the_in_app_steps() {
     "$T/ops/oracle/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/ops/oracle/operators/REGISTRY.tsv"
   run install.sh host
   assert_has "$T/out" '[done]  Claude: the Mailroom session'
+  # Explicit v1 changes the comparison template and Claude setup wording only.
+  sed '/^mailroom_version=/d' "$AO_PROFILE" >"$T/version-profile"
+  printf 'mailroom_version=1\n' >>"$T/version-profile"
+  mv "$T/version-profile" "$AO_PROFILE"
+  run install.sh host --apply
+  assert_rc 0
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$AO_PROFILE"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" 'ops/mail relay claim COMMISSION'
+  assert_has "$T/out" 'Claude v1:'
+  assert_lacks "$T/out" 'sent "Re-arm";'
+  run install.sh host
+  assert_rc 0
+  assert_has "$T/out" 'bridge claude duty file'
+  assert_lacks "$T/out" 'differs from the template'
 }
 
 test_check_host_flags_app_nap_and_throttled_latency_jobs() {
@@ -586,13 +601,9 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   oracle_home
   run install.sh bridge claude
   assert_rc 0
-  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$KIT_DIR/ops/mail next --lane bridge-claude"
-  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$KIT_DIR/ops/mail relay claim COMMISSION"
-  assert_has "$T/ops/mailroom-claude/AGENTS.md" "claim: reserved"
-  assert_has "$T/ops/mailroom-claude/AGENTS.md" 'send_message.to'
-  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$KIT_DIR/ops/mail relay result COMMISSION"
-  assert_has "$T/ops/mailroom-claude/AGENTS.md" "unknown"
-  assert_lacks "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
+  assert_lacks "$T/ops/mailroom-claude/AGENTS.md" "ops/mail relay claim"
+  assert_has "$T/out" 'Re-arm'
   assert_has "$T/ops/mailroom-claude/CLAUDE.md" "@AGENTS.md"
   assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "mailroom-claude${TAB}Mailroom${TAB}"
   run install.sh bridge codex --home "$T/ops/bridge-x"
@@ -607,6 +618,34 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   assert_rc 2
   assert_has "$T/err" "outside the kit checkout"
   assert_no_file "$KIT_DIR/private-bridge"
+}
+
+test_claude_v1_duty_binds_profile_and_has_versioned_setup_steps() {
+  oracle_home
+  v1_profile="$T/custom & profile|v1"
+  sed '/^mailroom_version=/d; /^bridge_claude_t1=/d' "$AO_PROFILE" >"$v1_profile"
+  printf 'mailroom_version=1\nbridge_claude_t1=socket\n' >>"$v1_profile"
+  AO_PROFILE=$v1_profile
+  export AO_PROFILE
+  run install.sh bridge claude
+  assert_rc 0
+  w=$T/ops/mailroom-claude/AGENTS.md
+  assert_has "$w" "$AO_PROFILE"
+  assert_lacks "$w" '@PROFILE@'
+  assert_has "$w" "$KIT_DIR/ops/mail next --lane bridge-claude"
+  assert_has "$w" "$KIT_DIR/ops/mail relay claim COMMISSION"
+  assert_has "$w" '"ok": true'
+  assert_has "$w" '"claim": "reserved"'
+  assert_has "$w" 'CLAUDE_CODE_HOST_SESSION_ID'
+  assert_has "$w" 'Note-ID'
+  assert_has "$w" 'send_message.to'
+  assert_has "$w" "$KIT_DIR/ops/mail relay result COMMISSION"
+  assert_lacks "$w" 'mailroom.sh file claude --wait'
+  assert_lacks "$w" 'mailroom.sh wait claude'
+  assert_lacks "$w" 'Re-arm'
+  assert_has "$T/out" 'bridge_claude_t1=socket'
+  assert_has "$T/out" "$AO_PROFILE"
+  assert_lacks "$T/out" 'Re-arm'
 }
 
 ao_test_main "$0"

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import uuid
 
@@ -93,6 +94,17 @@ def ring(root,address,mode,text,attempt):
         return report('agy-publication-unknown' if published else 'agy-binding-unavailable')
 
 
+def correlated_ring(root,row,text):
+    """Recognize the existing canonical fetch; this is correlation, not authority."""
+    if not isinstance(text,str):return None
+    match=re.search(r' --ring ([1-9][0-9]{0,9})$',text)
+    if match is None:return None
+    ring=int(match.group(1))
+    if ring>2**31-1:return None
+    from mail_dispatch import command
+    return ring if text=='You have mail. Run: '+command(root,row,ring) else None
+
+
 def receive(root,address,generation,project,workspace,mailbox,input_name,output):
     """Claims are checked, not authenticated. Run only in the accepted native context.
 
@@ -121,7 +133,8 @@ def receive(root,address,generation,project,workspace,mailbox,input_name,output)
         guard(client)
         # mail next independently rechecks generation/holds under its inbox flock
         # before any note body opens; transported text is never executed/printed.
-        fetched=mail.next_mail(Path(root),row['key'],generation,'antigravity',address,output)
+        ring=correlated_ring(root,row,envelope.get('text'))
+        fetched=mail.next_mail(Path(root),row['key'],generation,'antigravity',address,output,ring=ring)
         if fetched['parked']:raise Refused('agy-route-parked')
         guard(client)
         if client._stamp(before)!=client._stamp(os.stat(name,dir_fd=inbox,follow_symlinks=False)):
@@ -130,6 +143,7 @@ def receive(root,address,generation,project,workspace,mailbox,input_name,output)
         os.fsync(inbox)
         client._verify_pins()
     return {'transport':'removed','read':fetched['read'],'remaining':fetched['remaining'],
+            'ring_consumed':fetched.get('ring_consumed','not-requested'),
             'native_identity':'unattested','handling':'not-attested'}
 
 

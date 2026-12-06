@@ -73,11 +73,11 @@ class Profiles(unittest.TestCase):
         self.activate()
         alias = self.root/'profile alias'; alias.symlink_to(self.profile)
         with patch.dict(os.environ, {'AO_PROFILE': str(self.profile)}):
-            expected = D.command(self.root, P.L.resolve(self.lanes, 'alpha'))
+            expected = D.command(self.root, P.L.resolve(self.lanes, 'alpha'), ring=9)
         env = {**self.env, 'AO_PROFILE': str(alias), 'AO_MAIL_LANES': str(self.root/'operators/LANES.tsv'),
                'AO_MAIL_INBOX': str(self.root/'inbox'), 'AO_MAIL_LEGACY_STATE': str(self.root/'fixture-state'),
                'AO_MAIL_LEGACY_HOOKS': str(self.root/'fixture-hooks')}
-        script = 'const h=require(process.argv[1]);process.stdout.write(JSON.stringify(h.target(process.argv[2],process.argv[3])));'
+        script = 'const h=require(process.argv[1]);process.stdout.write(JSON.stringify(h.target(process.argv[2],process.argv[3],9)));'
         result = subprocess.run(['node', '-e', script, str(SRC/'ops/lib/codex-mail-helper.cjs'), str(self.root), P.CX],
                                 capture_output=True, env=env, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -36,6 +36,13 @@ def legacy(path):
         rows[cols[0]] = cols
     return rows
 
+LEASE_ACTION=('legacy .operator/lease custody present in a legacy operator home; v0 routing lets it override '
+              'or fence the registry row, so the owner must settle and preserve it through the existing '
+              'ops/lease.sh flow and retire the record before migration; nothing was changed; regenerate plan')
+
+class LegacyLeaseCustody(ValueError):
+    """A v0 home still has a lease record; migration has no lease disposition."""
+
 def preserve_legacy(registry, rows):
     for key,cols in legacy(registry).items():
         # Version zero used mailroom-* keys; v1 reserves bridge-* roles.
@@ -43,6 +50,10 @@ def preserve_legacy(registry, rows):
         if new_key not in rows: raise ValueError('legacy identity missing from proposed table')
         row = rows[new_key]
         home = Path(cols[2]).expanduser()
+        # v0 ao_operator_resolve lets any lease record (held, assigned, released or
+        # invalid) override or fence this raw row. Any presence, including a
+        # directory or dangling link, is unconverted custody: refuse, never clear.
+        if os.path.lexists(home/'.operator'/'lease'): raise LegacyLeaseCustody(str(home))
         if row['name'] != cols[1] or row['home'] != str(home): raise ValueError('legacy ownership mismatch')
         if len(cols)!=5 or cols[4] not in L.PROVIDERS:
             raise ValueError('unsupported legacy provider; owner must resolve without guessing')
@@ -151,6 +162,10 @@ def main(argv=None):
     try:
         result=plan(a.root,a.lanes) if a.verb=='plan' else apply(a.root,C.json_file(a.plan,LIMIT),quiesced=a.quiesced)
         print(json.dumps(result,sort_keys=True));return 0
+    except LegacyLeaseCustody as error:
+        print(json.dumps({'ok':False,'error':'migration-refused','reason':'legacy-lease-custody',
+                          'home':str(error),'action':LEASE_ACTION}),file=sys.stderr)
+        return 2
     except (OSError,ValueError,KeyError,TypeError):
         print(json.dumps({'ok':False,'error':'migration-refused','action':'check proposed identities, quiescence and exact preimages; regenerate plan'}),file=sys.stderr)
         return 2

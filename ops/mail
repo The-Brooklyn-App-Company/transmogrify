@@ -32,4 +32,7 @@ export AO_MAIL_TIMEZONE AO_MAIL_PUSH AO_MAIL_TASK_CLI AO_MAIL_VERSION AO_MAIL_LE
 # Shared chooser: never the macOS installer shim; no implicit interpreter fallback.
 ao_python
 [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable"
+# exec replaces the shell without running the EXIT trap: release this
+# process's private scratch dir now that every value above is resolved.
+ao_cleanup
 exec "$AO_PYTHON" -I -B -c 'import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module("mail_entry",run_name="__main__")' "$AO_SCRIPTS/lib" "$@"

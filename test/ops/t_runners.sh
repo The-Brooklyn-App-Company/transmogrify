@@ -152,8 +152,39 @@ test_worker_claude_invocation() {
     '{"disableAllHooks":true}'; do
     assert_has "$FAKE_LOG" "arg: $a"
   done
+  assert_lacks "$FAKE_LOG" "arg: --effort"
   # The prompt is the first argument after -p, ahead of variadic options.
   assert_eq "$(sed -n '/^arg: -p$/{n;p;}' "$FAKE_LOG")" "arg:  -starts with a dash"
+}
+
+test_worker_claude_effort() {
+  profile_set worker_client claude
+  profile_set worker_model haiku
+  profile_set worker_max_turns 3
+  profile_set worker_effort high
+  prompt
+  run worker-run.sh audit alpha "$T/prompt.md" "$T/proj/alpha"
+  assert_rc 0
+  assert_has "$FAKE_LOG" "== claude"
+  assert_eq "$(grep -cxF -- "arg: --effort" "$FAKE_LOG")" 1 "one --effort flag"
+  assert_eq "$(sed -n '/^arg: --effort$/{n;p;}' "$FAKE_LOG")" "arg: high" "configured worker effort"
+  for a in -p --no-session-persistence --restricted --strict-mcp-config --model haiku \
+    --max-turns 3 --tools Read,Grep,Glob '{"disableAllHooks":true}'; do
+    assert_has "$FAKE_LOG" "arg: $a"
+  done
+  # The interface defers semantic effort validation to the provider CLI.
+  profile_set worker_effort unsupportedword
+  : >"$FAKE_LOG"
+  run worker-run.sh audit alpha "$T/prompt.md" "$T/proj/alpha"
+  assert_rc 0
+  assert_eq "$(grep -cxF -- "arg: --effort" "$FAKE_LOG")" 1 "one --effort flag"
+  assert_eq "$(sed -n '/^arg: --effort$/{n;p;}' "$FAKE_LOG")" "arg: unsupportedword" "literal worker effort"
+  # Clearing effort back to empty omits --effort (preserving provider default).
+  profile_set worker_effort ""
+  : >"$FAKE_LOG"
+  run worker-run.sh audit alpha "$T/prompt.md" "$T/proj/alpha"
+  assert_rc 0
+  assert_lacks "$FAKE_LOG" "arg: --effort"
 }
 
 test_claude_runs_accept_only_read_only_tools() {
@@ -258,7 +289,68 @@ test_review_per_family_role() {
   assert_has "$FAKE_LOG" "== claude"
   assert_has "$FAKE_LOG" "arg: strong-claude"
   assert_has "$FAKE_LOG" "arg: --restricted"
+  assert_lacks "$FAKE_LOG" "arg: --effort"
   assert_has "$T/err" "role=reviewer_claude client=claude"
+}
+
+test_review_claude_effort() {
+  profile_set reviewer_claude_model strong-claude
+  profile_set reviewer_claude_effort high
+  prompt "Review this diff."
+  run review-run.sh --role reviewer_claude "$T/prompt.md" "$T/review.md" "$T/proj/alpha"
+  assert_rc 0
+  assert_has "$T/err" "role=reviewer_claude client=claude model=strong-claude effort=high"
+  assert_eq "$(grep -cxF -- "arg: --effort" "$FAKE_LOG")" 1 "one --effort flag"
+  assert_eq "$(sed -n '/^arg: --effort$/{n;p;}' "$FAKE_LOG")" "arg: high" "configured review effort"
+  assert_has "$FAKE_LOG" "arg: --restricted"
+  assert_has "$FAKE_LOG" "arg: --strict-mcp-config"
+  assert_has "$FAKE_LOG" "arg: Read,Grep,Glob"
+  # Positional override forwards a literal lowercase word without a local catalogue.
+  : >"$FAKE_LOG"
+  run review-run.sh --role reviewer_claude "$T/prompt.md" "$T/review.md" "$T/proj/alpha" unsupportedword
+  assert_rc 0
+  assert_has "$T/err" "effort=unsupportedword"
+  assert_eq "$(grep -cxF -- "arg: --effort" "$FAKE_LOG")" 1 "one --effort flag"
+  assert_eq "$(sed -n '/^arg: --effort$/{n;p;}' "$FAKE_LOG")" "arg: unsupportedword" "override review effort"
+  # Empty configured effort omits --effort and reports default.
+  profile_set reviewer_claude_effort ""
+  : >"$FAKE_LOG"
+  run review-run.sh --role reviewer_claude "$T/prompt.md" "$T/review.md" "$T/proj/alpha"
+  assert_rc 0
+  assert_has "$T/err" "effort=default"
+  assert_lacks "$FAKE_LOG" "arg: --effort"
+}
+
+test_claude_delivery_effort() {
+  note alpha a.md "first body"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_lacks "$FAKE_LOG" "arg: --effort"
+  assert_eq "$(grep -c 'files=1 ok' "$T/state/relay.log")" 1 "first ok delivery"
+  assert_no_file "$T/home/inbox/alpha/.relay-pending"
+  profile_set relay_claude_effort high
+  : >"$FAKE_LOG"
+  note alpha b.md "second body"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_eq "$(grep -cxF -- "arg: --effort" "$FAKE_LOG")" 1 "one --effort flag"
+  assert_eq "$(sed -n '/^arg: --effort$/{n;p;}' "$FAKE_LOG")" "arg: high" "configured relay effort"
+  for a in --output-format stream-json --verbose --restricted --strict-mcp-config \
+    '{"disableAllHooks":true}' --model haiku --max-turns 4 --tools ListAgents,SendMessage; do
+    assert_has "$FAKE_LOG" "arg: $a"
+  done
+  assert_eq "$(grep -c 'files=1 ok' "$T/state/relay.log")" 2 "second ok delivery"
+  assert_no_file "$T/home/inbox/alpha/.relay-pending"
+  assert_count "$T/home/inbox/sent" 2
+  profile_set relay_claude_effort ""
+  : >"$FAKE_LOG"
+  note alpha c.md "third body"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_lacks "$FAKE_LOG" "arg: --effort"
+  assert_eq "$(grep -c 'files=1 ok' "$T/state/relay.log")" 3 "third ok delivery"
+  assert_no_file "$T/home/inbox/alpha/.relay-pending"
+  assert_count "$T/home/inbox/sent" 3
 }
 
 test_review_role_missing() {

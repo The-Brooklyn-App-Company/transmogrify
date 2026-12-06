@@ -85,6 +85,9 @@
 #           and expiry), the Oracle lock, and `check.sh host` (App Nap,
 #           launchd ProcessType Background or Adaptive). It never uses sudo
 #           and never opens an app.
+#           For configured mailroom_version=1, legacy folders/units/supervisor
+#           and probes are untouched. V1 unit/helper adoption is an explicit
+#           TODO, not a readiness claim; mail-units only renders offline.
 # mail-units Needs the profile. Renders, offline, the two generic v1 mail
 #           launchd units (LABEL.mail-dispatch runs `mail tick`,
 #           LABEL.mail-watchdog runs `mail check`, both bound to this exact
@@ -976,7 +979,9 @@ inst_host() {
     . "$AO_SCRIPTS/lib/registry.sh"
     logs=$AO_STATE/logs
     v_key='' v_name='' v_client='' v_team='' kit_version='' kit_commit=''
-    # 3. Folders.
+    _host_mail_version=$(ao_cfg mailroom_version 0)
+    if [ "$_host_mail_version" = 0 ]; then
+    # 3. Legacy folders: v1 adoption never provisions the ring-directory path.
     ao_mr_dir=$(ao_cfg_path bridge_dir "$AO_INBOX/.mailroom")
     for _d in "$ao_mr_dir/claude/delivered" "$ao_mr_dir/codex/delivered"; do
       if [ -d "$_d" ]; then host_row "folder ${_d#"$AO_HOME"/}" ok
@@ -984,12 +989,19 @@ inst_host() {
       elif mkdir -p "$_d"; then host_row "folder ${_d#"$AO_HOME"/}" created
       else host_row "folder ${_d#"$AO_HOME"/}" FAILED; failures=$((failures + 1)); fi
     done
+    fi
     # 4. Bridges: homes, lean duty files, ids in the registry (one file);
     #    first, so the relay unit below watches their inboxes too.
     host_bridge claude
-    host_bridge codex
+    if [ "$_host_mail_version" = 0 ]; then
+      host_bridge codex
+    else
+      host_row "v1 native helper" "TODO: manual-v1-helper-adoption" "existing Codex helper/duty is not managed or restarted here"
+    fi
     # 5. Units, generated from the templates and the registry.
-    if [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
+    if [ "$_host_mail_version" = 1 ]; then
+      host_row "v1 units" "TODO: manual-v1-unit-adoption" "install.sh mail-units --out-dir DIR renders offline; owner compares/adopts units and proves canonical delivery separately"
+    elif [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
       host_unit tick
       host_unit relay
     else
@@ -997,25 +1009,31 @@ inst_host() {
     fi
     # 6. Switches and holds: each is off unless someone turned it on, and
     #    one that is on names its owner and expiry (K-07).
-    if [ "$(ao_cfg bridge_claude_t1 off)" = socket ]; then
+    if [ "$_host_mail_version" = 1 ]; then
+      host_row "v1 socket" "TODO: native-admission-proof" "configured opt-in is not warm bridge/socket acceptance; legacy supervisor state is untouched"
+    elif [ "$(ao_cfg bridge_claude_t1 off)" = socket ]; then
       if [ -e "$ao_mr_dir/claude/.watcher/t1-off" ]; then host_row "claude tier 1" "ON in the profile, kill switch set" "rm $ao_mr_dir/claude/.watcher/t1-off"
       else host_row "claude tier 1" "ok (socket)"; fi
     else
       host_row "claude tier 1" "off (opt-in: bridge_claude_t1=socket)"
     fi
+    if [ "$_host_mail_version" = 0 ]; then
     if [ -f "$AO_STATE/mailroom-pause" ]; then
       if ao_hold_active "$AO_STATE/mailroom-pause"; then host_row "supervisor" "PAUSED until $AO_H_UNTIL by $AO_H_OWNER" "switch.sh unhold mailroom"
       else host_row "supervisor" "pause file expired or without owner" "switch.sh unhold mailroom"; fi
     else
       host_row "supervisor" "ok (not paused)"
     fi
+    fi
     _nh=0
     for _h in "$AO_STATE/holds"/*; do [ -f "$_h" ] && _nh=$((_nh + 1)); done
     if [ "$_nh" -eq 0 ]; then host_row "operator holds" "ok (none)"; else host_row "operator holds" "$_nh held" "switch.sh check"; fi
     # 7. The retired hourly probes' state.
+    if [ "$_host_mail_version" = 0 ]; then
     if [ ! -d "$AO_STATE/mailroom-probe" ]; then host_row "retired hourly probes" "ok (none left)"
     elif [ -n "$_apply" ] && [ -z "$dry_run" ] && rm -rf "$AO_STATE/mailroom-probe"; then host_row "retired hourly probes" "removed"
     else host_row "retired hourly probes" "state left in $AO_STATE/mailroom-probe" "install.sh host --apply"; fi
+    fi
     # 8. One active Oracle (K-13).
     if [ -f "$AO_HOME/operators/ORACLE-LOCK" ]; then
       host_row "oracle lock" "ok ($(sed -n 's/^holder=//p' "$AO_HOME/operators/ORACLE-LOCK" | head -n 1))"
@@ -1045,7 +1063,11 @@ inst_host() {
   else
     host_step "$_cs" "Claude: the Mailroom session in the bridge home, cheapest model, titled \"Mailroom\", sent \"Re-arm\"; its id in the registry."
   fi
-  host_step "$_xs" "Codex: the Mailroom thread in the bridge home, cheapest model, titled \"Mailroom\", pinned, sent \"Re-arm doorbell watcher\"; its id in the registry."
+  if [ "$(ao_cfg mailroom_version 0)" = 0 ]; then
+    host_step "$_xs" "Codex: the Mailroom thread in the bridge home, cheapest model, titled \"Mailroom\", pinned, sent \"Re-arm doorbell watcher\"; its id in the registry."
+  else
+    host_step 0 "Codex v1: owner-scoped native helper adoption/acceptance is separate; no legacy watcher is armed here."
+  fi
   host_step 0 "Claude sidebar: pin the active operators; keep inactive operators in a section named \"Inactive Operators\"; the Mailroom may sit nested under the Oracle."
   host_step 0 "Codex sidebar: pin the threads of the operators active on Codex, and the Mailroom."
   [ -n "$_apply" ] || printf '  (Rows that say "install.sh host --apply" are done by: %s/install.sh host --apply)\n' "$AO_SCRIPTS"

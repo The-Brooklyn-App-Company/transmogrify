@@ -634,7 +634,9 @@ bs_checklist() {
     _bh=$(awk -F'\t' '$1 == "mailroom-codex" { print $3; exit }' "$AO_REGISTRY")
     if bs_has mailroom-codex; then ao_step PASS codex-mailroom "thread $(bs_sid mailroom-codex)"
     else ao_step TODO codex-mailroom "in Codex, create a thread in $_bh on the cheapest model (set at creation), title it \"Mailroom\", pin it; then: operator.sh session mailroom-codex <id>"; fi
-    if ao_mr_watcher_up codex; then ao_step PASS codex-watcher "armed"
+    if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+      ao_step TODO codex-watcher "v1 native helper adoption is separate; no legacy watcher re-arm or readiness claim"
+    elif ao_mr_watcher_up codex; then ao_step PASS codex-watcher "armed"
     else ao_step TODO codex-watcher "send the Codex Mailroom \"Re-arm doorbell watcher\" (needs bridge_codex_node and bridge_codex_server in the profile)"; fi
   fi
   if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then

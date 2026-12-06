@@ -19,6 +19,16 @@ unchanged `claude-legacy-AGENTS.md`; configured version 1 selects the v1 duty.
 Installer and host duty comparison use the same selection. This changes no
 profile, legacy supervisor/job or activation automatically.
 
+For configured v1, `install.sh host --apply` does not provision legacy ring
+folders, load/reload legacy tick/relay units, manage the legacy supervisor or
+remove probe state. Existing legacy jobs are left untouched, not retired.
+It reports `TODO: manual-v1-unit-adoption` and a separate native-helper gap.
+The existing `install.sh mail-units --out-dir DIR [--label-prefix LABEL]`
+renders profile-bound v1 dispatch/watchdog units offline only. The authorized
+owner must compare/adopt those units and retire any legacy producers under
+their own scope, then prove canonical delivery. Neither a rendered duty nor
+the host checklist claims v1 jobs are loaded or ready.
+
 For v1 the owner must review/migrate routing with the existing
 `ops/mail migrate plan --lanes FILE` and
 `ops/mail migrate apply --plan FILE --quiesced` flow, honoring its exact

@@ -675,11 +675,21 @@ test_host_apply_is_turnkey_and_ends_with_the_in_app_steps() {
   sed '/^mailroom_version=/d' "$AO_PROFILE" >"$T/version-profile"
   printf 'mailroom_version=1\n' >>"$T/version-profile"
   mv "$T/version-profile" "$AO_PROFILE"
+  # A v1 host must leave even stale/unloaded legacy units and probe state alone.
+  printf 'legacy unit retained\n' >"$la/local.agent-operations.relay.plist"
+  rm -f "$T/loaded/local.agent-operations.relay"
+  mkdir -p "$T/state/mailroom-probe"
+  printf 'keep\n' >"$T/state/mailroom-probe/retained"
+  v1_bootstraps=$(grep -c bootstrap "$T/launchctl.log")
   run install.sh host --apply
   assert_rc 0
   assert_has "$T/ops/mailroom-claude/AGENTS.md" "$AO_PROFILE"
   assert_has "$T/ops/mailroom-claude/AGENTS.md" 'ops/mail relay claim COMMISSION'
   assert_has "$T/out" 'Claude v1:'
+  assert_has "$T/out" 'TODO: manual-v1-unit-adoption'
+  assert_eq "$(grep -c bootstrap "$T/launchctl.log")" "$v1_bootstraps" "v1 never bootstraps legacy jobs"
+  assert_eq "$(cat "$la/local.agent-operations.relay.plist")" 'legacy unit retained' "v1 preserves legacy plist"
+  assert_file "$T/state/mailroom-probe/retained"
   assert_lacks "$T/out" 'sent "Re-arm";'
   run install.sh host
   assert_rc 0

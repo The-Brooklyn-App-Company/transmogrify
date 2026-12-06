@@ -526,6 +526,109 @@ class TestCodexOriginSequence(unittest.TestCase):
                 items, _ = self.parse(b.recs)
                 self.assertEqual(_user_origins(items), {text: "agent"})
 
+    def test_agent_created_thread_does_not_label_later_remote_inputs(self):
+        # Thread creation source agent_created_thread records who started the chat, not
+        # authorship of every later user input. Kickoff machine evidence and same-turn
+        # programmatic send_message_to_thread tool outputs stay agent; later remote_ios
+        # direct inputs stay unknown (never human).
+        b = make.CodexRecs("0c000000-0000-7000-8000-0000000000c7")
+        b.meta(thread_source="agent_created_thread")
+        b.started("kickoff-turn", trigger="queue", iap="/synthetic/coordinator")
+        b.context("kickoff-turn")
+        b.user("# AGENTS.md instructions for /workspace/demo/beta\ncheck harbor", turn="kickoff-turn")
+        b.user("kickoff harbor checklist from coordinator", turn="kickoff-turn")
+        b.assistant("harbor checklist started")
+        b.done("kickoff-turn")
+        b.started("remote-turn", trigger="remote_ios")
+        b.context("remote-turn")
+        row1 = self.attributed_user(b, "first remote harbor update", "remote-turn", sources=0)
+        row1["metadata"].pop("mcp_attribution", None)
+        b.rec("response_item", {"type": "function_call", "namespace": "codex_app",
+                                "name": "send_message_to_thread",
+                                "arguments": "{\"thread_id\":\"synthetic-peer-1\",\"message\":\"status ping\"}",
+                                "call_id": "call-send-1"})
+        b.rec("response_item", {"type": "function_call_output", "name": "codex_app.send_message_to_thread",
+                                "call_id": "call-send-1",
+                                "output": "{\"ok\":true,\"delivered\":\"synthetic-peer-1\"}"})
+        b.rec("response_item", {"type": "function_call", "namespace": "codex_app",
+                                "name": "send_message_to_thread",
+                                "arguments": "{\"thread_id\":\"synthetic-peer-2\",\"message\":\"second ping\"}",
+                                "call_id": "call-send-2"})
+        b.rec("response_item", {"type": "function_call_output", "name": "codex_app.send_message_to_thread",
+                                "call_id": "call-send-2",
+                                "output": "{\"ok\":true,\"delivered\":\"synthetic-peer-2\"}"})
+        row2 = self.attributed_user(b, "second remote harbor follow-up", "remote-turn", sources=0)
+        row2["metadata"].pop("mcp_attribution", None)
+        b.assistant("both remote updates noted")
+        b.done("remote-turn")
+        whole, _ = self.resumed_everywhere(b.recs)
+        self.assertEqual(self.user_turns(whole), [
+            ("# AGENTS.md instructions for /workspace/demo/beta\ncheck harbor", "agent", "kickoff-turn"),
+            ("kickoff harbor checklist from coordinator", "agent", "kickoff-turn"),
+            ("first remote harbor update", "unknown", "remote-turn"),
+            ("second remote harbor follow-up", "unknown", "remote-turn"),
+        ])
+        tool_outputs = [e for e in self.evs(whole) if e.get("kind") == "tool_result"]
+        self.assertEqual(
+            [(e["call_id"], e["tool"], e["role"], e["origin"], e["turn"]) for e in tool_outputs],
+            [("call-send-1", "codex_app.send_message_to_thread", "tool", "agent", "remote-turn"),
+             ("call-send-2", "codex_app.send_message_to_thread", "tool", "agent", "remote-turn")],
+        )
+        sess = [i[2] for i in whole if i[0] == "sess"][0]
+        self.assertEqual(sess["thread_source"], "agent_created_thread")
+        self.assertTrue(all(e["origin"] != "human" for e in self.evs(whole)))
+
+    def test_agent_created_thread_preserves_explicit_machine_evidence_and_other_agent_threads(self):
+        cases = [
+            ("injected", "<system-reminder>synthetic notice</system-reminder>"),
+            ("pattern", "<task-notification>synthetic done</task-notification>"),
+            ("incoming_iacm", "relayed notice"),
+            ("path", "path initiated notice"),
+            ("exec", "exec initiated notice"),
+            ("guardian_trigger", "guardian trigger notice"),
+        ]
+        for kind, text in cases:
+            with self.subTest(evidence=kind):
+                b = make.CodexRecs("0c000000-0000-7000-8000-0000000000c8")
+                b.meta(thread_source="agent_created_thread")
+                trigger = ("exec" if kind == "exec" else
+                           "guardian_review" if kind == "guardian_trigger" else "remote_ios")
+                b.started("current", trigger=trigger,
+                          iap="/synthetic/worker" if kind == "path" else None)
+                if kind == "incoming_iacm":
+                    b.inter_agent()
+                self.attributed_user(b, text, "current", sources=0)
+                exp = {text: "agent"}
+                if kind == "incoming_iacm":
+                    self.attributed_user(b, "after relay notice", "current", sources=0)
+                    exp["after relay notice"] = "unknown"
+                whole, _ = self.resumed_everywhere(b.recs)
+                self.assertEqual(_user_origins(whole), exp)
+                self.assertTrue(all(e["origin"] != "human" for e in self.evs(whole)))
+        for tsrc in ("automation", "guardian_review", "subagent"):
+            with self.subTest(agent_thread_source=tsrc):
+                b = make.CodexRecs("0c000000-0000-7000-8000-0000000000c9")
+                b.meta(thread_source=tsrc)
+                b.started("t1", trigger="remote_ios")
+                self.attributed_user(b, "agent thread input", "t1", sources=0)
+                b.started("t2", trigger="composer")
+                self.attributed_user(b, "composer conflict input", "t2", sources=0)
+                whole, _ = self.resumed_everywhere(b.recs)
+                self.assertEqual(_user_origins(whole), {
+                    "agent thread input": "agent",
+                    "composer conflict input": "unknown",
+                })
+                self.assertTrue(all(e["origin"] != "human" for e in self.evs(whole)))
+        for trigger in ("remote_ios", "composer", "queue", None):
+            with self.subTest(creation_only_trigger=trigger):
+                b = make.CodexRecs("0c000000-0000-7000-8000-0000000000ca")
+                b.meta(thread_source="agent_created_thread")
+                b.started("t1", trigger=trigger)
+                self.attributed_user(b, "creation-only input", "t1", sources=0)
+                whole, _ = self.resumed_everywhere(b.recs)
+                self.assertEqual(_user_origins(whole), {"creation-only input": "unknown"})
+                self.assertTrue(all(e["origin"] != "human" for e in self.evs(whole)))
+
     def test_mcp_does_not_remove_independent_machine_precedence(self):
         cases = [("injected", "<system-reminder>synthetic</system-reminder>"),
                  ("pattern", "<task-notification>synthetic</task-notification>"),
@@ -804,6 +907,66 @@ class TestOriginEndToEnd(Base):
         with self.db(dest) as c:
             self.assertEqual(c.execute("SELECT origin FROM event WHERE role='user'").fetchall(),
                              [("unknown",)] * 3)
+
+    def test_agent_created_thread_remote_input_said_and_rebuild(self):
+        tid = "0c000000-0000-7000-8000-0000000000a2"
+        b = make.CodexRecs(tid)
+        b.meta(thread_source="agent_created_thread")
+        b.started("kickoff-turn", trigger="queue", iap="/synthetic/coordinator")
+        b.user("kickoff harbour beacon task", turn="kickoff-turn")
+        b.done("kickoff-turn")
+        b.started("remote-turn", trigger="remote_ios")
+        row1 = TestCodexOriginSequence.attributed_user(b, "harbour lantern memo first", "remote-turn", sources=0)
+        row1["metadata"].pop("mcp_attribution", None)
+        b.write(self.codex)
+        self.assertEqual(self.ingest()["errors"], 0)
+        split = len(b.recs)
+        b.rec("response_item", {"type": "function_call", "namespace": "codex_app",
+                                "name": "send_message_to_thread",
+                                "arguments": "{\"thread_id\":\"synthetic-peer-1\",\"message\":\"ping\"}",
+                                "call_id": "call-send-1"})
+        b.rec("response_item", {"type": "function_call_output", "name": "codex_app.send_message_to_thread",
+                                "call_id": "call-send-1", "output": "{\"ok\":true}"})
+        b.rec("response_item", {"type": "function_call", "namespace": "codex_app",
+                                "name": "send_message_to_thread",
+                                "arguments": "{\"thread_id\":\"synthetic-peer-2\",\"message\":\"ping\"}",
+                                "call_id": "call-send-2"})
+        b.rec("response_item", {"type": "function_call_output", "name": "codex_app.send_message_to_thread",
+                                "call_id": "call-send-2", "output": "{\"ok\":true}"})
+        row2 = TestCodexOriginSequence.attributed_user(b, "harbour lantern memo second", "remote-turn", sources=0)
+        row2["metadata"].pop("mcp_attribution", None)
+        b.write(self.codex, recs=b.recs[split:], mode="a")
+        self.assertEqual(self.ingest()["errors"], 0)
+        self.assertEqual(self.ev("s.sid=? AND e.origin='human'", (tid,)), [])
+        self.assertEqual(self.origins(tid), {
+            "kickoff harbour beacon task": "agent",
+            "harbour lantern memo first": "unknown",
+            "harbour lantern memo second": "unknown",
+        })
+        tool_rows = self.ev("s.sid=? AND e.kind='tool_result' ORDER BY CAST(e.native AS INT)", (tid,))
+        self.assertEqual(
+            [(r["call_id"], r["tool"], r["origin"]) for r in tool_rows],
+            [("call-send-1", "codex_app.send_message_to_thread", "agent"),
+             ("call-send-2", "codex_app.send_message_to_thread", "agent")],
+        )
+        rc, out = self.hist("said", "harbour lantern memo", "--who", "human", "--client", "codex")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("unknown origin (not proven human): 2", out)
+        self.assertNotIn("== human", out)
+        rc, out = self.hist("said", "harbour lantern memo", "--who", "human", "--client", "codex", "--json")
+        self.assertEqual(rc, 0, out)
+        hits = json.loads(out)["hits"]
+        self.assertEqual([(h["origin"], h["role"]) for h in hits], [("unknown", "user"), ("unknown", "user")])
+        rc, out = self.hist("said", "kickoff harbour beacon task", "--who", "human", "--client", "codex")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("1 agent-origin match(es) hidden", out)
+        self.assertNotIn("== human", out)
+        dest = os.path.join(self.tmp, "rebuilt-agent-created.db")
+        self.assertEqual(rebuild(self.cfg(), dest)["errors"], 0)
+        rc, out = self.hist("compare", self.cfg().db_path, dest)
+        self.assertEqual(rc, 0, out)
+        res = json.loads(out)
+        self.assertEqual(res["only_a"] + res["only_b"] + res["attr_diff"], 0, out)
 
     def origins(self, sid):
         return {r["text"]: r["origin"] for r in self.ev(

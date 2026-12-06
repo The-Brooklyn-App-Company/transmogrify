@@ -326,12 +326,14 @@ def claude_ring(root,address,mode,text,attempt,*,resolver=claude_record,sender=c
         # already has a commission, which keeps its reservation.
         raise TransportError(RELAY_NOT_SENT.get(str(error),'transport-refused')) from None
     except (OSError,ValueError,KeyError,TypeError):
-        # Reserved in the ledger and possibly visible to the bridge: never freed or resent.
+        # Possibly reserved in the ledger (the dispatcher then publishes that same
+        # Note-ID after the recipient lock): never freed or resent.
         return {'path':'claude-bridge','reason':'unknown','fallback_count':1,'outcome':'unknown'}
-    # No bridge input from here: the commission is an unread note in the bridge's own
-    # canonical inbox, so the existing dispatcher reserves and rings the bridge through
-    # its own one-slot flow (its own --ring), coalescing later notes. This call makes
-    # zero native sends. 'submitted' is the durable commission request only: never a
+    # No bridge input and no bridge-lane lock from here (this runs under the recipient's
+    # lane lock): the commission is only staged in the ledger. The dispatcher publishes it
+    # under the same Note-ID after releasing that lock; then the bridge's own dispatcher
+    # flow rings it (its own --ring), coalescing later notes. This call makes zero native
+    # sends. 'submitted' is the staged commission request only: never a published note,
     # bridge wake, target delivery or ACK, and never freed.
     return {'path':'claude-bridge','reason':reason,'fallback_count':1,'outcome':'submitted'}
 

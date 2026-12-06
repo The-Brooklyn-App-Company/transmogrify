@@ -235,6 +235,9 @@ class Adapters(unittest.TestCase):
             self.assertEqual(result,{'path':'claude-bridge','reason':'cold-target' if attempt==1 else 'second-path',
                                      'fallback_count':1,'outcome':'submitted'})
             self.assertEqual(resolved,[LOCAL] if attempt==1 else [])
+            # Staged only: the adapter takes no bridge-lane lock; the post-lock seam publishes.
+            self.assertEqual(len(list((self.root/'inbox/bridge-claude').iterdir())),attempt-1)
+            self.assertEqual(A.relay.publish_reserved(self.root,'alpha'),'published')
         notes=sorted((self.root/'inbox/bridge-claude').iterdir())
         self.assertEqual(len(notes),2)
         body=notes[0].read_text()
@@ -256,11 +259,13 @@ class Adapters(unittest.TestCase):
         self.assertEqual(result['reason'],'warm-unavailable')
         # Only the refused-before-write target attempt; the fallback sends no bridge input.
         self.assertEqual(sends,[text])
+        A.relay.publish_reserved(self.root,'alpha')
         self.assertEqual(len(list((self.root/'inbox/bridge-claude').iterdir())),1)
     def test_claude_steer_commission_is_steer_note_and_sends_nothing(self):
         text=self.ring_attempt();cold=lambda a:(_ for _ in ()).throw(A.TransportError('cold-target'))
         result=A.claude_ring(self.root,LOCAL,'steer',text,1,resolver=cold,sender=self.no_effect)
         self.assertEqual(result,{'path':'claude-bridge','reason':'cold-target','fallback_count':1,'outcome':'submitted'})
+        A.relay.publish_reserved(self.root,'alpha')
         [note]=(self.root/'inbox/bridge-claude').iterdir()
         self.assertTrue(note.name.endswith('--steer.md'))
     def test_claude_fallback_refuses_arbitrary_text_or_unreserved_ring_before_any_write(self):
@@ -285,12 +290,19 @@ class Adapters(unittest.TestCase):
         self.assertEqual(len(self.ledger('relay-commission')),1)
     def test_claude_commission_publication_unknown_never_frees_or_sends(self):
         text=self.ring_attempt();cold=lambda a:(_ for _ in ()).throw(A.TransportError('cold-target'))
-        real=A.relay.mail.send
-        def crash(*a,**kw):real(*a,**kw);raise OSError('fixture after link')
-        with patch.object(A.relay.mail,'send',side_effect=crash):
+        real=C.append_ledger_unlocked
+        def crash(root,now,lane,event,*rest):
+            real(root,now,lane,event,*rest)
+            if event=='relay-commission':raise OSError('fixture after reservation')
+        with patch.object(C,'append_ledger_unlocked',side_effect=crash):
             result=A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=cold,sender=self.no_effect)
         self.assertEqual(result,{'path':'claude-bridge','reason':'unknown','fallback_count':1,'outcome':'unknown'})
         self.assertEqual(len(self.ledger('relay-commission')),1)
+        # The surviving reservation publishes its one reserved Note-ID, idempotently.
+        [commission]=[json.loads(e['detail'])['commission'] for e in self.ledger('relay-commission')]
+        self.assertEqual(A.relay.publish_reserved(self.root,'alpha'),'published')
+        self.assertIsNone(A.relay.publish_reserved(self.root,'alpha'))
+        self.assertEqual([p.name for p in (self.root/'inbox/bridge-claude').iterdir()],[commission+'--queue.md'])
     def test_claude_kill_switch_no_session_or_key_read(self):
         (self.root/'inbox/logs/claude-socket-off').write_text('held')
         with self.assertRaisesRegex(A.TransportError,'socket-held'):

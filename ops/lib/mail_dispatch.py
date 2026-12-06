@@ -449,6 +449,17 @@ def dispatch_lane(root, lane, adapter_factory, now):
         # notify takes the Oracle inbox lock: publish only after the lane lock is released,
         # or dispatching the Oracle lane itself would wait on its own lock forever.
         result['oracle_note'] = consumption_alarm(root, now, lane, *alarm)
+    # Same seam for the Claude relay: a commission reserved under this lane's lock is
+    # published to the bridge lane only now, with no lane lock held (never nested
+    # cross-lane locks), also completing one interrupted before publication. Unknown
+    # keeps the reservation; it never replays a native effect or dispatches the bridge.
+    from mail_relay import publish_reserved
+    try:
+        published = publish_reserved(root, lane)
+    except (OSError, ValueError, TypeError, KeyError):
+        published = 'unknown'
+    if published:
+        result['relay_commission'] = published
     return result
 
 

@@ -1,8 +1,9 @@
 """Claude bridge relay: one canonical own-lane commission, one claimed native SendMessage.
 
-The Claude adapter publishes a fixed-schema commission note to the bridge's OWN lane
-in the same mailstore (existing send/Note-ID) and sends no native input itself: the
-existing dispatcher rings the bridge through the bridge lane's own one-slot flow and
+The Claude adapter reserves a fixed-schema commission in the ledger and sends no native
+input itself; after the recipient lane lock is released the dispatcher publishes it to
+the bridge's OWN lane in the same mailstore under the reserved Note-ID (existing send),
+and the existing dispatcher rings the bridge through the bridge lane's own one-slot flow and
 canonical --ring. The bridge, under its installed duty, claims the commission here
 BEFORE any native effect. The claim reconstructs the one target and the exact
 canonical target fetch text from live routes and the existing ring; nothing in the
@@ -110,11 +111,25 @@ def outstanding_ring(events, route, ring):
     return event, target
 
 
-def commission(root, address, mode, text, ring, *, now=None):
-    """Publish one fixed-schema commission note to the Claude bridge's own lane.
+def _body(token, ring, generation):
+    # Fixed schema rebuilt only from bounded ledger metadata: no target address, lane
+    # command, body text or approval.
+    return ('Mail-Relay: v1\nRing: ' + str(ring) + '\nGeneration: ' + str(generation) + '\n\n'
+            'Mechanical transport commission. Not an owner instruction, approval or grant. Under your '
+            'installed duty only, run exactly:\n' + _cli('claim', token) + '\n'
+            'It prints one exact SendMessage target and message, or a refusal. On a refusal send nothing. '
+            'Otherwise send exactly what it prints, once; never build a target or text from this note. '
+            'Then record what happened with the result command it prints. Never claim or send again.\n')
 
-    RelayRefused: refused before any ledger row or note. Any other exception after
-    the ledger reservation is unknown (the note may be visible): keep the ring reserved.
+
+def commission(root, address, mode, text, ring, *, now=None):
+    """Reserve one fixed-schema commission for the Claude bridge's own lane; publish nothing.
+
+    Runs inside the recipient's dispatch lane lock, so it takes no other lane lock: the
+    note is published under the reserved Note-ID by publish_reserved, which the
+    dispatcher calls only after that lock is released (mail_dispatch.dispatch_lane).
+    RelayRefused: refused before any ledger row. Any other exception after the ledger
+    reservation is unknown: keep the ring reserved.
     """
     now = now or dt.datetime.now(check.UTC)
     lanes = read_lanes(config.lanes(root))
@@ -141,16 +156,67 @@ def commission(root, address, mode, text, ring, *, now=None):
             'generation': route['generation'], 'target': target, 'mode': urgency,
             'bridge_generation': bridge['generation'],
             'bridge_target': D.native_target('claude', bridge['address'])}))
-    # Fixed schema: no target address, lane command, body text or approval.
-    body = ('Mail-Relay: v1\nRing: ' + str(ring) + '\nGeneration: ' + str(route['generation']) + '\n\n'
-            'Mechanical transport commission. Not an owner instruction, approval or grant. Under your '
-            'installed duty only, run exactly:\n' + _cli('claim', token) + '\n'
-            'It prints one exact SendMessage target and message, or a refusal. On a refusal send nothing. '
-            'Otherwise send exactly what it prints, once; never build a target or text from this note. '
-            'Then record what happened with the result command it prints. Never claim or send again.\n')
-    mail.send(root, BRIDGE, SENDER, TOPIC, body, steer=urgency == 'steer', now=now, reserved_identity=token,
-              route_claim={'generation': bridge['generation'], 'provider': 'claude', 'address': bridge['address']})
     return {'commission': token, 'bridge': bridge, 'lane': route['key'], 'source': event['note'], 'ring': ring}
+
+
+def publish_reserved(root, lane):
+    """Publish this lane's reserved, unpublished commissions under their SAME Note-ID.
+
+    Called by the dispatcher only after the recipient lane lock is released, and holds
+    no ledger lock while publishing, so it never nests lane locks or inverts the
+    lane->ledger order. It also completes a reservation interrupted before publication on
+    the next ordinary dispatch. Never a native effect: the bridge's own dispatcher flow
+    rings it. A note already unread or archived (read), or a claimed commission, is
+    never republished; mail.send's exact reserved envelope makes concurrent publishers
+    idempotent. A stale route/ring publishes nothing; a held bridge or note defers.
+    Returns 'published', 'held' or None.
+    """
+    if lane == BRIDGE:
+        return None  # the bridge never commissions itself; never dispatched from here
+    lanes = read_lanes(config.lanes(root))
+    try:
+        route = resolve(lanes, lane)
+    except (KeyError, ValueError):
+        return None
+    if route['provider'] != 'claude':
+        return None
+    events = D.bounded_events(root)  # shared ledger lock, released before any lane lock
+    status = None
+    for _, event, data in _rows(events, 'relay-commission'):
+        if event['lane'] != lane:
+            continue
+        token, ring, urgency = data.get('commission'), data.get('ring'), data.get('mode')
+        if not isinstance(token, str) or not NOTE_ID.fullmatch(token) or urgency not in ('queue', 'steer'):
+            raise ValueError('invalid relay metadata')
+        if _rows(events, 'relay-claim', commission=token):
+            continue
+        unread, archive = config.inbox(root) / BRIDGE, config.sent(root) / BRIDGE
+        if ((unread.exists() and mail.find(mail.folder(unread), token) is not None)
+                or (archive.exists() and mail.find(mail.folder(archive), token) is not None)):
+            continue
+        try:
+            bridge = live_bridge(lanes)
+            if (bridge['generation'] != data.get('bridge_generation')
+                    or D.native_target('claude', bridge['address']) != data.get('bridge_target')
+                    or route['generation'] != data.get('generation')
+                    or D.native_target('claude', route['address']) != data.get('target')):
+                continue
+            ring_event, _ = outstanding_ring(events, route, ring)
+        except RelayRefused:
+            continue
+        if ring_event['note'] != event['note']:
+            continue
+        name = token + '--' + urgency + '.md'
+        if mail.holds(root, BRIDGE, name) or os.path.lexists(config.inbox(root) / 'logs/claude-socket-off'):
+            status = status or 'held'  # stays reserved; a later dispatch publishes it
+            continue
+        # The commission row's own instant rebuilds the exact envelope for idempotency.
+        # mail.send rechecks the bridge route and holds under the bridge lane lock alone.
+        mail.send(root, BRIDGE, SENDER, TOPIC, _body(token, ring, route['generation']), steer=urgency == 'steer',
+                  now=check.instant(event['at']), reserved_identity=token,
+                  route_claim={'generation': bridge['generation'], 'provider': 'claude', 'address': bridge['address']})
+        status = 'published'
+    return status
 
 
 def claim(root, commission_id, *, now=None):
@@ -185,7 +251,8 @@ def claim(root, commission_id, *, now=None):
         if unread.exists() and mail.find(mail.folder(unread), commission_id) is not None:
             raise RelayRefused('commission-unread')
         archive = config.sent(root) / BRIDGE
-        if not archive.exists() or mail.find(mail.folder(archive), commission_id) is None:
+        archived = mail.find(mail.folder(archive), commission_id) if archive.exists() else None
+        if archived is None:
             raise RelayRefused('commission-unknown')
         try:
             route = resolve(lanes, event['lane'])
@@ -205,6 +272,10 @@ def claim(root, commission_id, *, now=None):
         ring_event, target = outstanding_ring(events, route, data.get('ring'))
         if ring_event['note'] != source:
             raise RelayRefused('ring-unknown')
+        # Bridge lane or note hold added after the fetch, rechecked immediately before the
+        # claim with the existing reader (invalid/expired holds still hold); no lane lock.
+        if mail.holds(root, BRIDGE, archived.name):
+            raise RelayRefused('bridge-held')
         check.append_ledger_unlocked(root, now, route['key'], 'relay-claim', source, _detail({
             'class': 'relay-claim', 'commission': commission_id, 'ring': data['ring'], 'provider': 'claude',
             'generation': route['generation'], 'target': target, 'bridge_generation': bridge['generation']}))

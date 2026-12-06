@@ -10,6 +10,7 @@ os.environ['TRANSMOGRIFY_MAIL_TEST'] = '1'
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 sys.dont_write_bytecode = True
@@ -33,7 +34,7 @@ class Adapter:
     def status(self, address): return 'unknown'
     def ring(self, address, mode, text, attempt):
         def resolve(a):
-            if a == LOCAL: raise A.TransportError('cold-target')
+            if a != CBRIDGE: raise A.TransportError('cold-target')  # only the bridge is warm
             return {'address': a}
         def send(record, body):
             self.sends.append((record['address'], body))
@@ -97,7 +98,7 @@ class Relay(unittest.TestCase):
     def commissions(self):
         return [json.loads(e['detail'])['commission'] for e in self.events('relay-commission')]
     def bridge_unread(self):
-        return sorted(p.name for p in (self.root/'inbox/bridge-claude').iterdir())
+        return sorted(p.name for p in (self.root/'inbox/bridge-claude').iterdir() if C.basename(p.name))
     def refused(self, reason, *args, **kwargs):
         with self.assertRaises(R.RelayRefused) as caught:
             R.claim(self.root, *args, **kwargs)
@@ -105,8 +106,9 @@ class Relay(unittest.TestCase):
 
     def test_durable_own_lane_commission_then_one_claim_rebuilds_exact_target(self):
         self.mail()
-        attempt = self.dispatch()['attempts'][0]
+        lane = self.dispatch(); attempt = lane['attempts'][0]
         self.assertEqual((attempt['path'], attempt['submission'], attempt['ring']), ('claude-bridge', 'submitted', 1))
+        self.assertEqual(lane['relay_commission'], 'published')  # post-lock, same reserved Note-ID
         self.assertNotIn('custody', attempt)  # durable commission is never freed
         self.assertEqual(len(self.bridge_unread()), 1)
         # The fallback itself makes ZERO native sends: no raw bridge wake, nothing to the target.
@@ -219,12 +221,16 @@ class Relay(unittest.TestCase):
         self.assertEqual(len(self.commissions()), 1)
 
     def test_unknown_after_commission_keeps_reservation_and_stays_at_most_once(self):
-        real = R.mail.send
-        def crash(*a, **kw): real(*a, **kw); raise OSError('fixture after link')
+        real = C.append_ledger_unlocked
+        def crash(root, now, lane, event, *rest):
+            real(root, now, lane, event, *rest)
+            if event == 'relay-commission': raise OSError('fixture after reservation')
         self.mail()
-        with patch.object(R.mail, 'send', side_effect=crash):
-            attempt = self.dispatch()['attempts'][0]
+        with patch.object(C, 'append_ledger_unlocked', side_effect=crash):
+            lane = self.dispatch()
+        attempt = lane['attempts'][0]
         self.assertEqual(attempt['submission'], 'unknown'); self.assertNotIn('custody', attempt)
+        self.assertEqual(lane['relay_commission'], 'published')  # the surviving reservation's own Note-ID
         self.assertEqual(self.adapter.sends, [])  # the fallback never sends bridge input
         kept = self.dispatch(61)
         self.assertEqual((kept['attempts'], kept['reason']), ([], 'ring-lease-active'))
@@ -276,6 +282,105 @@ class Relay(unittest.TestCase):
         self.assertEqual((self.commissions(), self.events('relay-claim')), ([], []))
         self.assertEqual(len(self.bridge_unread()), 0)
         self.assertEqual(self.adapter.sends, [])
+
+    def test_bridge_lane_or_note_hold_after_fetch_refuses_claim_even_after_lease(self):
+        self.mail(); self.dispatch(); self.bridge_fetch()
+        [commission] = self.commissions()
+        archived = M.find(R.config.sent(self.root)/R.BRIDGE, commission).name
+        late = self.now+dt.timedelta(seconds=D.QUEUE_LEASE+3600)
+        expired = json.dumps({'owner': 'test', 'reason': 'fixture', 'review_at': C.iso(self.now-dt.timedelta(days=1))})
+        for hold, text in (('logs/hold-bridge-claude', 'held'),                       # invalid lane hold
+                           ('logs/note-hold-bridge-claude--'+archived, 'held'),       # exact note hold
+                           ('state/hold-bridge-claude.json', expired),                # expired, still held
+                           ('state/note-hold-bridge-claude--'+archived+'.json', '{')):  # invalid, still held
+            (self.root/'inbox'/hold).write_text(text)
+            self.refused('bridge-held', commission)
+            self.refused('bridge-held', commission, now=late)
+            self.assertEqual(self.claimed(commission), 'bridge-held')
+            (self.root/'inbox'/hold).unlink()
+        self.assertEqual(self.events('relay-claim'), [])  # no claim row and no printed target
+        self.assertEqual(R.claim(self.root, commission, now=late)['send_message']['to'], LOCAL)
+        self.refused('already-claimed', commission, now=late)
+        self.assertEqual(self.adapter.sends, [])
+
+    def test_publication_interrupted_after_reservation_completes_same_note_id_once(self):
+        self.mail()
+        with patch.object(R.mail, 'send', side_effect=OSError('fixture interrupted before publication')):
+            lane = self.dispatch()
+        self.assertEqual((lane['attempts'][0]['submission'], lane['relay_commission']), ('submitted', 'unknown'))
+        self.assertNotIn('custody', lane['attempts'][0])
+        [commission] = self.commissions()
+        self.assertEqual(self.bridge_unread(), [])
+        # The next ordinary dispatch publishes only the SAME reserved Note-ID; no new ring or effect.
+        kept = self.dispatch(61)
+        self.assertEqual((kept['attempts'], kept['reason'], kept['relay_commission']), ([], 'ring-lease-active', 'published'))
+        self.assertEqual(self.bridge_unread(), [commission+'--queue.md'])
+        self.assertNotIn('relay_commission', self.dispatch(62))
+        self.assertEqual(self.bridge_unread(), [commission+'--queue.md'])
+        self.bridge_fetch()
+        self.assertNotIn('relay_commission', self.dispatch(63))  # already read: never republished
+        self.assertEqual(self.bridge_unread(), [])
+        self.assertEqual(self.claimed(commission), LOCAL)
+        self.compact()
+        self.assertEqual(self.claimed(commission), 'already-claimed')
+        self.assertNotIn('relay_commission', self.dispatch(64))
+        self.assertEqual((self.bridge_unread(), self.commissions(), len(self.events('relay-claim'))), ([], [commission], 1))
+        self.assertEqual(self.adapter.sends, [])
+
+    def test_held_bridge_at_publication_defers_and_keeps_reservation(self):
+        self.mail()
+        real = C.append_ledger_unlocked
+        def hold_after(root, now, lane, event, *rest):
+            real(root, now, lane, event, *rest)
+            if event == 'relay-commission': (self.root/'inbox/logs/hold-bridge-claude').write_text('held')
+        with patch.object(C, 'append_ledger_unlocked', side_effect=hold_after):
+            lane = self.dispatch()
+        self.assertEqual((lane['attempts'][0]['submission'], lane['relay_commission']), ('submitted', 'held'))
+        self.assertEqual(self.bridge_unread(), [])
+        (self.root/'inbox/logs/hold-bridge-claude').unlink()
+        self.assertEqual(self.dispatch(61)['relay_commission'], 'published')
+        self.assertEqual(self.bridge_unread(), [self.commissions()[0]+'--queue.md'])
+
+    def test_recipient_after_bridge_releases_lock_before_publication_under_maintenance(self):
+        # 'garden' sorts after 'bridge-claude': maintenance holds the bridge and waits on garden
+        # while garden's adapter has reserved its commission. Finite waits; daemon threads.
+        garden = 'local_55555555-5555-4555-8555-555555555555'
+        self.rows['garden'] = dict(zip(L.FIELDS, ('garden', 'garden', '/synthetic/garden', 'operator', 'claude', garden, '', '', 5)))
+        self.publish(); (self.root/'inbox/garden').mkdir()
+        M.send(self.root, 'garden', 'test', 'topic', 'work')
+        reserved, maint_waiting = threading.Event(), threading.Event()
+        real_append, real_lock = C.append_ledger_unlocked, L.directory_lock
+        def append(root, now, lane, event, *rest):
+            real_append(root, now, lane, event, *rest)
+            if event == 'relay-commission':
+                reserved.set()
+                maint_waiting.wait(10)  # maintenance now holds the bridge lane lock
+        @contextlib.contextmanager
+        def watched(directory):
+            if threading.current_thread().name == 'maintain' and Path(directory).name == 'garden':
+                maint_waiting.set()
+            with real_lock(directory) as value:
+                yield value
+        out = {}
+        def run_dispatch():
+            out['dispatch'] = D.dispatch(self.root, lane='garden', now=self.now, adapter_factory=lambda *a: self.adapter)
+        def run_maintain():
+            out['maintain'] = MT.maintain(self.root, 'garden')
+        with patch.object(C, 'append_ledger_unlocked', side_effect=append), patch.object(L, 'directory_lock', watched):
+            dispatcher = threading.Thread(target=run_dispatch, name='dispatch', daemon=True); dispatcher.start()
+            self.assertTrue(reserved.wait(10))
+            maintainer = threading.Thread(target=run_maintain, name='maintain', daemon=True); maintainer.start()
+            dispatcher.join(20); maintainer.join(20)
+        self.assertFalse(dispatcher.is_alive() or maintainer.is_alive(), 'lock-order deadlock')
+        self.assertTrue(maint_waiting.is_set())
+        self.assertTrue(out['maintain']['dry_run'])
+        result = out['dispatch']; self.assertTrue(result['ok'], result)
+        [lane] = result['lanes']
+        self.assertEqual((lane['attempts'][0]['path'], lane['attempts'][0]['submission'], lane['relay_commission']),
+                         ('claude-bridge', 'submitted', 'published'))
+        [commission] = self.commissions()
+        self.assertEqual(self.bridge_unread(), [commission+'--queue.md'])  # exactly one source note
+        self.assertEqual(self.adapter.sends, [])  # no native send, no bridge wake
 
 
 if __name__ == '__main__':

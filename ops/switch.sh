@@ -82,12 +82,12 @@ refuse() {
 # registry (lease and audit included); fails when KEY has no row.
 _sw_row_cb() {
   [ "$OP_KEY" = "$_sw_want" ] || return 0
-  R_FOUND=1 R_NAME=$OP_NAME R_DIR=$OP_DIR R_SID=$OP_SID R_CLIENT=$OP_CLIENT R_AUDIT=${OP_AUDIT:--} R_FAMILY=$OP_FAMILY R_LEASE=$OP_LEASE R_AUDIT_FROM=$OP_AUDIT_FROM
+  R_FOUND=1 R_NAME=$OP_NAME R_DIR=$OP_DIR R_SID=$OP_SID R_CLIENT=$OP_CLIENT R_AUDIT=${OP_AUDIT:--} R_FAMILY=$OP_FAMILY R_LEASE=$OP_LEASE R_AUDIT_FROM=$OP_AUDIT_FROM R_AUDIT_TRANS=$OP_AUDIT_TRANS
   R_MODEL=$(ao_model_value "$OP_DIR" "model.$OP_CLIENT") R_EFFORT=$(ao_model_value "$OP_DIR" "effort.$OP_CLIENT")
   if [ "$OP_LEASE" = held ] && [ "$OP_CLIENT" = agy ]; then R_MODEL=$L_model R_EFFORT=$L_effort; fi
 }
 sw_row() {
-  _sw_want=$1 R_FOUND='' R_NAME='' R_DIR='' R_SID='' R_CLIENT='' R_AUDIT=-
+  _sw_want=$1 R_FOUND='' R_NAME='' R_DIR='' R_SID='' R_CLIENT='' R_AUDIT=- R_FAMILY='' R_LEASE='' R_AUDIT_FROM=- R_AUDIT_TRANS=''
   ao_registry_each _sw_row_cb
   [ -n "$R_FOUND" ]
 }
@@ -124,6 +124,32 @@ sw_grants_gate() {
 # Clients are routing identities; Antigravity does not identify a model family.
 sw_client() { case $1 in claude | codex | agy) return 0 ;; esac; return 1; }
 sw_legacy_client() { case $1 in claude | codex) return 0 ;; esac; return 1; }
+
+# sw_pending_registry_audit KEY TARGET_FAMILY  Return 0 (setting _pa_trans and
+# _pa_to) when KEY has an unresolved registry switch-in audit whose target
+# family differs from TARGET_FAMILY; return 2 when the existing audit record
+# is invalid; return 1 otherwise.
+sw_pending_registry_audit() {
+  _pa_trans='' _pa_to=''
+  ao_audit_read "$1"
+  case $? in
+    0)
+      if [ -n "$A_change" ] && [ "$A_change" != "$A_done" ]; then
+        _pa_trans="$A_from -> $A_to" _pa_to=$A_to
+        [ "$2" != "$A_to" ] && return 0
+        return 1
+      fi ;;
+    2) return 2 ;;
+  esac
+  if [ "$R_AUDIT" = pending ] && [ "$R_AUDIT_FROM" = registry ]; then
+    case $R_AUDIT_TRANS in
+      *' -> '*) _pa_to=${R_AUDIT_TRANS#*' -> '} _pa_trans=$R_AUDIT_TRANS ;;
+      *) _pa_to='' _pa_trans=$R_AUDIT_TRANS ;;
+    esac
+    [ "$2" != "$_pa_to" ] && return 0
+  fi
+  return 1
+}
 
 # ---------------------------------------------------------------- switch
 
@@ -165,6 +191,11 @@ sw_switch() {
   fi
   _to_context=$(ao_model_context "$R_DIR" "$_to" "$_sid") || _to_context=''
   [ -z "$_to_context" ] || _to_family=$(printf '%s\n' "$_to_context" | cut -d ' ' -f 3)
+  sw_pending_registry_audit "$_key" "$_to_family"
+  case $? in
+    0) refuse "pending switch-in audit ($_pa_trans) targets $_pa_to, not $_to_family; record it (lease.sh audit-done) before switching" ;;
+    2) ao_die "$AO_E_FAIL" "existing audit record is invalid; preserve it for owner reconciliation" ;;
+  esac
   _tok=$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')
   {
     printf 'from_client=%s\nfrom_sid=%s\nto_client=%s\nto_sid=%s\nname=%s\n' "$R_CLIENT" "$R_SID" "$_to" "$_sid" "${_name:-$R_NAME}"
@@ -229,6 +260,13 @@ sw_verify() {
   if { [ "$_fc" = agy ] || [ "$_tc" = agy ]; } && [ "$R_LEASE" = held ] &&
     { [ "$R_CLIENT" != "$_tc" ] || [ "$R_SID" != "$_ts" ]; }; then
     sw_say WAIT holder "the outgoing lease still owns routing; finish the ordinary lease handoff before this switch"
+  fi
+  if [ "$R_CLIENT" != "$_tc" ] || [ "$R_SID" != "$_ts" ]; then
+    sw_pending_registry_audit "$_key" "$_tf"
+    case $? in
+      0) sw_say WAIT audit "pending switch-in audit ($_pa_trans) targets $_pa_to, not $_tf; resolve it (lease.sh audit-done) before publishing this route" ;;
+      2) ao_die "$AO_E_FAIL" "existing audit record is invalid; preserve it for owner reconciliation" ;;
+    esac
   fi
   # routing
   if [ "$R_CLIENT" = "$_tc" ] && [ "$R_SID" = "$_ts" ]; then

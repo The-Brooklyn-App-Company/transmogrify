@@ -107,6 +107,15 @@ cr_generic_diagnostic() {
 
 cr_has() { [ -n "$1" ] && [ -n "$(ao_cfg "reviewer_$1_model" '')" ]; }
 
+cr_audit_target() {
+  case ${OP_AUDIT_TRANS:-} in
+    *' -> '*) _cr_to=${OP_AUDIT_TRANS#*' -> '} ;;
+    *) return 1 ;;
+  esac
+  ao_is_family "$_cr_to" || return 1
+  printf '%s\n' "$_cr_to"
+}
+
 cr_pick() {
   _fam=$OP_FAMILY
   if ! ao_is_family "$_fam"; then
@@ -116,12 +125,15 @@ cr_pick() {
   fi
   _preferred=$(cr_opposite "$_fam")
   if [ "$1" = switch ]; then
-    # Only an actually configured incoming-family role can write this report.
+    _target=$(cr_audit_target) || return 1
+    [ "$_fam" = "$_target" ] || return 1
+    # Only an actually configured incoming-family role matching the pending
+    # audit target can write this report.
     # No Gemini driver is invented; its incoming session can use audit-brief.
-    for _candidate in "reviewer_$_fam" reviewer; do
+    for _candidate in "reviewer_$_target" reviewer; do
       [ -n "$(ao_cfg "${_candidate}_model" '')" ] || continue
       _rf=$(cr_role_family "$_candidate") || continue
-      [ "$_rf" = "$_fam" ] || continue
+      [ "$_rf" = "$_target" ] || continue
       role=$_candidate family=incoming; return 0
     done
     return 1
@@ -361,6 +373,12 @@ cr_row() {
     [ -z "$dry_run" ] || printf 'would skip the switch-in audit of %s: its record is unreadable or invalid\n' "$OP_KEY"
   elif [ "$OP_AUDIT" = pending ] && [ -z "$OP_AUDIT_TAG" ]; then
     [ -z "$dry_run" ] || printf 'would record a switch-in audit of %s (%s)\n' "$OP_KEY" "$OP_AUDIT_TRANS"
+  elif [ "$OP_AUDIT" = pending ] && { ! _target=$(cr_audit_target) || [ "$OP_FAMILY" != "$_target" ]; }; then
+    if [ -n "$dry_run" ]; then
+      printf 'would skip the switch-in audit of %s: current family (%s) does not match pending audit target (%s)\n' "$OP_KEY" "$OP_FAMILY" "${_target:-unknown}"
+    else
+      ao_log "$AO_STATE/cross-review.log" "SKIPPED key=$OP_KEY kind=switch: current family ($OP_FAMILY) does not match pending audit target (${_target:-unknown})"
+    fi
   elif [ "$OP_AUDIT" = pending ] && ao_is_family "$OP_FAMILY"; then
     # One report per pending change. Without a reviewer of the incoming
     # family it waits, noted once a week, until one is configured; after

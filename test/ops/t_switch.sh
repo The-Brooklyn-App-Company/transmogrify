@@ -305,12 +305,88 @@ test_family_same_family_switch_preserves_existing_pending_audit() {
   cp "$T/state/audit/alpha" "$T/audit-before"
   printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
   run switch.sh switch alpha --to agy --session conversation-new
+  assert_rc 0
   run switch.sh mark alpha handoff --cold "old conversation unavailable"
   run switch.sh mark alpha models --evidence "owner observed claude opaque high in conversation-new"
   run switch.sh verify alpha
   assert_rc 1
+  assert_has "$T/out" "registry updated: agy conversation-new"
   assert_has "$T/out" "WAIT  switch-in"
   cmp -s "$T/audit-before" "$T/state/audit/alpha" || _fail "same-family move replaced pending audit"
+}
+
+test_family_switch_blocks_new_family_while_pending_audit_targets_other() {
+  mkdir -p "$T/state/audit"
+  # 1) Unfinished claude -> codex audit blocks Codex -> AGY/Claude.
+  printf 'oracle\tOracle\t%s\tsid-oracle\tclaude\nalpha\tAlpha Op\t%s\tsid-codex\tcodex\n' "$T/home" "$T/proj/alpha" >"$T/home/operators/REGISTRY.tsv"
+  printf 'provider=codex\nfrom=claude\nto=codex\nchange=7\nsince=2026-11-19T00:00:00Z\n' >"$T/state/audit/alpha"
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  cp "$T/home/operators/REGISTRY.tsv" "$T/reg-before"
+  cp "$T/state/audit/alpha" "$T/audit-before"
+  run switch.sh switch alpha --to agy --session conversation-claude
+  assert_rc 5
+  assert_has "$T/err" "pending switch-in audit (claude -> codex) targets codex, not claude"
+  assert_no_file "$T/state/switch/alpha"
+  assert_no_file "$T/home/inbox/alpha"
+  cmp -s "$T/reg-before" "$T/home/operators/REGISTRY.tsv" || _fail "refused switch changed registry"
+  cmp -s "$T/audit-before" "$T/state/audit/alpha" || _fail "refused switch changed pending audit"
+  # Same guard in verify when a switch was already open before the audit became pending.
+  rm -f "$T/state/audit/alpha"
+  run switch.sh switch alpha --to agy --session conversation-claude
+  assert_rc 0
+  run switch.sh mark alpha handoff --cold "synthetic outgoing unavailable"
+  run switch.sh mark alpha models --evidence "owner observed claude opaque high in conversation-claude"
+  assert_rc 0
+  cp "$T/audit-before" "$T/state/audit/alpha"
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "WAIT  audit"
+  assert_has "$T/out" "targets codex, not claude"
+  assert_has "$T/out" "WAIT  routing"
+  assert_lacks "$T/out" "registry updated"
+  cmp -s "$T/reg-before" "$T/home/operators/REGISTRY.tsv" || _fail "verify published mismatched family route"
+  cmp -s "$T/audit-before" "$T/state/audit/alpha" || _fail "verify altered pending audit"
+  # Resolving the existing audit unblocks publishing the new family move.
+  printf 'change=7\nsince=2026-11-19T00:00:00Z\nreport=audits/x.md\ncommit=abc123\nat=2026-11-19T00:00:00Z\n' >"$T/state/audit/alpha.done"
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "PASS  routing      registry updated: agy conversation-claude"
+  assert_has "$T/state/audit/alpha" "from=codex"
+  assert_has "$T/state/audit/alpha" "to=claude"
+  assert_has "$T/state/audit/alpha" "change=8"
+  assert_has "$T/out" "WAIT  switch-in"
+  # 2) Symmetric: unfinished codex -> claude audit blocks Claude -> AGY/Codex (and legacy Codex).
+  rm -rf "$T/state/switch/alpha" "$T/state/audit/alpha" "$T/state/audit/alpha.done" "$T/home/inbox/alpha"
+  printf 'oracle\tOracle\t%s\tsid-oracle\tclaude\nalpha\tAlpha Op\t%s\tsid-claude\tclaude\n' "$T/home" "$T/proj/alpha" >"$T/home/operators/REGISTRY.tsv"
+  printf 'provider=claude\nfrom=codex\nto=claude\nchange=7\nsince=2026-11-19T00:00:00Z\n' >"$T/state/audit/alpha"
+  printf 'key=alpha\nfamily.agy=codex\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  cp "$T/home/operators/REGISTRY.tsv" "$T/reg-before"
+  cp "$T/state/audit/alpha" "$T/audit-before"
+  run switch.sh switch alpha --to agy --session conversation-codex
+  assert_rc 5
+  assert_has "$T/err" "pending switch-in audit (codex -> claude) targets claude, not codex"
+  assert_no_file "$T/state/switch/alpha"
+  cmp -s "$T/reg-before" "$T/home/operators/REGISTRY.tsv" || _fail "symmetric refused switch changed registry"
+  cmp -s "$T/audit-before" "$T/state/audit/alpha" || _fail "symmetric refused switch changed pending audit"
+  run switch.sh switch alpha --to codex --session thread-codex
+  assert_rc 5
+  assert_has "$T/err" "targets claude, not codex"
+  assert_no_file "$T/state/switch/alpha"
+  rm -f "$T/state/audit/alpha"
+  run switch.sh switch alpha --to agy --session conversation-codex
+  assert_rc 0
+  run switch.sh mark alpha handoff --cold "synthetic outgoing unavailable"
+  run switch.sh mark alpha models --evidence "owner observed codex opaque high in conversation-codex"
+  assert_rc 0
+  cp "$T/audit-before" "$T/state/audit/alpha"
+  run switch.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "WAIT  audit"
+  assert_has "$T/out" "targets claude, not codex"
+  assert_has "$T/out" "WAIT  routing"
+  assert_lacks "$T/out" "registry updated"
+  cmp -s "$T/reg-before" "$T/home/operators/REGISTRY.tsv" || _fail "symmetric verify published mismatched family route"
+  cmp -s "$T/audit-before" "$T/state/audit/alpha" || _fail "symmetric verify altered pending audit"
 }
 
 test_family_switch_respects_held_lease_and_refuses_unknown_client() {

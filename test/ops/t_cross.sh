@@ -398,4 +398,55 @@ test_r1_generic_custom_weekly_diagnostics_do_not_claim_family() {
   cmp -s "$T/audit-before" "$T/state/audit/beta" || _fail "diagnostic cleared or replaced the pending audit"
 }
 
+test_family_switch_audit_refuses_mismatched_incoming_target() {
+  both_families
+  friday
+  mkdir -p "$T/state/audit" "$T/state/routine/done"
+  # 1) Current family is Claude (AGY), pending audit targets Codex (claude -> codex).
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  printf 'done_model-readback_context=agy sid-alpha claude opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/alpha.fixture"
+  set_client alpha agy
+  printf 'provider=codex\nfrom=claude\nto=codex\nchange=7\nsince=2026-11-19T00:00:00Z\n' >"$T/state/audit/alpha"
+  cp "$T/state/audit/alpha" "$T/audit-alpha"
+  run cross-review.sh --key alpha --dry-run
+  assert_rc 0
+  assert_has "$T/out" "would skip the switch-in audit of alpha: current family (claude) does not match pending audit target (codex)"
+  assert_lacks "$T/out" "(incoming)"
+  assert_lacks "$T/out" "would review alpha (switch"
+  FAKE_OUTPUT='P2 - notes - fixture - inspect' run cross-review.sh --key alpha
+  assert_rc 0
+  assert_no_file "$T/proj/alpha/audits"
+  assert_no_file "$T/state/cross-review/alpha.switch"
+  assert_has "$T/state/cross-review.log" "SKIPPED key=alpha kind=switch: current family (claude) does not match pending audit target (codex)"
+  cmp -s "$T/audit-alpha" "$T/state/audit/alpha" || _fail "mismatched dry/live run altered alpha pending audit"
+  # 2) Symmetric: current family is Codex (AGY), pending audit targets Claude (codex -> claude).
+  printf 'key=beta\nfamily.agy=codex\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/beta/operator.conf"
+  printf 'done_model-readback_context=agy sid-beta codex opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/beta.fixture"
+  set_client beta agy
+  printf 'provider=claude\nfrom=codex\nto=claude\nchange=7\nsince=2026-11-19T00:00:00Z\n' >"$T/state/audit/beta"
+  cp "$T/state/audit/beta" "$T/audit-beta"
+  run cross-review.sh --key beta --dry-run
+  assert_rc 0
+  assert_has "$T/out" "would skip the switch-in audit of beta: current family (codex) does not match pending audit target (claude)"
+  assert_lacks "$T/out" "(incoming)"
+  assert_lacks "$T/out" "would review beta (switch"
+  FAKE_OUTPUT='P2 - notes - fixture - inspect' run cross-review.sh --key beta
+  assert_rc 0
+  assert_no_file "$T/proj/beta/audits"
+  assert_no_file "$T/state/cross-review/beta.switch"
+  assert_has "$T/state/cross-review.log" "SKIPPED key=beta kind=switch: current family (codex) does not match pending audit target (claude)"
+  cmp -s "$T/audit-beta" "$T/state/audit/beta" || _fail "symmetric mismatched run altered beta pending audit"
+  # 3) Once aligned with the pending audit target, incoming-family selection succeeds.
+  printf 'key=alpha\nfamily.agy=codex\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  printf 'done_model-readback_context=agy sid-alpha codex opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/alpha.fixture"
+  run cross-review.sh --key alpha --dry-run
+  assert_rc 0
+  assert_has "$T/out" "would review alpha (switch, 30 days) with reviewer_codex (incoming)"
+  printf 'key=beta\nfamily.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >"$T/proj/beta/operator.conf"
+  printf 'done_model-readback_context=agy sid-beta claude opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/beta.fixture"
+  run cross-review.sh --key beta --dry-run
+  assert_rc 0
+  assert_has "$T/out" "would review beta (switch, 30 days) with reviewer_claude (incoming)"
+}
+
 ao_test_main "$0"

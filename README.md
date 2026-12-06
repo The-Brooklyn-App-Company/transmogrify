@@ -87,9 +87,10 @@ in [Architecture](docs/operations/architecture.md) and
   faster path fails, automatic restoration of the fast path once healthy, and
   an explicit alarm and owner when a capability cannot recover
   ([K-37](kit/KIT.md), [Product contract](docs/PRODUCT.md#the-experience)).
-- **One outstanding nudge and unknown-outcome custody:** later work coalesces
-  while a target already has an outstanding nudge; manual fetch, urgency
-  changes, restarts or elapsed leases do not silently buy another reservation.
+- **Coalescing target and current fence:** the design target is one outstanding
+  nudge per native target across fetch epochs and urgency. The released fence
+  covers one queued handoff; urgent native steering bypasses that queue. The
+  global single-reservation behavior still requires native acceptance.
   Cooperative fetch acknowledgment is distinct from provider-consumed receipt.
   Unknown sends or mutations are preserved and reconciled rather than replayed
   for a cleaner status ([K-28](kit/KIT.md),
@@ -172,8 +173,9 @@ and removal: [Troubleshooting](docs/TROUBLESHOOTING.md#installation-and-upgrades
 
 ### First run
 
-Run the read-only doctor first, then follow only the layers you want, one
-consented step at a time:
+Run the setup doctor first. It checks compatibility and may initialize local
+registry and compatibility receipts or clean up obsolete attachment settings.
+Then follow only the layers you want, one consented step at a time:
 
 ```bash
 export SKILL_ROOT="$HOME/.agents/skills/transmogrify"   # Claude-only: $HOME/.claude/skills/transmogrify

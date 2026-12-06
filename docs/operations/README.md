@@ -151,7 +151,8 @@ Start-to-finish setup: [docs/operations/manual.md](manual.md).
    [mailroom](mailroom.md),
    [grants](grants.md) (approvals that follow an operator),
    [adopting](adopting.md) (a second person, their own machine),
-   [continuity](continuity.md), and the
+   [continuity](continuity.md),
+   [file delivery and session helpers](file-delivery.md), and the
    [scripts reference](../../ops/README.md).
 
 ## What is proven

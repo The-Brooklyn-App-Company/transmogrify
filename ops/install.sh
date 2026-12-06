@@ -568,12 +568,14 @@ inst_sync() {
   ao_load --no-state
   # shellcheck disable=SC1091 # followed from the scripts and checked itself
   . "$AO_SCRIPTS/lib/registry.sh"
+  oracle_top=$(inst_top "$AO_HOME") || oracle_top=
+  [ -n "$oracle_top" ] && [ "$oracle_top" = "$(CDPATH='' cd -- "$AO_HOME" && pwd -P)" ] ||
+    ao_die "$AO_E_USAGE" "sync needs the Oracle home to be its own Git worktree root; establish it with install.sh oracle before syncing"
   if [ -z "$dry_run" ]; then
     mkdir -p "$AO_STATE" || ao_die "$AO_E_FAIL" "cannot create $AO_STATE"
     ao_lock registry || ao_die "$AO_E_USAGE" "the registry is being changed by another command; try again"
   fi
   inst_kit_facts
-  oracle_top=$(git -C "$AO_HOME" rev-parse --show-toplevel 2>/dev/null) && oracle_top=$(CDPATH='' cd -- "$oracle_top" && pwd -P) || oracle_top=
   sync_steps=$(ao_tmp steps)
   ao_registry_each inst_sync_row
   inst_commit "$AO_HOME" "Sync operator homes for $v_sync"

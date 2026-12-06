@@ -288,6 +288,38 @@ test_a_home_another_repository_tracks_is_not_committed() {
   outer_unchanged
 }
 
+test_sync_refuses_an_oracle_home_that_is_not_its_own_repository() {
+  fresh
+  outer_repo
+  n=$o/nest
+  run install.sh oracle "$n/oracle"
+  assert_rc 0
+  printf 'work_root=%s\n' "$T/src" >>"$AO_PROFILE"
+  run install.sh operator web --name Web
+  assert_rc 0
+  # Both homes stay populated but lose their own repositories: inside the
+  # unrelated outer repository, untracked by it.
+  own_repo "$n/oracle" || return 0
+  own_repo "$n/web" || return 0
+  rm -rf "$n/oracle/.git" "$n/web/.git"
+  printf 'state_dir=%s\n' "$T/sync-state" >>"$AO_PROFILE"
+  cp "$n/oracle/operators/REGISTRY.tsv" "$T/registry.before"
+  cp "$n/web/operator.conf" "$T/web.conf.before"
+  head=$(git -C "$o" rev-parse HEAD)
+  run install.sh sync codex
+  assert_rc 2
+  assert_has "$T/err" "sync needs the Oracle home to be its own Git worktree root"
+  # Refused before the lock and before any row is written.
+  assert_no_file "$T/sync-state"
+  assert_eq "$(cat "$n/oracle/operators/REGISTRY.tsv")" "$(cat "$T/registry.before")" "registry bytes"
+  assert_eq "$(cat "$n/web/operator.conf")" "$(cat "$T/web.conf.before")" "web operator.conf bytes"
+  assert_no_file "$n/oracle/operator.conf"
+  assert_no_file "$n/oracle/.git"
+  assert_no_file "$n/web/.git"
+  assert_eq "$(git -C "$o" rev-parse HEAD)" "$head" "outer HEAD"
+  outer_unchanged
+}
+
 test_sync_brings_a_second_client_up_to_date() {
   oracle_home
   run install.sh operator web --name Web

@@ -244,7 +244,7 @@ def publish_diagnostic(root, lane, path, now, *, recovered=False):
                 if (not isinstance(episode, dict) or type(episode.get('published')) is not bool
                         or not isinstance(episode.get('note_id'), str)
                         or not episode['note_id'].startswith(prefix)
-                        or not re.fullmatch('[0-9a-f]{32}\.md', episode['note_id'][len(prefix):])):
+                        or not re.fullmatch(r'[0-9a-f]{32}\.md', episode['note_id'][len(prefix):])):
                     raise ValueError('diagnostic marker invalid')
                 name = episode['note_id']
                 if episode['published']:

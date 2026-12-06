@@ -103,7 +103,7 @@ test_history_runner_uses_shared_chooser_and_fails_truthfully_without_clt() {
   assert_has "$T/out" "noop:$AO_TEST_SHELL"
   assert_has "$T/out" "FAILURES"
   assert_lacks "$T/out" "ALL PASSED"
-  assert_has "$T/err" "history module checks unavailable: supported Python 3 required"
+  assert_has "$T/err" "mail/history checks unavailable: supported Python 3 required"
   assert_no_file "$T/stub-probed"
   assert_no_file "$HOME/.continuity"
 
@@ -115,7 +115,7 @@ test_history_runner_uses_shared_chooser_and_fails_truthfully_without_clt() {
   assert_rc 1
   assert_has "$T/out" "FAILURES"
   assert_lacks "$T/out" "ALL PASSED"
-  assert_has "$T/err" "history module checks unavailable: supported Python 3 required"
+  assert_has "$T/err" "mail/history checks unavailable: supported Python 3 required"
   assert_no_file "$T/stub-probed"
 
   printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\n' "$T/clt-py.log" >"$T/clt/usr/bin/python3"

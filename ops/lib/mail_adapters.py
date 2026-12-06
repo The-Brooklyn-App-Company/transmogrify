@@ -23,10 +23,11 @@ from mail_lanes import read_lanes, resolve
 
 CODEX = os.environ.get('AO_MAIL_CODEX_CLI', 'codex')
 NODE = os.environ.get('AO_MAIL_NODE', 'node')
-OPEN = '/usr/bin/open'
 TEXT_LIMIT = 24 * 1024  # Staged ceiling, not measured provider admission.
 TRANSPORT_LIMIT = 32 * 1024
 SESSION_LIMIT = 1000
+RING_LIMIT = 2**31 - 1  # Mirrored exactly in codex-mail-helper.cjs.
+RING_SUFFIX = re.compile(r' --ring ([1-9][0-9]{0,9})\Z')
 ERROR_REASONS = {'process-timeout','process-unavailable','bridge-identity','invalid-address',
     'invalid-ring','text-limit','session-scan-limit','session-identity','cold-target',
     'session-ambiguous','session-protocol','socket-identity','peer-key','socket-connect',
@@ -72,16 +73,27 @@ def validate(address, mode, text, attempt, provider):
         raise TransportError('text-limit')
 
 
+def valid_ring(number):
+    return type(number) is int and 1 <= number <= RING_LIMIT
+
+
+def ring_number(text):
+    """The dispatcher's existing doorbell number, read from its canonical fetch suffix.
+
+    Correlation only: the helper rebuilds the whole canonical command with this number
+    and refuses any difference, so nothing else in the payload is trusted.
+    """
+    match = RING_SUFFIX.search(text)
+    number = int(match.group(1)) if match else 0
+    if not valid_ring(number):
+        raise TransportError('invalid-ring')
+    return number
+
+
 def codex_queue(address, text, runner=run):
-    # No --resume: its exit status is not trustworthy delivery evidence.
-    error = None
-    try:queued = runner([CODEX, 'queue', '--thread', address, '--message', text], timeout=7)
-    except TransportError as caught:error=caught;queued=2
-    # An ambiguous queue call may still have enqueued. Activation carries no
-    # content and is still attempted; it never resubmits the message.
-    activated = runner([OPEN, '-g', '-b', 'com.openai.codex', 'codex://threads/'+address], timeout=5)
-    if error:raise error
-    return queued == 0 and activated == 0
+    # No --resume: its exit status is not trustworthy delivery evidence. No GUI
+    # open or application activation. A zero exit is a process outcome only.
+    return runner([CODEX, 'queue', '--thread', address, '--message', text], timeout=7) == 0
 
 
 def helper_folder(root, create=False):
@@ -135,11 +147,15 @@ def helper_alive(root, row, *, now=None, pid_check=None):
         return False
 
 
-def publish_native(root, row, address, text):
+def publish_native(root, row, address, text, ring):
+    if not valid_ring(ring):
+        raise TransportError('invalid-ring')
     directory = helper_folder(root)
-    # Transport envelope only. No note identity, receipt, journal or replay state.
+    # Transport envelope only. The ring is the dispatcher's existing doorbell number,
+    # carried so the helper can rebuild the exact canonical fetch. No note identity,
+    # receipt, journal or replay state.
     data = json.dumps({'version': 1, 'bridge': row['address'], 'generation': row['generation'],
-                       'address': address, 'text': text}, separators=(',', ':')).encode()
+                       'address': address, 'ring': ring, 'text': text}, separators=(',', ':')).encode()
     if len(data) > TRANSPORT_LIMIT:
         raise TransportError('text-limit')
     fd, tmp = tempfile.mkstemp(prefix='.ring-', dir=directory)
@@ -147,31 +163,50 @@ def publish_native(root, row, address, text):
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(data);stream.flush();os.fsync(stream.fileno())
-        os.link(tmp, target);check.sync_dir(directory)
-    finally:
-        os.unlink(tmp)
+        os.link(tmp, target)
+    except BaseException:
+        os.unlink(tmp)  # Never linked under a helper-scanned name: not published.
+        raise
+    # The request is now visible to the helper. Any later failure is unknown, never not-sent.
+    durable = True
+    try:check.sync_dir(directory)
+    except OSError:durable = False
+    try:os.unlink(tmp)
+    except OSError:durable = False
+    if not durable:
+        raise TransportError('publication-unknown')
 
 
 def codex_ring(root, address, mode, text, attempt, *, runner=run, alive=helper_alive, publish=publish_native):
     validate(address,mode,text,attempt,'codex')
-    # Routine primary queue never resolves or depends on the native bridge.
-    wants_native = mode == 'steer' or attempt == 2
-    reason = 'requested'
-    if wants_native:
-        try:
-            row = bridge(root,'codex')
-            if alive(root,row):
-                publish(root,row,address,text)
-                return {'path':'codex-native','reason':'requested' if mode=='steer' else 'second-path',
-                        'fallback_count':0,'outcome':'submitted'}
-        except (OSError,ValueError,TransportError):
-            pass
-        reason = 'helper-unavailable' if mode=='steer' else 'second-path-unavailable'
-    try:ok = codex_queue(address,text,runner)
+    ring = ring_number(text)
+    try:row = bridge(root,'codex')
+    except (OSError,ValueError,KeyError,TransportError):row = None
+    if row is not None and row['address'].lower() == address.lower():
+        # The helper never targets its own bridge; only that lane keeps the CLI queue.
+        try:ok = codex_queue(address,text,runner)
+        except TransportError as error:
+            return {'path':'codex-queue','reason':error_reason(error),'fallback_count':0,'outcome':'unavailable'}
+        return {'path':'codex-queue','reason':'requested','fallback_count':0,
+                'outcome':'returned-zero' if ok else 'returned-nonzero'}
+    # Operators/Oracle: the existing healthy native helper for queue and steer alike.
+    # Dispatch distrusts their CLI queue, so a missing helper or a refusal before any
+    # visible write is typed not-sent (freed for the cooldown retry), never a CLI send.
+    not_sent = {'path':'codex-native','reason':'helper-unavailable','fallback_count':0,'outcome':'unavailable'}
+    try:available = row is not None and alive(root,row) is True
+    except (OSError,ValueError,KeyError,TypeError,TransportError):available = False
+    if not available:
+        return not_sent
+    try:publish(root,row,address,text,ring)
     except TransportError as error:
-        return {'path':'codex-queue','reason':error_reason(error),'fallback_count':int(wants_native),'outcome':'unavailable'}
-    return {'path':'codex-queue','reason':reason,'fallback_count':int(wants_native),
-            'outcome':'returned-zero' if ok else 'returned-nonzero'}
+        if str(error) == 'publication-unknown':
+            # Possibly visible to the helper: never a fallback or second send.
+            return {'path':'codex-native','reason':'unknown','fallback_count':0,'outcome':'unknown'}
+        return {**not_sent,'reason':str(error) if str(error) in ('text-limit','invalid-ring') else 'helper-unavailable'}
+    except (OSError,ValueError):
+        return not_sent
+    return {'path':'codex-native','reason':'requested' if attempt == 1 else 'second-path',
+            'fallback_count':0,'outcome':'submitted'}
 
 
 def codex_ensure(root, *, runner=run, alive=helper_alive):
@@ -310,7 +345,7 @@ def main(provider,argv=None):
             result={'path':'claude-bridge','reason':'no-helper-required' if available else 'bridge-cold',
                     'fallback_count':0,'outcome':'available' if available else 'unavailable'}
         print(json.dumps(result,sort_keys=True))
-        return 0 if result.get('outcome') not in ('returned-nonzero','unavailable') else 2
+        return 0 if result.get('outcome') not in ('returned-nonzero','unavailable','unknown') else 2
     except (OSError,ValueError,KeyError,TypeError,TransportError) as error:
         reason=error_reason(error)
         print(json.dumps({'path':'none','outcome':'unavailable','reason':reason,'fallback_count':0},sort_keys=True))

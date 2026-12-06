@@ -23,6 +23,7 @@ ID='22222222-2222-4222-8222-222222222222'
 BRIDGE='33333333-3333-4333-8333-333333333333'
 LOCAL='local_11111111-1111-4111-8111-111111111111'
 CBRIDGE='local_44444444-4444-4444-8444-444444444444'
+RING_TEXT='You have mail. Run: env AO_PROFILE=/synthetic/profile /synthetic/mail next --lane alpha --gen 7 --provider codex --address '+ID+' --ring 9'
 
 
 class Adapters(unittest.TestCase):
@@ -98,36 +99,88 @@ class Adapters(unittest.TestCase):
         with patch.object(A.config,'helper',return_value=Path('/synthetic/path with space/helper.cjs')),patch.object(A.os,'kill'),patch.object(A.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout=b'unattested')):
             with self.assertRaises(A.TransportError):A.helper_alive(self.root,row,now=now)
 
-    def test_codex_queue_works_without_bridge_table_and_activates_exact_target(self):
+    def no_effect(self,*a,**kw):self.fail('effect')
+    def test_codex_operator_without_bridge_table_is_typed_not_sent_no_cli_or_gui(self):
         (self.root/'operators/LANES.tsv').unlink()
-        result=A.codex_ring(self.root,ID,'queue','mail next',1,runner=self.runner)
-        self.assertEqual(result['path'],'codex-queue');self.assertEqual(result['fallback_count'],0)
-        self.assertEqual(self.calls[0][0],[A.CODEX,'queue','--thread',ID,'--message','mail next'])
-        self.assertEqual(self.calls[1][0],[A.OPEN,'-g','-b','com.openai.codex','codex://threads/'+ID])
-        self.assertNotIn('--resume',self.calls[0][0])
-    def test_codex_steer_and_second_queue_use_native_helper_no_cli(self):
-        for mode,attempt in (('steer',1),('queue',2)):
-            published=[]
-            result=A.codex_ring(self.root,ID,mode,'exact words',attempt,runner=self.runner,
-                 alive=lambda *a:True,publish=lambda *a:published.append(a))
-            self.assertEqual(result['path'],'codex-native');self.assertEqual(published[0][-2:],(ID,'exact words'))
+        for mode in ('queue','steer'):
+            result=A.codex_ring(self.root,ID,mode,RING_TEXT,1,runner=self.runner,alive=self.no_effect,publish=self.no_effect)
+            self.assertEqual(result,{'path':'codex-native','reason':'helper-unavailable','fallback_count':0,'outcome':'unavailable'})
         self.assertEqual(self.calls,[])
-    def test_codex_missing_helper_fallback_has_honest_safe_class(self):
-        result=A.codex_ring(self.root,ID,'queue','fetch',2,runner=self.runner,alive=lambda *a:False)
-        self.assertEqual(result['reason'],'second-path-unavailable');self.assertEqual(result['fallback_count'],1)
-        result=A.codex_ring(self.root,ID,'steer','fetch',1,runner=self.runner,alive=lambda *a:False)
-        self.assertEqual(result['reason'],'helper-unavailable')
-    def test_nonzero_queue_still_attempts_activation_not_delivery(self):
-        def run(argv,timeout):self.calls.append(argv);return 2 if argv[0]==A.CODEX else 0
-        self.assertFalse(A.codex_queue(ID,'fetch',run));self.assertEqual(len(self.calls),2)
-    def test_queue_timeout_still_activates_without_requeue(self):
-        def runner(argv,timeout):
-            self.calls.append(argv)
-            if argv[0]==A.CODEX:raise A.TransportError('process-timeout')
-            return 0
-        result=A.codex_ring(self.root,ID,'steer','fetch',1,runner=runner,alive=lambda *a:False)
-        self.assertEqual(len(self.calls),2);self.assertEqual(result['reason'],'process-timeout')
-        self.assertEqual(result['fallback_count'],1)
+        self.assertFalse(hasattr(A,'OPEN'))
+    def test_codex_queue_and_steer_prefer_healthy_native_helper_with_exact_ring(self):
+        for mode,attempt in (('queue',1),('steer',1),('queue',2)):
+            published=[]
+            result=A.codex_ring(self.root,ID,mode,RING_TEXT,attempt,runner=self.runner,
+                 alive=lambda *a:True,publish=lambda *a:published.append(a))
+            self.assertEqual(result['path'],'codex-native');self.assertEqual(result['outcome'],'submitted')
+            self.assertEqual(result['reason'],'requested' if attempt==1 else 'second-path')
+            self.assertEqual(published[0][-3:],(ID,RING_TEXT,9))
+        self.assertEqual(self.calls,[])
+    def test_codex_missing_or_unattested_helper_is_typed_not_sent_never_cli(self):
+        def unattested(*a):raise A.TransportError('helper-identity-unattested')
+        for alive in (lambda *a:False,unattested,lambda *a:1):
+            for mode,attempt in (('queue',1),('steer',1),('queue',2)):
+                result=A.codex_ring(self.root,ID,mode,RING_TEXT,attempt,runner=self.runner,alive=alive,publish=self.no_effect)
+                self.assertEqual(result,{'path':'codex-native','reason':'helper-unavailable','fallback_count':0,'outcome':'unavailable'})
+        self.assertEqual(self.calls,[])
+    def test_codex_queue_is_one_cli_call_without_activation_or_resume(self):
+        def run(argv,timeout):self.calls.append(argv);return 2
+        self.assertFalse(A.codex_queue(ID,'fetch',run))
+        self.assertEqual(self.calls,[[A.CODEX,'queue','--thread',ID,'--message','fetch']])
+    def test_bridge_target_keeps_cli_queue_only_and_timeout_never_requeues(self):
+        text=RING_TEXT.replace(ID,BRIDGE)
+        result=A.codex_ring(self.root,BRIDGE.upper(),'steer',text,1,runner=self.runner,alive=self.no_effect,publish=self.no_effect)
+        self.assertEqual(result,{'path':'codex-queue','reason':'requested','fallback_count':0,'outcome':'returned-zero'})
+        self.assertEqual([c[0] for c in self.calls],[[A.CODEX,'queue','--thread',BRIDGE.upper(),'--message',text]])
+        self.calls.clear()
+        def runner(argv,timeout):self.calls.append(argv);raise A.TransportError('process-timeout')
+        result=A.codex_ring(self.root,BRIDGE,'queue',text,1,runner=runner,alive=self.no_effect,publish=self.no_effect)
+        self.assertEqual(len(self.calls),1);self.assertEqual(result['reason'],'process-timeout')
+        self.assertEqual(result['outcome'],'unavailable');self.assertEqual(result['fallback_count'],0)
+    def test_ring_mismatch_or_malformed_refuses_before_any_effect(self):
+        base=RING_TEXT[:-len(' --ring 9')]
+        for text in (base,base+' --ring 0',base+' --ring 09',base+' --ring -9',base+' --ring 9.5',
+                     base+' --ring '+str(A.RING_LIMIT+1),base+' --ring 99999999999',base+' --ring 9\n',
+                     base+' --ring 9 ',base+' --ring  9',base+' --ring=9',base+' --ring ９'):
+            with self.assertRaisesRegex(A.TransportError,'^invalid-ring$'):
+                A.codex_ring(self.root,ID,'queue',text,1,runner=self.no_effect,alive=self.no_effect,publish=self.no_effect)
+        self.assertEqual(A.ring_number(base+' --ring '+str(A.RING_LIMIT)),A.RING_LIMIT)
+        row=A.bridge(self.root,'codex')
+        for ring in (None,0,-1,True,9.0,'9',A.RING_LIMIT+1):
+            with self.assertRaisesRegex(A.TransportError,'^invalid-ring$'):A.publish_native(self.root,row,ID,RING_TEXT,ring)
+        self.assertEqual(list(A.helper_folder(self.root).iterdir()),[])
+    def test_dispatcher_canonical_ring_command_reaches_envelope_exactly(self):
+        import mail_dispatch as D
+        route={'key':'alpha','generation':7,'provider':'codex','address':ID}
+        text='You have mail. Run: '+D.command(self.root,route,9)
+        result=A.codex_ring(self.root,ID,'queue',text,1,runner=self.no_effect,alive=lambda *a:True)
+        self.assertEqual(result['outcome'],'submitted')
+        files=list(A.helper_folder(self.root).iterdir());self.assertEqual(len(files),1)
+        data=json.loads(files[0].read_text())
+        self.assertEqual((data['ring'],data['text'],data['address']),(9,text,ID))
+    def test_prelink_failure_is_not_sent_and_leaves_nothing_scannable(self):
+        with patch.object(A.os,'link',side_effect=OSError('fixture')):
+            result=A.codex_ring(self.root,ID,'queue',RING_TEXT,1,runner=self.no_effect,alive=lambda *a:True)
+        self.assertEqual(result,{'path':'codex-native','reason':'helper-unavailable','fallback_count':0,'outcome':'unavailable'})
+        self.assertEqual(list(A.helper_folder(self.root).iterdir()),[])
+    def test_publication_unknown_never_falls_back_or_resends(self):
+        with patch.object(A.check,'sync_dir',side_effect=OSError('fixture')):
+            result=A.codex_ring(self.root,ID,'steer',RING_TEXT,1,runner=self.no_effect,alive=lambda *a:True)
+        self.assertEqual(result,{'path':'codex-native','reason':'unknown','fallback_count':0,'outcome':'unknown'})
+        files=list(A.helper_folder(self.root).iterdir())
+        self.assertEqual(len(files),1);self.assertRegex(files[0].name,r'^[0-9a-f]{32}\.json$')
+        published=[]
+        def unknown(*a):published.append(a);raise A.TransportError('publication-unknown')
+        result=A.codex_ring(self.root,ID,'queue',RING_TEXT,1,runner=self.no_effect,alive=lambda *a:True,publish=unknown)
+        self.assertEqual(result['outcome'],'unknown');self.assertEqual(len(published),1)
+    def test_unknown_outcome_exits_nonzero_and_returned_zero_is_not_consumption(self):
+        import contextlib,io
+        for outcome,code in (('unknown',2),('unavailable',2),('submitted',0)):
+            report={'path':'codex-native','reason':'unknown','fallback_count':0,'outcome':outcome}
+            out=io.StringIO()
+            with patch.object(A.config,'root',return_value=self.root),patch.object(A,'codex_ring',return_value=report),contextlib.redirect_stdout(out):
+                self.assertEqual(A.main('codex',['ring',ID,'queue',RING_TEXT,'1']),code)
+            self.assertEqual(json.loads(out.getvalue()),report)
 
     def test_codex_rearm_exact_bridge_only_no_lane_target(self):
         result=A.codex_ensure(self.root,runner=self.runner,alive=lambda *a:False)
@@ -142,11 +195,11 @@ class Adapters(unittest.TestCase):
         with self.assertRaises(A.TransportError):A.codex_ensure(self.root,runner=self.runner)
         self.assertEqual(self.calls,[])
     def test_transient_publication_contains_no_note_state_and_is_atomic(self):
-        row=A.bridge(self.root,'codex');A.publish_native(self.root,row,ID,'exact request')
+        row=A.bridge(self.root,'codex');A.publish_native(self.root,row,ID,'exact request',9)
         files=list(A.helper_folder(self.root).iterdir())
         self.assertEqual(len(files),1)
-        data=json.loads(files[0].read_text());self.assertEqual(set(data),{'version','bridge','generation','address','text'})
-        self.assertEqual(data['text'],'exact request')
+        data=json.loads(files[0].read_text());self.assertEqual(set(data),{'version','bridge','generation','address','ring','text'})
+        self.assertEqual(data['text'],'exact request');self.assertEqual(data['ring'],9)
     def test_helper_identity_fresh_matching_pid_metadata_only(self):
         row=A.bridge(self.root,'codex');now=dt.datetime.now(C.UTC)
         p=A.helper_folder(self.root)/'helper.json'

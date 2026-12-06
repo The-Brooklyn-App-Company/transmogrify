@@ -210,7 +210,7 @@ def parse_json_bytes(raw):
         data = json.loads(text, object_pairs_hook=no_duplicates, parse_constant=no_constants)
     except CapabilityError:
         raise
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         raise CapabilityError('invalid-json') from None
     if not isinstance(data, dict):
         raise CapabilityError('json-object-required')

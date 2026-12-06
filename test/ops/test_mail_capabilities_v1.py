@@ -567,6 +567,7 @@ class MailCapabilities(unittest.TestCase):
             (b'null', 'json-object-required'),
             (b'{"schema_version": NaN}', 'invalid-json'),
             (b'{not-json', 'invalid-json'),
+            (b'{"deep":' + b'[' * 2000 + b'0' + b']' * 2000 + b'}', 'invalid-json'),
             (
                 (
                     '{"schema_version":1,"schema_version":1,"capability":"claude-artifact","operation":"publish",'

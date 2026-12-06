@@ -17,7 +17,9 @@ from mail_lanes import read_lanes, resolve, fetch_admitted
 
 # Ring custody: at most ONE reserved input per exact native target, across lanes,
 # fetch epochs and urgency. The lease only times the existing not-consuming alarm;
-# it never buys a second ring. Release: an exact cooperative fetch ack, a proven
+# it never buys a second ring by itself. Evidence-gated unclaimed G1 cancellation
+# records proven not-sent custody; expiry alone never releases a ring.
+# Release: an exact cooperative fetch ack, a proven
 # refused-before-write outcome, or the committed route transition (LANES generation
 # CAS) that ended the ring's route. A release is never native consumption.
 STEER_LEASE = 5 * 60
@@ -443,16 +445,30 @@ def transition_report(root, route, released):
 
 
 def dispatch_lane(root, lane, adapter_factory, now):
-    alarm = []
-    result = _dispatch_lane_locked(root, lane, adapter_factory, now, alarm)
+    alarm, recovery = [], []
+    result = _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery)
+    if recovery:
+        # Expired G1 candidate: cancel only now, with the recipient lane lock released
+        # (mail_relay.cancel_unclaimed: bridge lane -> ledger, serialized with publication),
+        # then ONE bounded ordinary re-entry that rereads route, holds, custody and lease
+        # under the lane lock and never cancels again. A refusal re-enters to the alarm.
+        route, ring = recovery[0]
+        from mail_relay import cancel_unclaimed
+        try:
+            cancelled = cancel_unclaimed(root, route, ring, now=now)
+        except (OSError, ValueError, TypeError, KeyError):
+            cancelled = None
+        result = _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, None)
+        if cancelled:
+            result['relay_cancelled'] = {'ring': ring, 'custody': 'not-sent'}
     if result.get('parked'):
         return result
     if alarm:
         # notify takes the Oracle inbox lock: publish only after the lane lock is released,
-        # or dispatching the Oracle lane itself would wait on its own lock forever.
+        # or dispatching the oracle lane itself would wait on its own lock forever.
         result['oracle_note'] = consumption_alarm(root, now, lane, *alarm)
-    # Same seam for the Claude relay: a commission reserved under this lane's lock is
-    # published to the bridge lane only now, with no lane lock held (never nested
+    # Same seam for the Claude relay: a commission reserved while this lane's lock was
+    # held is published to the bridge lane only now, with no lane lock held (never nested
     # cross-lane locks), also completing one interrupted before publication. Unknown
     # keeps the reservation; it never replays a native effect or dispatches the bridge.
     from mail_relay import publish_reserved
@@ -465,7 +481,7 @@ def dispatch_lane(root, lane, adapter_factory, now):
     return result
 
 
-def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm):
+def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None):
     with mail.lane_lock(root, lane) as directory:
         lanes = read_lanes(config.lanes(root))
         route = resolve(lanes, lane)
@@ -591,6 +607,15 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm):
             if now < expires:
                 result['reason'] = 'ring-lease-active'
                 result['lease_expires'] = check.iso(expires)
+                return result
+            # Expired: only this lane's one reserved ring, if the ledger proves it a
+            # pre-target-write, still-unclaimed G1 commission, may be invalidated, and
+            # only by dispatch_lane after this lane lock is released (never nested with
+            # the bridge lane). Its recorded not-sent custody frees that ring for the one
+            # ordinary re-entry. Anything else keeps the alarm only.
+            if (recovery is not None and len(reserved) == 1 and last['lane'] == route['key']
+                    and route['provider'] == 'claude'):
+                recovery.append((route, last['ring']))
                 return result
             result['reason'] = 'lane-not-consuming-input'
             waiting()

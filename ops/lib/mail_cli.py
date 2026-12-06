@@ -125,6 +125,19 @@ def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_ide
     resolve(read_lanes(config.lanes(root)), lane)
     if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
         raise ValueError('from and topic must be nonempty single lines')
+    if reserved_identity is not None and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}', reserved_identity):
+        raise ValueError('invalid reserved note identity')
+    with lane_lock(root, lane, create=True):
+        return _send_locked(root, lane, sender, topic, body, steer=steer, now=now,
+                            reserved_identity=reserved_identity, route_claim=route_claim)
+
+
+def _send_locked(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
+    key(lane)
+    from mail_lanes import resolve
+    resolve(read_lanes(config.lanes(root)), lane)
+    if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
+        raise ValueError('from and topic must be nonempty single lines')
     now = now or dt.datetime.now(check.UTC)
     token = reserved_identity or now.strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex
     if reserved_identity is not None and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}', reserved_identity):
@@ -132,37 +145,37 @@ def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_ide
     urgency = 'steer' if steer else 'queue'
     name = token + '--' + urgency + '.md'
     text = ('# ' + topic + '\n\nFrom: ' + sender + '\nWritten: ' + check.iso(now) + '\nNote-ID: ' + token + '\n\n' + body)
-    with lane_lock(root, lane, create=True) as directory:
-        if route_claim is not None and not validate_caller(read_lanes(config.lanes(root)), lane,
-                route_claim['generation'], route_claim['provider'], route_claim['address']):
-            raise ValueError('route changed before publication')
-        archive = config.sent(root) / lane
-        if archive.exists():
-            folder(archive)
-        existing = [p for p in (find(directory, token), find(archive, token) if archive.exists() else None) if p]
-        if existing:
-            if reserved_identity is None:
-                raise FileExistsError('note identity already exists')
-            # An existing reserved publication, including a fetched archive, is
-            # idempotent only for the exact envelope; never resurrect it unread.
-            for path in existing:
-                if path.parent == directory and holds(root, lane, path.name):
-                    raise ValueError('reserved publication held')
-                if path.name != name or check.regular(path).st_size != len(text.encode()):
-                    raise ValueError('reserved identity collision')
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, 'rb') as stream:
-                    opened = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(opened.st_mode) or stream.read(len(text.encode())+1) != text.encode():
-                        raise ValueError('reserved identity collision')
-                    if signature(opened) != signature(os.fstat(stream.fileno())):
-                        raise ValueError('reserved identity changed')
-                if signature(check.regular(path)) != signature(opened):
-                    raise ValueError('reserved identity replaced')
-        else:
-            if reserved_identity is not None and holds(root, lane, name):
+    directory = folder(config.inbox(root) / lane)
+    if route_claim is not None and not validate_caller(read_lanes(config.lanes(root)), lane,
+            route_claim['generation'], route_claim['provider'], route_claim['address']):
+        raise ValueError('route changed before publication')
+    archive = config.sent(root) / lane
+    if archive.exists():
+        folder(archive)
+    existing = [p for p in (find(directory, token), find(archive, token) if archive.exists() else None) if p]
+    if existing:
+        if reserved_identity is None:
+            raise FileExistsError('note identity already exists')
+        # An existing reserved publication, including a fetched archive, is
+        # idempotent only for the exact envelope; never resurrect it unread.
+        for path in existing:
+            if path.parent == directory and holds(root, lane, path.name):
                 raise ValueError('reserved publication held')
-            check.publish_note(root, lane, text, note_id=name)
+            if path.name != name or check.regular(path).st_size != len(text.encode()):
+                raise ValueError('reserved identity collision')
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or stream.read(len(text.encode())+1) != text.encode():
+                    raise ValueError('reserved identity collision')
+                if signature(opened) != signature(os.fstat(stream.fileno())):
+                    raise ValueError('reserved identity changed')
+            if signature(check.regular(path)) != signature(opened):
+                raise ValueError('reserved identity replaced')
+    else:
+        if reserved_identity is not None and holds(root, lane, name):
+            raise ValueError('reserved publication held')
+        check.publish_note(root, lane, text, note_id=name)
     return {'id': token, 'filename': name, 'lane': lane, 'sent_at': check.iso(now), 'mode': urgency,
             'rung': 'unknown'}
 

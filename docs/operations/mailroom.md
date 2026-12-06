@@ -55,6 +55,9 @@ stable for receiver deduplication. A Codex transport result is not recipient
 receipt; ambiguous outcomes may remain unconfirmed and require owner diagnosis.
 
 **Codex queued handoffs share one durable fence per recipient** ([K-28](../../kit/KIT.md)).
+This section covers the doorbell watcher only; canonical `ops/mail` rings use
+one reservation per exact native target
+([below](#canonical-mail-dispatch-and-claude-relay)).
 Both paths claim every ring before dispatch. Native queue and CLI fallback
 share the queued reservation; CLI fallback is queued even when the original
 ring name said steer. Urgent native steer does not wait for or modify that
@@ -167,6 +170,41 @@ receipt files a ring, a readable transcript without a receipt returns it to
 the next tier, and an unreadable transcript alarms once and preserves it.
 An alarm counts as received only when the ring listing its note is delivered
 (`ok`, not bare CLI acceptance).
+
+## Canonical mail dispatch and Claude relay
+
+Unreleased source; synthetic tests only, no native acceptance. The canonical
+file-mail path ([`ops/lib/mail_dispatch.py`](../../ops/lib/mail_dispatch.py),
+[`mail_relay.py`](../../ops/lib/mail_relay.py)) sits beside the Codex watcher
+fence above and composes as follows:
+
+- **One reservation per exact native target.** `ops/mail dispatch` records a
+  `ring-attempt` in the existing ledger before any adapter effect, keyed by a
+  digest of the target's provider and native address, and looks it up across
+  every lane. Ordinary and urgent notes, fetch epochs and restarts share it;
+  urgency only selects `steer` and a shorter alarm lease. Antigravity file
+  transport is queue-only and records the steer request without upgrading it.
+- **Explicit settlement.** A reservation is `settled` only by a later
+  `ops/mail next --ring N` from the same lane, ring, target, provider and route
+  generation; `freed` only by a proven not-sent refusal before any write; and
+  `released-by-transition` only by a committed `LANES.tsv` generation change.
+  Release never claims the old input was consumed or absent. An elapsed lease
+  alarms the Oracle once and frees nothing; a target-less legacy attempt stays
+  parked unknown. The exact cooperative fetch is not a provider-consumed
+  receipt.
+- **Claude relay (G1).** The Claude adapter sends no native input itself. It
+  reserves a fixed-schema commission in the same ledger and publishes it to
+  the `bridge-claude` lane after the recipient lock is released; that lane is
+  rung through its own reservation. The bridge runs `ops/mail relay claim
+  <COMMISSION>` before its one native `SendMessage` (the claim reconstructs
+  target and fetch text from live routes, never from the note), then
+  `ops/mail relay result <COMMISSION> --result sent|not-sent|unknown` once.
+  A recorded result frees nothing; the target ring stays reserved until the
+  settlement rules above. There is no direct unreserved bridge wake.
+- **Primary admission.** An Oracle-role lane whose `LANES.tsv` route and
+  keeper do not jointly match parks dispatch, relay and fetch
+  (`primary-holder-unpaired`) with mail left unread
+  ([lifecycle](mailroom-lifecycle.md#crash-gap-custody-and-stated-limitation)).
 
 ## Moving parts
 

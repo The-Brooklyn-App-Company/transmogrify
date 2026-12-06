@@ -59,8 +59,11 @@ The canonical support matrix is in [README.md](README.md#support-matrix). The
 standalone adapters implement both target providers with measured minimum
 versions and compatibility probes. Exact pins still gate private Claude archive. Claude Desktop/mobile visibility, mobile-originated
 input, and native archive behavior are live-verified on the recorded build
-tuple. Codex Desktop and mobile visibility are live-verified with the app
-attached to the shared runtime: `desktop-attach.js` measures that attachment
+tuple. Codex mobile visibility is measured (README matrix). Codex Desktop
+streaming was observed on earlier builds, but no current build passes the
+exact-build relay-attachment and thread-resume gate (26.901.51231 and
+26.903.61454 are recorded broken; see below), so Desktop live streaming is
+conditional and unverified. When attached to the shared runtime, `desktop-attach.js` measures that attachment
 on every check and every dispatch, launches or (with owner authorization)
 relaunches the app attached, and a lane without the receipt is recorded
 protocol-only only with `--allow-protocol-only`. A Desktop restart or update requires a fresh attachment measurement before new

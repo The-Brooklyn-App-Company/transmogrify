@@ -87,14 +87,17 @@ in [Architecture](docs/operations/architecture.md) and
   faster path fails, automatic restoration of the fast path once healthy, and
   an explicit alarm and owner when a capability cannot recover
   ([K-37](kit/KIT.md), [Product contract](docs/PRODUCT.md#the-experience)).
-- **Coalescing target and current fence:** the design target is one outstanding
-  nudge per native target across fetch epochs and urgency. The current unreleased source fence
-  covers one queued handoff; urgent native steering bypasses that queue. The
-  global single-reservation behavior still requires native acceptance.
-  Cooperative fetch acknowledgment is distinct from provider-consumed receipt.
-  Unknown sends or mutations are preserved and reconciled rather than replayed
-  for a cleaner status ([K-28](kit/KIT.md),
-  [Mailroom](docs/operations/mailroom.md#inputterminal-contract-and-migration-v2),
+- **Coalescing (unreleased source):** the canonical mail dispatcher
+  (`ops/mail dispatch`) keeps one ring reservation per exact native target,
+  shared across ordinary and urgent notes, fetch epochs, restarts and lanes;
+  urgency selects steer where supported and a shorter alarm lease, sharing
+  the same reservation. A reservation ends only by the
+  target's exact `ops/mail next --ring N` fetch, a proven not-sent refusal
+  before any write, or a committed route transition (released, never
+  "consumed"); an elapsed lease alarms but frees nothing. That exact
+  cooperative fetch is not a provider-consumed receipt, and native queue/UI
+  absence remains unproved. Unknown sends are preserved, never replayed
+  ([K-28](kit/KIT.md), [Mailroom](docs/operations/mailroom.md#canonical-mail-dispatch-and-claude-relay),
   [Protocol](docs/PROTOCOL.md)).
 - **Supported lifecycle and approvals:** operators are created, assigned
   per-client models chosen with you at creation and never silently substituted
@@ -208,7 +211,7 @@ Dated receipts; anything not listed is unverified.
 | Grants renderers (Claude Code, Codex) | Test suite only | Fixture settings and fake Codex CLI; never run against real client config, 2026-11-20 |
 | First run (`bootstrap.sh`), operator routines, switches | Test suite + partial scratch run | Test suite with fakes; one live guided scratch-home run on maintainer host (host apply declined, in-app steps not walked); no clean account yet, 2026-11-20 |
 | macOS host setup (`install.sh host`) / Linux `sh` layer | macOS test + read-only check; Linux best effort | macOS read-only host check, 2026-11-19; Linux CI suite only, systemd units untested |
-| Local-source additions (registry `agy`/family distinction, canonical mail envelopes, opt-in `history` module, local session helpers, `skills-sync.py`, Antigravity grants projection) | Unreleased local source | Synthetic fixtures and unit tests only; not in `v2.0.1`; live native acceptance **unverified** |
+| Local-source additions (registry `agy`/family distinction, canonical mail envelopes and per-target dispatch, Claude relay commissions, `version 4`/`5` Mailroom lifecycle, `ops/mail capability`, effort forwarding, opt-in `history` module, local session helpers, `skills-sync.py`, Antigravity grants projection) | Unreleased local source | Synthetic fixtures and unit tests only; not in `v2.0.1`; live native acceptance **unverified** ([Changelog](CHANGELOG.md#unreleased)) |
 | Antigravity and all-three messaging, lifecycle, recovery, and native-capability publication | Design target | Live acceptance **open** ([Product contract](docs/PRODUCT.md), [Roadmap](ROADMAP.md)) |
 
 Full proof tables: [What is proven](docs/operations/README.md#what-is-proven),

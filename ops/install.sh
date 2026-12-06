@@ -222,18 +222,39 @@ inst_append() {
   fi
 }
 
+# inst_top DIR  The physical root of DIR's work tree; nothing outside one.
+inst_top() {
+  _it=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) && CDPATH='' cd -- "$_it" && pwd -P
+}
+
 # inst_commit DIR MESSAGE  Commit the files this run created under DIR in
-# DIR's repository (created with git init if needed).
+# DIR's own repository: DIR must be its work tree's root (created with git
+# init if needed, also below another repository, which is never touched).
+# The root is checked on every run, a rerun that created nothing included:
+# a home another repository tracks is refused again, never passed as done.
 inst_commit() {
   [ -z "$dry_run" ] || { inst_say "commit  $1: $2"; return 0; }
-  _mine=$(ao_tmp mine)
-  while IFS= read -r _f; do
-    case $_f in "$1"/*) printf '%s\n' "$_f" >>"$_mine" ;; esac
-  done <"$created"
-  [ -s "$_mine" ] || return 0
-  if ! git -C "$1" rev-parse --git-dir >/dev/null 2>&1; then
+  _here=$(CDPATH='' cd -- "$1" && pwd -P) || { ao_warn "cannot open $1"; failures=$((failures + 1)); return 0; }
+  _top=$(inst_top "$1")
+  if [ "$_top" != "$_here" ]; then
+    # Inside another repository: refuse if it already tracks files here.
+    if git -C "$1" rev-parse --git-dir >/dev/null 2>&1 &&
+      { [ -z "$_top" ] || [ -n "$(git -C "$1" ls-files -- . 2>/dev/null)" ]; }; then
+      ao_warn "$1 is not its own repository and ${_top:-the repository around it} tracks files there; nothing committed (commit it yourself)"
+      failures=$((failures + 1))
+      return 0
+    fi
     git -C "$1" init -q || { ao_warn "git init failed in $1"; failures=$((failures + 1)); return 0; }
   fi
+  # Only files of this repository, not of one nested in it; none (an
+  # unchanged rerun) means nothing to stage or commit.
+  _mine=$(ao_tmp mine)
+  while IFS= read -r _f; do
+    case $_f in "$1"/*)
+      [ "$(inst_top "$(dirname -- "$_f")")" != "$_here" ] || printf '%s\n' "$_f" >>"$_mine" ;;
+    esac
+  done <"$created"
+  [ -s "$_mine" ] || return 0
   # Only these paths: anything else already staged stays out of the commit.
   if git -C "$1" add --pathspec-from-file="$_mine" >/dev/null 2>&1 &&
     git -C "$1" commit -q -m "$2" --pathspec-from-file="$_mine" >/dev/null 2>&1; then
@@ -548,12 +569,14 @@ inst_sync() {
   ao_load --no-state
   # shellcheck disable=SC1091 # followed from the scripts and checked itself
   . "$AO_SCRIPTS/lib/registry.sh"
+  oracle_top=$(inst_top "$AO_HOME") || oracle_top=
+  [ -n "$oracle_top" ] && [ "$oracle_top" = "$(CDPATH='' cd -- "$AO_HOME" && pwd -P)" ] ||
+    ao_die "$AO_E_USAGE" "sync needs the Oracle home to be its own Git worktree root; establish it with install.sh oracle before syncing"
   if [ -z "$dry_run" ]; then
     mkdir -p "$AO_STATE" || ao_die "$AO_E_FAIL" "cannot create $AO_STATE"
     ao_lock registry || ao_die "$AO_E_USAGE" "the registry is being changed by another command; try again"
   fi
   inst_kit_facts
-  oracle_top=$(git -C "$AO_HOME" rev-parse --show-toplevel 2>/dev/null) && oracle_top=$(CDPATH='' cd -- "$oracle_top" && pwd -P) || oracle_top=
   sync_steps=$(ao_tmp steps)
   ao_registry_each inst_sync_row
   inst_commit "$AO_HOME" "Sync operator homes for $v_sync"

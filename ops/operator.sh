@@ -681,6 +681,9 @@ main() {
   shift
   if [ "$cmd" = switch ]; then exec sh "$AO_SCRIPTS/switch.sh" switch "$@"; fi
   ao_load
+  if [ "$AO_MAILROOM_VERSION" = 1 ]; then
+    case $cmd in create|archive|session|recover) ao_die "$AO_E_USAGE" "legacy route mutation retired; use mail switch for existing routes, or provision before explicit migration";; esac
+  fi
   case $cmd in
     create) op_create "$@" ;;
     archive) op_archive "$@" ;;

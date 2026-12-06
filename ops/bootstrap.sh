@@ -57,6 +57,8 @@ set -u
 BS_CALLER_PATH=$PATH
 AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$AO_SCRIPTS/lib/core.sh"
+AO_LEGACY_ENTRY=1
+case ${1:-} in -h|--help) ;; *) if [ -r "$(ao_profile_path)" ]; then (ao_load --no-state) || exit $?; fi;; esac
 . "$AO_SCRIPTS/lib/registry.sh"
 . "$AO_SCRIPTS/lib/vendor.sh"
 . "$AO_SCRIPTS/lib/mailroom.sh"

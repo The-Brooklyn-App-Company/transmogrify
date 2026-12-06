@@ -1,0 +1,35 @@
+#!/bin/sh
+# mail - one profile-driven interface for three-provider file mail (schema v1).
+# Usage: mail send|next|steer|approve|status|hold|dispatch|check|maintain|tick|health|lanes|migrate|switch ...
+# See docs/operations/mailroom-v1.md. Profile required; no provider probe on --help.
+set -eu
+AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$AO_SCRIPTS/lib/core.sh"
+case ${1:-} in -h|--help|'') ao_usage; exit 0;; esac
+ao_load --no-state
+AO_MAIL_INBOX=$AO_INBOX
+AO_MAIL_SENT=$AO_SENT
+AO_MAIL_LANES=$(ao_cfg_path lanes_file operators/LANES.tsv)
+AO_MAIL_CODEX_CLI=$(ao_cfg codex_cli codex)
+AO_MAIL_NODE=$(ao_cfg bridge_codex_node node)
+case $AO_MAIL_NODE in /*|~/*) AO_MAIL_NODE=$(ao_expand_path "$AO_MAIL_NODE");; esac
+AO_MAIL_CLAUDE_SOCKET=$(ao_cfg bridge_claude_t1 off)
+export AO_MAIL_CLAUDE_SOCKET
+AO_MAIL_CODEX_SERVER=$(ao_cfg_path bridge_codex_server '')
+AO_MAIL_TIMEZONE=$(ao_cfg owner_tz UTC)
+AO_MAIL_PUSH=$(ao_cfg_path mail_push_cmd '')
+AO_MAIL_TASK_CLI=$(ao_cfg_path task_cli '')
+AO_MAIL_VERSION=$(ao_cfg mailroom_version 0)
+AO_MAIL_LEGACY_REGISTRY=$AO_REGISTRY
+AO_MAIL_LEGACY_STATE=$AO_STATE
+AO_MAIL_LEGACY_HOOKS=$AO_HOOKS
+AO_MAIL_LEGACY_BRIDGE=$(ao_cfg_path bridge_dir "$AO_INBOX/.mailroom")
+AO_MAIL_FIXTURE_MODE=$(ao_cfg mail_fixture_mode off)
+AO_MAIL_TEST_ADAPTERS=$(ao_cfg_path mail_test_adapter_dir '')
+export AO_MAIL_LEGACY_STATE AO_MAIL_LEGACY_HOOKS AO_MAIL_LEGACY_BRIDGE AO_MAIL_FIXTURE_MODE AO_MAIL_TEST_ADAPTERS
+export AO_MAIL_SENT AO_MAIL_INBOX AO_MAIL_LANES AO_MAIL_CODEX_CLI AO_MAIL_NODE AO_MAIL_CODEX_SERVER
+export AO_MAIL_TIMEZONE AO_MAIL_PUSH AO_MAIL_TASK_CLI AO_MAIL_VERSION AO_MAIL_LEGACY_REGISTRY
+# Shared chooser: never the macOS installer shim; no implicit interpreter fallback.
+ao_python
+[ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable"
+exec "$AO_PYTHON" -I -B -c 'import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module("mail_entry",run_name="__main__")' "$AO_SCRIPTS/lib" "$@"

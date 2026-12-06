@@ -35,9 +35,9 @@ class MailCLI(unittest.TestCase):
         self.table = self.root/'operators/LANES.tsv'
         self.table.write_text('\t'.join(L.FIELDS)+'\n'+'\t'.join(('alpha', 'Alpha', '/synthetic/alpha', 'operator', 'codex', 'local_11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', 'agy-test', '7'))+'\n')
 
-    def cli(self, *args, body=None, check=True):
+    def cli(self, *args, body=None, check=True, env=None):
         proc = subprocess.run(['/bin/sh', str(SRC.parent/'mail'), *args], input=body,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         if check:
             self.assertEqual(proc.returncode, 0, proc.stderr.decode())
         return proc
@@ -76,6 +76,29 @@ class MailCLI(unittest.TestCase):
         self.assertEqual(status['ledger'],'missing-unknown')
         self.assertEqual(status['notes'][0]['rung_evidence'],'unknown')
         self.assertEqual(status['notes'][0]['handling'],'unknown')
+
+    def test_facade_send_preserves_crlf_and_bare_cr_body_bytes(self):
+        # External contract through the real public facade, not the direct function.
+        body=b'first\r\nsecond\rthird\n'
+        note=json.loads(self.cli('send','alpha','--from','sender','--topic','topic',body=body).stdout)
+        written=(self.root/'inbox/alpha'/note['filename']).read_bytes()
+        self.assertTrue(written.endswith(b'\nNote-ID: '+note['id'].encode()+b'\n\n'+body),written)
+        out=self.cli('next','--lane','alpha','--gen','7','--provider','codex','--address','22222222-2222-4222-8222-222222222222').stdout
+        self.assertIn(b'\n\n'+body,out)
+        self.assertEqual((self.root/'inbox/sent/alpha'/note['filename']).read_bytes(),written)
+
+    def test_facade_removes_its_private_scratch_dir_on_exec_paths(self):
+        # Private TMPDIR: only this facade's own ao.* scratch is inspected.
+        scratch=self.root/'private-tmp';scratch.mkdir(mode=0o700)
+        env={**os.environ,'TMPDIR':str(scratch)}
+        def leftover():return sorted(p.name for p in scratch.iterdir() if p.name.startswith('ao.'))
+        self.cli('send','alpha','--from','sender','--topic','topic',body=b'one',env=env)
+        self.assertEqual(leftover(),[])
+        refused=self.cli('send','no-such-lane','--from','sender','--topic','topic',body=b'one',check=False,env=env)
+        self.assertNotEqual(refused.returncode,0);self.assertEqual(leftover(),[])
+        unknown=self.cli('no-such-verb',check=False,env=env)
+        self.assertNotEqual(unknown.returncode,0);self.assertEqual(leftover(),[])
+        self.cli('--help',env=env);self.assertEqual(leftover(),[])
 
     def test_same_second_sends_are_distinct_and_collision_never_replaces(self):
         a,b = self.send('first'),self.send('second')

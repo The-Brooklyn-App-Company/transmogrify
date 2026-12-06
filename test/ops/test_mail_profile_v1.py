@@ -255,6 +255,46 @@ class Profile(unittest.TestCase):
                 path.unlink()
                 # Empty holds directory is not itself a lane hold; gate itself is.
                 if path.name=='gate':path.parent.mkdir(exist_ok=True)
+    def test_migration_refuses_existing_legacy_lease_custody_at_plan_and_locked_apply(self):
+        # v0 ao_operator_resolve lets .operator/lease override (held) or fence
+        # (assigned/released/invalid) the raw registry row; migration has no
+        # lease disposition, so any presence refuses and nothing is mutated.
+        lease=self.root/'alpha/.operator/lease'
+        fields='operator=alpha\nsession=fixture-other\nsession_id=-\ngeneration=a1\nepoch=1\nheartbeat_epoch=1\naudit=-\n'
+        cases={'held-other-provider':fields+'provider=claude\nstate=held\ninstance=ab12\n',
+               'assigned':fields+'provider=claude\nstate=assigned\ninstance=-\n',
+               'released':fields+'provider=codex\nstate=released\ninstance=-\n',
+               'invalid':'not a lease record\n','directory':None,'broken-link':None}
+        def snapshot():
+            if os.path.islink(lease):return ('link',os.readlink(lease))
+            if lease.is_dir():return ('dir',sorted(p.name for p in lease.iterdir()))
+            return ('file',lease.read_bytes())
+        original=self.profile.read_bytes()
+        for name,content in cases.items():
+            with self.subTest(lease=name):
+                # Plan is clean before the lease appears; the lease appears after plan.
+                packet=self.mail('migrate','plan','--lanes',str(self.proposed)).stdout
+                plan=self.root/'plan.json';plan.write_bytes(packet)
+                lease.parent.mkdir(parents=True,exist_ok=True)
+                if name=='directory':lease.mkdir()
+                elif name=='broken-link':os.symlink(self.root/'absent-lease-target',lease)
+                else:lease.write_text(content)
+                before=snapshot()
+                refused=self.mail('migrate','plan','--lanes',str(self.proposed),code=2)
+                self.assertIn(b'legacy-lease-custody',refused.stderr)
+                self.assertIn(b'ops/lease.sh',refused.stderr)
+                refused=self.mail('migrate','apply','--plan',str(plan),'--quiesced',code=2)
+                self.assertIn(b'legacy-lease-custody',refused.stderr)
+                self.assertEqual(self.profile.read_bytes(),original)
+                self.assertFalse(os.path.lexists(self.root/'operators/LANES.tsv'))
+                self.assertFalse(os.path.lexists(self.root/'inbox/alpha'))
+                self.assertEqual(snapshot(),before)
+                if name=='directory':lease.rmdir()
+                else:lease.unlink()
+        # Normal no-lease migration still activates.
+        self.activate()
+        self.assertIn('mailroom_version=1',self.profile.read_text())
+        self.assertEqual(L.read_lanes(self.root/'operators/LANES.tsv'),self.lanes)
     def test_dispatched_fetch_keeps_exact_profile_without_recipient_environment(self):
         self.activate()
         self.mail('send','alpha','--from','sender','--topic','topic',body=b'profile-bound payload')

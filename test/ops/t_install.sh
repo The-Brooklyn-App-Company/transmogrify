@@ -39,11 +39,15 @@ own_repo() {
 # sentinel under claimed/, an unstaged edit to it and a staged new file.
 outer_repo() {
   o=$T/outer
-  mkdir -p "$o/claimed" && git -C "$o" init -q &&
-    printf 'sentinel\n' >"$o/claimed/sentinel.txt" && git -C "$o" add claimed/sentinel.txt &&
-    git -C "$o" commit -q -m sentinel &&
-    printf 'foreign edit\n' >>"$o/claimed/sentinel.txt" &&
-    printf 'staged\n' >"$o/staged.txt" && git -C "$o" add staged.txt || _fail "outer repository setup"
+  if ! {
+    mkdir -p "$o/claimed" && git -C "$o" init -q &&
+      printf 'sentinel\n' >"$o/claimed/sentinel.txt" && git -C "$o" add claimed/sentinel.txt &&
+      git -C "$o" commit -q -m sentinel &&
+      printf 'foreign edit\n' >>"$o/claimed/sentinel.txt" &&
+      printf 'staged\n' >"$o/staged.txt" && git -C "$o" add staged.txt
+  }; then
+    _fail "outer repository setup"
+  fi
   git -C "$o" for-each-ref >"$T/outer.refs"
   git -C "$o" ls-files -s >"$T/outer.index"
 }

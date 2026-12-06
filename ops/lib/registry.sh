@@ -7,7 +7,7 @@
 # key      inbox folder name and stable id: [A-Za-z0-9._-]+
 # name     the session's display name (what the relay addresses)
 # session  session id, or `pending` / `-` when not known yet
-# client   claude | codex | custom | file-only; empty = profile relay_default
+# client   claude | codex | agy | custom | file-only; empty = profile relay_default
 # Empty fields are not allowed (tabs collapse); use `-`.
 
 # EXPERIMENTAL provider handoff: a lease in <project-dir>/.operator/lease
@@ -51,7 +51,7 @@ ao_registry_has() {
 # one operator. This is the single place that decides which provider and
 # session currently own an operator: the registry row, overridden by a lease
 # in the operator home (OP_LEASE: none, held, released, assigned or invalid;
-# OP_PROVIDER: the owning model family, also under a file-only transport;
+# OP_PROVIDER: legacy owning-client alias; OP_FAMILY: resolved model family;
 # EXPERIMENTAL, see ao_lease_route), and its switch-in audit state
 # (OP_AUDIT and friends, see ao_audit_resolve).
 ao_operator_resolve() {
@@ -88,9 +88,11 @@ ao_operator_resolve() {
 # A registry audit is pending while change= is set and differs from the
 # .done file's change=. Both files are flat key=value, parsed literally.
 
-# ao_is_family CLIENT  True for a model family (claude, codex).
+# ao_is_family FAMILY  True for a model family (claude, codex, gemini).
+# Client != model family: agy can host several model families and does not
+# satisfy cross-family review policy on its own.
 ao_is_family() {
-  case $1 in claude | codex) return 0 ;; esac
+  case $1 in claude | codex | gemini) return 0 ;; esac
   return 1
 }
 
@@ -206,9 +208,9 @@ ao_audit_resolve() {
     1)
       # No record yet: a 0.2.0 marker still gives a baseline to compare.
       _ao_c=$(ao_audit_legacy "$OP_KEY")
-      if [ "$OP_LEASE" = none ] && [ -n "$_ao_c" ] && ao_is_family "$OP_PROVIDER" &&
-        [ "$_ao_c" != "$OP_PROVIDER" ]; then
-        OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$_ao_c -> $OP_PROVIDER"
+      if [ "$OP_LEASE" = none ] && [ -n "$_ao_c" ] && ao_is_family "$OP_FAMILY" &&
+        [ "$_ao_c" != "$OP_FAMILY" ]; then
+        OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$_ao_c -> $OP_FAMILY"
       fi
       return 0 ;;
     *) OP_AUDIT=invalid OP_AUDIT_FROM=registry; return 0 ;;
@@ -217,10 +219,10 @@ ao_audit_resolve() {
     OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$A_from -> $A_to"
     OP_AUDIT_HEADER=$(ao_audit_registry_header "$OP_KEY")
     OP_AUDIT_TAG=$(ao_audit_registry_tag)
-  elif [ "$OP_LEASE" = none ] && ao_is_family "$A_provider" && ao_is_family "$OP_PROVIDER" &&
-    [ "$A_provider" != "$OP_PROVIDER" ]; then
+  elif [ "$OP_LEASE" = none ] && ao_is_family "$A_provider" && ao_is_family "$OP_FAMILY" &&
+    [ "$A_provider" != "$OP_FAMILY" ]; then
     # Seen here first: cross-review.sh records it at its next run.
-    OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$A_provider -> $OP_PROVIDER"
+    OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$A_provider -> $OP_FAMILY"
   elif [ "$OP_AUDIT" = - ] && [ -n "$A_change" ]; then
     OP_AUDIT="done"
   fi
@@ -242,17 +244,18 @@ ao_audit_observe() {
     0) ;;
     1)
       A_provider=$(ao_audit_legacy "$OP_KEY")
-      [ -n "$A_provider" ] || ! ao_is_family "$OP_PROVIDER" || A_provider=$OP_PROVIDER
+      [ -n "$A_provider" ] || ! ao_is_family "$OP_FAMILY" || A_provider=$OP_FAMILY
       _ao_audit_put "$_ao_af" || return 1 ;;
     *) ao_audit_resolve; return 1 ;;
   esac
   rm -f "$_ao_old" "$AO_STATE/cross-review/$OP_KEY.switch-held"
-  if ao_is_family "$OP_PROVIDER" && [ "$OP_LEASE" != invalid ] && [ "$A_provider" != "$OP_PROVIDER" ]; then
+  if [ -n "$A_change" ] && [ "$A_change" != "$A_done" ]; then ao_audit_resolve; return 0; fi
+  if ao_is_family "$OP_FAMILY" && [ "$OP_LEASE" != invalid ] && [ "$A_provider" != "$OP_FAMILY" ]; then
     if ao_is_family "$A_provider" && [ "$OP_LEASE_PREV" != "$A_provider" ]; then
-      A_from=$A_provider A_to=$OP_PROVIDER A_since=$(ao_utc "$AO_T_EPOCH")
+      A_from=$A_provider A_to=$OP_FAMILY A_since=$(ao_utc "$AO_T_EPOCH")
       A_change=$((${A_change:-0} + 1))
     fi
-    A_provider=$OP_PROVIDER
+    A_provider=$OP_FAMILY
     _ao_audit_put "$_ao_af" || return 1
   fi
   ao_audit_resolve

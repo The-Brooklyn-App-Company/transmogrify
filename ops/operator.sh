@@ -11,7 +11,8 @@
 #                    [--model-codex M] [--effort-codex E]
 #                    [--owns URL]... [--contributes URL]...
 #        operator.sh [--yes] archive KEY
-#        operator.sh model KEY --client CLIENT --model M [--effort E] --words TEXT
+#        operator.sh model KEY --client CLIENT --model M [--effort E]
+#                    [--family claude|codex|gemini] --words TEXT
 #        operator.sh session KEY ID [--client CLIENT]
 #        operator.sh recover KEY [--replaced THREAD]
 #        operator.sh verify KEY
@@ -93,7 +94,9 @@ refuse() {
 # op_row KEY  Set R_NAME, R_DIR, R_SID, R_CLIENT from the registry.
 _op_row_cb() {
   [ "$OP_KEY" = "$_op_want" ] || return 0
-  R_FOUND=1 R_NAME=$OP_NAME R_DIR=$OP_DIR R_SID=$OP_SID R_CLIENT=$OP_CLIENT
+  R_FOUND=1 R_NAME=$OP_NAME R_DIR=$OP_DIR R_SID=$OP_SID R_CLIENT=$OP_CLIENT R_FAMILY=$OP_FAMILY
+  R_MODEL=$(ao_model_value "$OP_DIR" "model.$OP_CLIENT") R_EFFORT=$(ao_model_value "$OP_DIR" "effort.$OP_CLIENT")
+  if [ "$OP_LEASE" = held ] && [ "$OP_CLIENT" = agy ]; then R_MODEL=$L_model R_EFFORT=$L_effort; fi
 }
 op_row() {
   _op_want=$1 R_FOUND='' R_NAME='' R_DIR='' R_SID='' R_CLIENT=''
@@ -111,6 +114,7 @@ op_state() { printf '%s/routine/%s\n' "$AO_STATE" "$1"; }
 op_marked() { [ -n "$(ao_st_get "$_st" "done_$1")" ]; }
 
 op_sid_set() { case ${1:-} in '' | - | pending) return 1 ;; esac; return 0; }
+op_model_client() { case $1 in claude | codex | agy) return 0 ;; esac; return 1; }
 
 # op_cfg_model CLIENT KIND  The profile default for a client's model or
 # effort (implementer_<client>_<kind>), ignoring placeholders.
@@ -349,21 +353,26 @@ op_model() {
   shift || true
   op_key "$_key"
   op_row "$_key" || ao_die "$AO_E_USAGE" "no registry row for '$_key'"
-  _c='' _m='' _e='' _w=''
+  _c='' _m='' _e='' _w='' _f=''
   while [ $# -gt 0 ]; do
     case $1 in
-      --client | --model | --effort | --words)
+      --client | --model | --effort | --words | --family)
         [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "$1 needs a value"
-        case $1 in --client) _c=$2 ;; --model) _m=$2 ;; --effort) _e=$2 ;; --words) _w=$2 ;; esac
+        case $1 in --client) _c=$2 ;; --model) _m=$2 ;; --effort) _e=$2 ;; --words) _w=$2 ;; --family) _f=$2 ;; esac
         shift ;;
       *) ao_die "$AO_E_USAGE" "unknown option '$1'" ;;
     esac
     shift
   done
-  ao_is_client "$_c" || ao_die "$AO_E_USAGE" "--client must be claude or codex"
+  op_model_client "$_c" || ao_die "$AO_E_USAGE" "--client must be claude, codex or agy"
   ao_is_word "$_m" || ao_die "$AO_E_USAGE" "--model needs a model id"
   [ -z "$_e" ] || ao_is_effort "$_e" || ao_die "$AO_E_USAGE" "--effort must be a lowercase word"
   ao_is_line "$_w" || refuse "a model change is the owner's decision (K-26): quote their words on one line with --words"
+  if [ "$_c" = agy ]; then
+    ao_is_family "$_f" || ao_die "$AO_E_USAGE" "an Antigravity model choice requires --family claude|codex|gemini; never infer it from the model id"
+  elif [ -n "$_f" ] && [ "$_f" != "$_c" ]; then
+    ao_die "$AO_E_USAGE" "legacy $_c models retain their family; --family cannot relabel that client"
+  fi
   # An operator never changes its own model.
   if [ -n "${CODEX_THREAD_ID:-}" ] && [ "$CODEX_THREAD_ID" = "$R_SID" ]; then refuse "this is $_key's own thread: an operator never changes its own model"; fi
   if [ -n "${CLAUDECODE:-}" ]; then
@@ -373,14 +382,19 @@ op_model() {
   [ ! -f "$_st" ] || refuse "a $(ao_st_get "$_st" kind) routine for $_key is open: operator.sh verify $_key"
   _conf=$R_DIR/operator.conf
   _was=$(ao_conf_get "$_conf" "model.$_c")
+  if [ "$_c" = agy ] && [ "$R_CLIENT" = agy ]; then _old_family=$R_FAMILY
+  else _old_family=$(ao_client_family "$R_DIR" "$_c") || _old_family=unknown; fi
+  _family_change=''
+  if [ "$_c" = agy ] && [ "$_old_family" != "$_f" ] && [ "$R_CLIENT" = agy ] && op_sid_set "$R_SID"; then _family_change=1; fi
   ao_conf_set "$_conf" "model.$_c" "$_m" || ao_die "$AO_E_FAIL" "cannot write $_conf"
+  [ "$_c" != agy ] || ao_conf_set "$_conf" family.agy "$_f" || ao_die "$AO_E_FAIL" "cannot write $_conf"
   [ -z "$_e" ] || ao_conf_set "$_conf" "effort.$_c" "$_e" || ao_die "$AO_E_FAIL" "cannot write $_conf"
   printf -- '- %s: the %s model of %s changes from %s to %s%s, on the owner'"'"'s word: "%s" (operator.sh model).\n' \
-    "$AO_T_DATE" "$_c" "$_key" "${_was:-unset}" "$_m" "${_e:+ (effort $_e)}" "$_w" >>"$AO_HOME/JOURNAL.md" ||
+    "$AO_T_DATE" "$_c" "$_key" "${_was:-unset}" "$_m" "${_e:+ (effort $_e)}${_f:+ (owner-confirmed family $_f)}" "$_w" >>"$AO_HOME/JOURNAL.md" ||
     ao_die "$AO_E_FAIL" "cannot write $AO_HOME/JOURNAL.md"
   ao_git_commit "$R_DIR" "Model of $_key on $_c: $_m (owner's word)" operator.conf || ao_warn "could not commit $_conf"
   ao_git_commit "$AO_HOME" "Journal: model of $_key on $_c" JOURNAL.md || ao_warn "could not commit the journal"
-  printf 'kind=model\nstarted=%s\nclient=%s\nmodel=%s\neffort=%s\n' "$AO_T_EPOCH" "$_c" "$_m" "$_e" |
+  printf 'kind=model\nstarted=%s\nclient=%s\nmodel=%s\neffort=%s\nfamily=%s\nfrom_family=%s\nfrom_sid=%s\nfamily_change=%s\nfrom_model=%s\nfrom_effort=%s\n' "$AO_T_EPOCH" "$_c" "$_m" "$_e" "$_f" "$_old_family" "$R_SID" "$_family_change" "$R_MODEL" "$R_EFFORT" |
     ao_write_atomic "$_st" || ao_die "$AO_E_FAIL" "cannot write $_st"
   op_verify "$_key"
 }
@@ -389,6 +403,18 @@ op_verify_model() {
   _c=$(ao_st_get "$_st" client) _m=$(ao_st_get "$_st" model)
   ao_step PASS record "operator.conf and the journal (owner's words quoted)"
   if [ "$R_CLIENT" != "$_c" ]; then ao_step PASS apply "$_c is not the active side: the next session there is created with $_m"
+  elif [ "$_c" = agy ] && [ -n "$(ao_st_get "$_st" family_change)" ]; then
+    _completed=''
+    _ctx=$(ao_model_context "$R_DIR" agy "$R_SID") || _ctx=''
+    for _sr in "$AO_STATE/switch/done/$_key".*; do
+      [ -f "$_sr" ] || continue
+      if [ "$(ao_st_get "$_sr" from_sid)" = "$(ao_st_get "$_st" from_sid)" ] &&
+        [ "$(ao_st_get "$_sr" to_sid)" = "$R_SID" ] && [ "$(ao_st_get "$_sr" to_client)" = agy ] &&
+        [ -n "$_ctx" ] && [ "$(ao_st_get "$_sr" done_models_context)" = "$_ctx" ]; then _completed=1; break; fi
+    done
+    if [ -n "$_completed" ] && [ "$R_SID" != "$(ao_st_get "$_st" from_sid)" ] && ao_model_evidence "$R_DIR" agy "$R_SID" && [ ! -f "$AO_STATE/switch/$_key" ]; then ao_step PASS apply "new exact conversation and ordinary family switch completed"
+    else ao_step TODO apply "a family change needs a new model-known conversation and switch.sh switch (including its audit), even within Antigravity; an apply mark cannot replace its completed receipt"; fi
+  elif [ "$_c" = agy ] && ! ao_model_evidence "$R_DIR" agy "$R_SID"; then ao_step TODO apply "record renewed exact conversation/family/model/effort evidence: operator.sh mark $_key model-readback --evidence '<owner observation>'"
   elif op_marked apply; then ao_step PASS apply "marked"
   else ao_step TODO apply "set the session's model to $_m with the app's own model setting, or create a new session with it and switch (switch.sh switch); never by a message to the thread. Then: operator.sh mark $_key apply"; fi
 }
@@ -405,6 +431,11 @@ op_session() {
   fi
   if ! ao_is_name "$_key" || ! ao_registry_has "$_key"; then ao_die "$AO_E_USAGE" "no registry row for '$_key'"; fi
   if ! ao_mr_addressable "$_id" || ! op_sid_set "$_id"; then ao_die "$AO_E_USAGE" "invalid session id '$_id'"; fi
+  op_row "$_key" || ao_die "$AO_E_USAGE" "no registry row for '$_key'"
+  _mr=$(op_state "$_key")
+  if [ "$R_CLIENT" = agy ] && [ -n "$(ao_st_get "$_mr" family_change)" ] && op_sid_set "$R_SID" && [ "$_id" != "$R_SID" ]; then
+    refuse "a family change uses switch.sh switch with a new session and audit, never direct session reassignment"
+  fi
   ao_lock registry || ao_die "$AO_E_BUSY" "the registry is being written; try again"
   # Checked under the lock, so two assignments cannot both pass.
   _other=$(awk -F'\t' -v k="$_key" -v s="$_id" '$1 !~ /^#/ && $1 != k && $4 == s { print $1; exit }' "$AO_REGISTRY")
@@ -592,20 +623,35 @@ op_verify() {
   echo "$_kind of $_key complete."
 }
 
-OP_MARKS='title pin handoff sidebar apply archive-old'
+OP_MARKS='title pin handoff sidebar apply archive-old model-readback'
 
 op_mark() {
   _key=${1-} _step=${2-}
   op_key "$_key"
-  shift 2 2>/dev/null || ao_die "$AO_E_USAGE" "usage: operator.sh mark KEY STEP [--cold REASON]"
+  shift 2 2>/dev/null || ao_die "$AO_E_USAGE" "usage: operator.sh mark KEY STEP [--cold REASON | --evidence TEXT]"
   case " $OP_MARKS " in *" $_step "*) ;; *) ao_die "$AO_E_USAGE" "STEP must be one of: $OP_MARKS" ;; esac
+  _st=$(op_state "$_key")
+  [ -f "$_st" ] || ao_die "$AO_E_USAGE" "no open routine for $_key"
+  op_row "$_key" || ao_die "$AO_E_USAGE" "no registry row for '$_key'"
+  if [ "$_step" = model-readback ] && [ -n "$(ao_st_get "$_st" family_change)" ] &&
+    [ "$R_SID" = "$(ao_st_get "$_st" from_sid)" ]; then
+    refuse "a family change requires model evidence from a new conversation, never the running old conversation"
+  fi
   _note=-
   if [ "$_step" = handoff ]; then
     if [ "${1-}" != --cold ] || ! ao_is_line "${2-}"; then ao_die "$AO_E_USAGE" "handoff is read from git; mark it only as: operator.sh mark KEY handoff --cold REASON"; fi
     _note=$2
+  elif [ "$_step" = model-readback ]; then
+    if [ "${1-}" != --evidence ] || ! ao_is_line "${2-}"; then ao_die "$AO_E_USAGE" "model-readback needs --evidence with the owner's observed app state"; fi
+    op_sid_set "$R_SID" || refuse "record the exact Antigravity conversation before marking its app state"
+    _ctx=$(ao_model_context "$R_DIR" agy "$R_SID") || refuse "the exact conversation needs an explicit family, model and effort"
+    case $2 in *'gap:'*) refuse "a model evidence gap cannot confirm a family" ;; esac
+    _note="owner evidence: $2"
+    ao_st_set "$_st" done_model-readback_context "$_ctx"
+  elif [ "${1-}" = --evidence ]; then
+    ao_is_line "${2-}" || ao_die "$AO_E_USAGE" "--evidence needs one line"
+    _note="owner evidence: $2"
   fi
-  _st=$(op_state "$_key")
-  [ -f "$_st" ] || ao_die "$AO_E_USAGE" "no open routine for $_key"
   ao_st_set "$_st" "done_$_step" "$AO_T_EPOCH $_note"
   echo "marked $_step for $_key"
 }

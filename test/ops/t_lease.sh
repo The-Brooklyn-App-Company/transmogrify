@@ -883,4 +883,105 @@ test_guard_serializes_lock_and_unlock() {
   assert_no_file "$T/ops/ws/.operator/lease.guard"
 }
 
+test_family_agy_acquire_requires_exact_evidence_and_snapshots_holder() {
+  lsetup
+  printf 'family.agy=gemini\nmodel.agy=opaque\neffort.agy=high\n' >>"$T/ops/ws/operator.conf"
+  lease acquire --provider agy --session Workshop --session-id conversation-ws
+  assert_rc 5
+  assert_no_file "$T/ops/ws/.operator/lease"
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy conversation-ws gemini opaque high\ndone_model-readback=1 owner evidence: exact tuple observed\n' >"$T/state/routine/done/ws.create.fixture"
+  lease acquire --provider agy --session Workshop --session-id conversation-ws
+  assert_rc 0
+  assert_eq "$(lget provider)" agy
+  assert_eq "$(lget family)" gemini
+  assert_eq "$(lget model)" opaque
+  printf 'family.agy=claude\nmodel.agy=different\n' >>"$T/ops/ws/operator.conf"
+  "$AO_TEST_SHELL" -c 'AO_SCRIPTS=$1; . "$1/lib/core.sh"; . "$1/lib/registry.sh"; ao_load; ao_operator_resolve ws Workshop "$2" conversation-ws agy; printf "%s %s %s\n" "$OP_CLIENT" "$OP_PROVIDER" "$OP_FAMILY"' sh "$SCRIPTS" "$T/ops/ws" >"$T/resolved"
+  assert_eq "$(cat "$T/resolved")" "agy agy gemini" "desired config does not reclassify holder"
+  # Unknown lease keys remain invalid; snapshots are additive, not permissive.
+  printf 'unknown-family-key=bad\n' >>"$T/ops/ws/.operator/lease"
+  lease status
+  assert_rc 1
+}
+
+test_family_legacy_lease_format_remains_unchanged() {
+  lsetup
+  acq claude Workshop
+  assert_rc 0
+  assert_lacks "$T/ops/ws/.operator/lease" "family="
+  assert_lacks "$T/ops/ws/.operator/lease" "model="
+}
+
+test_family_lease_warm_switches_follow_family_and_require_new_session() {
+  lsetup
+  acq claude Workshop
+  lease note --instance "$TOK" --epoch 1
+  cp "$T/out" "$T/ops/ws/HANDOFF.md"
+  lease release --instance "$TOK" --epoch 1
+  assert_rc 0
+  printf 'family.agy=claude\nmodel.agy=opaque\neffort.agy=high\n' >>"$T/ops/ws/operator.conf"
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy conversation-one claude opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/ws.fixture"
+  lease acquire --provider agy --session Workshop --session-id conversation-one
+  assert_rc 0
+  assert_eq "$(lget audit)" - "same family across clients"
+  assert_eq "$(lget family)" claude
+  tok2=$(sed -n 's/^instance: //p' "$T/out")
+  lease note --instance "$tok2" --epoch 2
+  cp "$T/out" "$T/ops/ws/HANDOFF.md"
+  lease release --instance "$tok2" --epoch 2
+  assert_rc 0
+  printf 'family.agy=gemini\n' >>"$T/ops/ws/operator.conf"
+  # Same session cannot reclassify an AGY holder to a new family.
+  printf 'done_model-readback_context=agy conversation-one gemini opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/ws.fixture"
+  lease acquire --provider agy --session Workshop --session-id conversation-one
+  assert_rc 5
+  assert_has "$T/err" "requires a new exact session"
+  assert_eq "$(lget state)" released "refusal leaves released lease unchanged"
+  # A new exact conversation takes the lease and opens a claude -> gemini audit.
+  printf 'done_model-readback_context=agy conversation-two gemini opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/ws.fixture"
+  lease acquire --provider agy --session Workshop --session-id conversation-two
+  assert_rc 0
+  assert_eq "$(lget audit)" pending "family change inside AGY"
+  assert_eq "$(lget prev_family)" claude
+  assert_eq "$(lget provider)" agy
+  assert_has "$T/out" "claude -> gemini"
+}
+
+test_family_grants_admission_refuses_despite_exact_model_evidence() {
+  lsetup
+  printf 'family.agy=gemini\nmodel.agy=opaque\neffort.agy=high\n' >>"$T/ops/ws/operator.conf"
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy conversation-ws gemini opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/ws.fixture"
+  profile_set grants_file "$T/configured-grants.md"
+  printf '# configured owner grants\n' >"$T/configured-grants.md"
+  lease acquire --provider agy --session Workshop --session-id conversation-ws
+  assert_rc 5
+  assert_has "$T/err" "Antigravity approval-policy verification is unavailable"
+  assert_no_file "$T/ops/ws/.operator/lease"
+  # This gate adds no policy to the existing Claude/Codex admission path.
+  acq claude Workshop
+  assert_rc 0
+}
+
+test_family_grants_active_effect_is_refused_without_running_command() {
+  lsetup
+  printf 'family.agy=gemini\nmodel.agy=opaque\neffort.agy=high\n' >>"$T/ops/ws/operator.conf"
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy conversation-ws gemini opaque high\ndone_model-readback=1 owner evidence: exact tuple\n' >"$T/state/routine/done/ws.fixture"
+  lease acquire --provider agy --session Workshop --session-id conversation-ws
+  assert_rc 0
+  token=$(sed -n 's/^instance: //p' "$T/out")
+  # Admission above used a genuinely grants-free scratch profile. Later
+  # configured grants do not inherit acceptance from that model/lease receipt.
+  profile_set grants_file "$T/configured-grants.md"
+  printf '# configured owner grants\n' >"$T/configured-grants.md"
+  lease dispatch-run --instance "$token" --epoch 1 --what fixture-effect -- sh -c 'printf effect >"$1"' sh "$T/effect"
+  assert_rc 5
+  assert_has "$T/err" "Antigravity approval-policy verification is unavailable"
+  assert_no_file "$T/effect"
+  assert_eq "$(lget epoch)" 1 "refusal preserves holder epoch"
+}
+
 ao_test_main "$0"

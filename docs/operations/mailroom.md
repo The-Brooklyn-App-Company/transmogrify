@@ -8,6 +8,13 @@ Commands: `ops/mailroom.sh --help`. Conventions (titles, pins, one
 active side): [conventions](conventions.md). Which tool does what on each
 client: [client capabilities](client-capabilities.md).
 
+The default Claude duty template in local source uses the existing canonical
+v1 own-lane commission flow [below](#canonical-mail-dispatch-and-claude-relay),
+not the legacy ring-directory waiter described in the released ladders here.
+It requires the configured v1 profile and admitted `bridge-claude` route;
+installing the template alone neither configures nor proves that path. The
+legacy waiter remains a legacy mechanism, not an automatic fallback.
+
 ## One rule
 
 **The relay routes, the bridges deliver, and one model-free supervisor

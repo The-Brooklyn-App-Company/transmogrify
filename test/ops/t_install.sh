@@ -586,7 +586,13 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   oracle_home
   run install.sh bridge claude
   assert_rc 0
-  assert_has "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$KIT_DIR/ops/mail next --lane bridge-claude"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$KIT_DIR/ops/mail relay claim COMMISSION"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "claim: reserved"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" 'send_message.to'
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$KIT_DIR/ops/mail relay result COMMISSION"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "unknown"
+  assert_lacks "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
   assert_has "$T/ops/mailroom-claude/CLAUDE.md" "@AGENTS.md"
   assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "mailroom-claude${TAB}Mailroom${TAB}"
   run install.sh bridge codex --home "$T/ops/bridge-x"

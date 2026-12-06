@@ -631,6 +631,7 @@ test_host_apply_is_turnkey_and_ends_with_the_in_app_steps() {
   grep -Eq '^unit relay +installed and loaded' "$T/out" || _fail "relay unit not installed"
   assert_has "$T/launchctl.log" "bootstrap gui/"
   assert_has "$T/ops/mailroom-claude/AGENTS.md" "Mailroom (Claude): your whole duty"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
   assert_has "$T/ops/mailroom-codex/AGENTS.md" "Mailroom (Codex): your whole duty"
   assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "mailroom-codex${TAB}Mailroom${TAB}"
   grep -Eq '^bridge claude id +pending' "$T/out" || _fail "bridge id not reported pending"
@@ -670,6 +671,30 @@ test_host_apply_is_turnkey_and_ends_with_the_in_app_steps() {
     "$T/ops/oracle/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/ops/oracle/operators/REGISTRY.tsv"
   run install.sh host
   assert_has "$T/out" '[done]  Claude: the Mailroom session'
+  # Explicit v1 changes the comparison template and Claude setup wording only.
+  sed '/^mailroom_version=/d' "$AO_PROFILE" >"$T/version-profile"
+  printf 'mailroom_version=1\n' >>"$T/version-profile"
+  mv "$T/version-profile" "$AO_PROFILE"
+  # A v1 host must leave even stale/unloaded legacy units and probe state alone.
+  printf 'legacy unit retained\n' >"$la/local.agent-operations.relay.plist"
+  rm -f "$T/loaded/local.agent-operations.relay"
+  mkdir -p "$T/state/mailroom-probe"
+  printf 'keep\n' >"$T/state/mailroom-probe/retained"
+  v1_bootstraps=$(grep -c bootstrap "$T/launchctl.log")
+  run install.sh host --apply
+  assert_rc 0
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$AO_PROFILE"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" 'ops/mail relay claim COMMISSION'
+  assert_has "$T/out" 'Claude v1:'
+  assert_has "$T/out" 'TODO: manual-v1-unit-adoption'
+  assert_eq "$(grep -c bootstrap "$T/launchctl.log")" "$v1_bootstraps" "v1 never bootstraps legacy jobs"
+  assert_eq "$(cat "$la/local.agent-operations.relay.plist")" 'legacy unit retained' "v1 preserves legacy plist"
+  assert_file "$T/state/mailroom-probe/retained"
+  assert_lacks "$T/out" 'sent "Re-arm";'
+  run install.sh host
+  assert_rc 0
+  assert_has "$T/out" 'bridge claude duty file'
+  assert_lacks "$T/out" 'differs from the template'
 }
 
 test_check_host_flags_app_nap_and_throttled_latency_jobs() {
@@ -700,6 +725,8 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   run install.sh bridge claude
   assert_rc 0
   assert_has "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
+  assert_lacks "$T/ops/mailroom-claude/AGENTS.md" "ops/mail relay claim"
+  assert_has "$T/out" 'Re-arm'
   assert_has "$T/ops/mailroom-claude/CLAUDE.md" "@AGENTS.md"
   assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "mailroom-claude${TAB}Mailroom${TAB}"
   run install.sh bridge codex --home "$T/ops/bridge-x"
@@ -714,6 +741,71 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   assert_rc 2
   assert_has "$T/err" "outside the kit checkout"
   assert_no_file "$KIT_DIR/private-bridge"
+}
+
+test_claude_v1_duty_binds_profile_and_has_versioned_setup_steps() {
+  oracle_home
+  v1_profile="$T/custom & profile|v1"
+  sed '/^mailroom_version=/d; /^bridge_claude_t1=/d' "$AO_PROFILE" >"$v1_profile"
+  printf 'mailroom_version=1\nbridge_claude_t1=socket\n' >>"$v1_profile"
+  AO_PROFILE=$v1_profile
+  export AO_PROFILE
+  run install.sh bridge claude
+  assert_rc 0
+  w=$T/ops/mailroom-claude/AGENTS.md
+  assert_has "$w" "$AO_PROFILE"
+  assert_lacks "$w" '@PROFILE@'
+  assert_has "$w" "$KIT_DIR/ops/mail next --lane bridge-claude"
+  assert_has "$w" "$KIT_DIR/ops/mail relay claim COMMISSION"
+  assert_has "$w" '"ok": true'
+  assert_has "$w" '"claim": "reserved"'
+  assert_has "$w" 'CLAUDE_CODE_HOST_SESSION_ID'
+  assert_has "$w" 'Note-ID'
+  assert_has "$w" 'send_message.to'
+  assert_has "$w" "$KIT_DIR/ops/mail relay result COMMISSION"
+  assert_lacks "$w" 'mailroom.sh file claude --wait'
+  assert_lacks "$w" 'mailroom.sh wait claude'
+  assert_lacks "$w" 'Re-arm'
+  assert_has "$T/out" 'bridge_claude_t1=socket'
+  assert_has "$T/out" "$AO_PROFILE"
+  assert_lacks "$T/out" 'Re-arm'
+}
+
+test_claude_v1_duty_resolves_profile_and_kit_aliases() {
+  oracle_home
+  assert_rc 0
+  assert_file "$AO_PROFILE"  # missing default profile still bootstraps v0 templates
+  physical_kit=$(CDPATH='' cd -- "$KIT_DIR" && pwd -P)
+  mkdir -p "$T/config-real/inner"
+  canonical_profile="$T/config-real/actual & profile|v1"
+  sed '/^mailroom_version=/d; /^bridge_claude_t1=/d' "$AO_PROFILE" >"$canonical_profile"
+  printf 'mailroom_version=1\nbridge_claude_t1=socket\n' >>"$canonical_profile"
+  ln -s "$T/config-real" "$T/config-alias"
+  ln -s "$canonical_profile" "$T/config-real/profile-link"
+  ln -s "$physical_kit" "$T/kit-alias"
+  AO_PROFILE="$T/config-alias/inner/../profile-link"
+  export AO_PROFILE
+  original_scripts=$SCRIPTS
+  SCRIPTS=$T/kit-alias/ops
+  run install.sh bridge claude
+  SCRIPTS=$original_scripts
+  assert_rc 0
+  expected_paths=$(AO_SCRIPTS="$physical_kit/ops" "$AO_TEST_SHELL" -c '
+    . "$AO_SCRIPTS/lib/core.sh"
+    ao_python
+    [ -n "$AO_PYTHON" ] || exit 1
+    exec "$AO_PYTHON" -I -B -c "import sys; sys.path.insert(0, sys.argv[1]); import mail_config; print(mail_config.profile()); print(mail_config.command())" "$AO_SCRIPTS/lib"
+  ') || _fail "cannot read public canonical path semantics"
+  expected_profile=$(printf '%s\n' "$expected_paths" | sed -n '1p')
+  expected_command=$(printf '%s\n' "$expected_paths" | sed -n '2p')
+  w=$T/ops/mailroom-claude/AGENTS.md
+  assert_eq "$expected_profile" "$canonical_profile" "profile file and directory aliases resolve"
+  assert_has "$w" "$expected_profile"
+  assert_lacks "$w" "$AO_PROFILE"
+  assert_has "$w" "$expected_command next --lane bridge-claude"
+  assert_has "$w" "$expected_command relay claim COMMISSION"
+  assert_lacks "$w" "$T/kit-alias"
+  assert_lacks "$w" '@PROFILE@'
 }
 
 ao_test_main "$0"

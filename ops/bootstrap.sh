@@ -625,15 +625,23 @@ bs_checklist() {
   bs_pin_rows
   if [ -n "$_bc" ]; then
     _bh=$(awk -F'\t' '$1 == "mailroom-claude" { print $3; exit }' "$AO_REGISTRY")
-    if bs_has mailroom-claude; then ao_step PASS claude-mailroom "session $(bs_sid mailroom-claude)"
+    if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+      ao_step TODO claude-mailroom "v1: warm inexpensive Mailroom with admitted native SendMessage, installed profile binding, bridge-claude LANES.tsv identity/own inbox and bridge_claude_t1=socket; prove canonical fetch/claim/send/result"
+    elif bs_has mailroom-claude; then ao_step PASS claude-mailroom "session $(bs_sid mailroom-claude)"
     else ao_step TODO claude-mailroom "in Claude, start a session in $_bh on the cheapest model (set at creation), title it \"Mailroom\" (it may nest under the Oracle), allow mailroom.sh (settings/README.md), send it \"Re-arm\"; then: operator.sh session mailroom-claude <id>"; fi
   fi
   if [ -n "$_bx" ]; then
     _bh=$(awk -F'\t' '$1 == "mailroom-codex" { print $3; exit }' "$AO_REGISTRY")
     if bs_has mailroom-codex; then ao_step PASS codex-mailroom "thread $(bs_sid mailroom-codex)"
     else ao_step TODO codex-mailroom "in Codex, create a thread in $_bh on the cheapest model (set at creation), title it \"Mailroom\", pin it; then: operator.sh session mailroom-codex <id>"; fi
-    if ao_mr_watcher_up codex; then ao_step PASS codex-watcher "armed"
+    if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+      ao_step TODO codex-watcher "v1 native helper adoption is separate; no legacy watcher re-arm or readiness claim"
+    elif ao_mr_watcher_up codex; then ao_step PASS codex-watcher "armed"
     else ao_step TODO codex-watcher "send the Codex Mailroom \"Re-arm doorbell watcher\" (needs bridge_codex_node and bridge_codex_server in the profile)"; fi
+  fi
+  if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+    ao_step TODO round-trip "v1 canonical mail proof is separate; legacy ring-directory proof is not run"
+    return
   fi
   # The proof: a test note to the Oracle comes back as a delivered ring.
   _ms=$(bs_marks_file)

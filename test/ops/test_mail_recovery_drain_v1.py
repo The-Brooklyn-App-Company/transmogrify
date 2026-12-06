@@ -27,14 +27,27 @@ class Ordinary(unittest.TestCase):
     send=fixture.Repair.send
     fetch=fixture.Repair.fetch
     dispatch=fixture.Repair.dispatch
-    def test_complete_drain_new_note_at_sixty_seconds_gets_immediate_first(self):
+    def acked(self,ring=1,budget=M.BUDGET):
+        # Exact cooperative doorbell fetch (`mail next ... --ring N`): the only
+        # consumption that settles the one reserved slot for this native target.
+        result=M.next_mail(self.root,'alpha',1,'codex',fixture.CX,io.BytesIO(),budget=budget,ring=ring)
+        self.assertEqual(result['ring_consumed'],'recorded');return result
+    def test_plain_manual_fetch_keeps_reservation_and_adds_no_new_ring(self):
         self.send();self.dispatch();self.fetch();self.dispatch(1)
+        self.send('new work',now=NOW+dt.timedelta(seconds=60));before=len(self.adapter.calls)
+        for seconds in (60,240,D.QUEUE_LEASE+60):
+            result=self.dispatch(seconds)
+            self.assertEqual(len(self.adapter.calls),before,seconds)
+            self.assertEqual(result['lanes'][0]['attempts'],[])
+        self.assertFalse(any(e['event']=='ring-consumed' for e in D.bounded_events(self.root)))
+    def test_complete_drain_new_note_at_sixty_seconds_gets_immediate_first(self):
+        self.send();self.dispatch();self.acked();self.dispatch(1)
         self.send('new work',now=NOW+dt.timedelta(seconds=60));before=len(self.adapter.calls)
         result=self.dispatch(60)
         self.assertEqual(len(self.adapter.calls),before+1)
         self.assertEqual(result['lanes'][0]['attempts'][0]['class'],'first')
     def test_coalesced_receipt_observation_and_new_arrival_get_immediate_first(self):
-        self.send();self.dispatch();self.fetch()
+        self.send();self.dispatch();self.acked()
         # The note is milliseconds older than observation, but was not present
         # in the prior rung snapshot: oldest<read_observed_at alone is too broad.
         self.send('new',now=NOW+dt.timedelta(seconds=59.9));before=len(self.adapter.calls)
@@ -48,13 +61,13 @@ class Ordinary(unittest.TestCase):
         self.assertEqual(len(self.adapter.calls),1)
     def partial(self):
         self.send('x'*20000);self.send('y'*20000)
-        self.dispatch();self.fetch();self.dispatch(60)
+        self.dispatch();self.assertTrue(self.acked()['remaining']);self.dispatch(60)
     def test_known_partial_backlog_still_gets_drain_grace(self):
         self.partial();self.assertEqual(len(self.adapter.calls),1)
         self.dispatch(100);self.assertEqual(len(self.adapter.calls),1)
         self.dispatch(240);self.assertEqual(len(self.adapter.calls),2)
     def test_pre_upgrade_ring_time_is_safe_fallback_for_known_leftovers(self):
-        self.send('x'*20000);self.send('y'*20000);self.dispatch();self.fetch()
+        self.send('x'*20000);self.send('y'*20000);self.dispatch();self.acked()
         ledger=self.root/'inbox/mail-ledger.tsv';rows=[]
         for event in D.bounded_events(self.root):
             data=json.loads(event['detail']);data.pop('pending_observed_through',None)

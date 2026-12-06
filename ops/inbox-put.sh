@@ -48,7 +48,11 @@ main() {
     ao_die "$AO_E_USAGE" "usage: inbox-put.sh KEY SLUG < note.md, or inbox-put.sh KEY TOPIC --from SOURCE < note.md"
   fi
   ao_load --no-state
-  ao_registry_has "$1" || ao_die "$AO_E_USAGE" "'$1' is not in the registry ($AO_REGISTRY)"
+  if [ "$AO_MAILROOM_VERSION" = 1 ]; then
+    ao_registry_has "$1" || ao_die "$AO_E_USAGE" "'$1' is not in the lanes table ($AO_LANES)"
+  else
+    ao_registry_has "$1" || ao_die "$AO_E_USAGE" "'$1' is not in the registry ($AO_REGISTRY)"
+  fi
   body=$(ao_tmp body)
   cat >"$body"
   [ -s "$body" ] || ao_die "$AO_E_USAGE" "empty note; nothing written"

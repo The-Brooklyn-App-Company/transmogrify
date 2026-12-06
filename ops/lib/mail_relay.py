@@ -28,7 +28,7 @@ import mail_config as config
 import mail_cli as mail
 import mail_check as check
 import mail_dispatch as D
-from mail_lanes import read_lanes, resolve
+from mail_lanes import read_lanes, resolve, fetch_admitted
 
 BRIDGE = 'bridge-claude'
 SENDER = 'Mail transport'  # mechanical sender; never a Mailroom or owner name
@@ -135,6 +135,8 @@ def commission(root, address, mode, text, ring, *, now=None):
     lanes = read_lanes(config.lanes(root))
     bridge = live_bridge(lanes)
     route = live_target(lanes, address)
+    if not fetch_admitted(root, lanes, route['key'], route['generation'], route['provider'], route['address']):
+        raise RelayRefused('target-identity')
     if route['key'] == BRIDGE or address == bridge['address']:
         raise RelayRefused('bridge-cold')
     if type(ring) is not int or ring < 1 or text != target_text(root, route, ring):
@@ -200,6 +202,8 @@ def publish_reserved(root, lane):
                     or D.native_target('claude', bridge['address']) != data.get('bridge_target')
                     or route['generation'] != data.get('generation')
                     or D.native_target('claude', route['address']) != data.get('target')):
+                continue
+            if not fetch_admitted(root, lanes, route['key'], route['generation'], route['provider'], route['address']):
                 continue
             ring_event, _ = outstanding_ring(events, route, ring)
         except RelayRefused:
@@ -272,6 +276,8 @@ def claim(root, commission_id, *, now=None):
         ring_event, target = outstanding_ring(events, route, data.get('ring'))
         if ring_event['note'] != source:
             raise RelayRefused('ring-unknown')
+        if not fetch_admitted(root, lanes, route['key'], route['generation'], route['provider'], route['address']):
+            raise RelayRefused('target-stale')
         # Bridge lane or note hold added after the fetch, rechecked immediately before the
         # claim with the existing reader (invalid/expired holds still hold); no lane lock.
         if mail.holds(root, BRIDGE, archived.name):

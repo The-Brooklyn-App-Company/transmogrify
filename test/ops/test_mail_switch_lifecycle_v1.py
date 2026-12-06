@@ -22,6 +22,8 @@ import mail_cli as M
 import mail_config as config
 import mail_lanes as L
 import mail_switch as S
+import mail_dispatch as D
+import mail_relay as R
 
 NOW = dt.datetime(2020, 1, 2, 17, tzinfo=dt.timezone.utc)
 CL = 'local_11111111-1111-4111-8111-111111111111'
@@ -589,6 +591,61 @@ class PrimaryLifecycleJourney(_EnvMixin, unittest.TestCase):
         self.assertEqual(result['read'], [])
         self.assertNotIn('ring_consumed', result)
         self.assertEqual(out.getvalue(), b'lane moved, you are parked\n')
+
+    def test_primary_dispatch_reserves_nothing_until_pair_is_joint(self):
+        self.import_creation(self.open_creation())
+        M.send(self.root, 'oracle', 'synthetic-sender', 'Unread', 'Queued work')
+        with patch.object(S, '_write_keeper', side_effect=OSError('synthetic pair gap')):
+            with self.assertRaises(OSError):
+                self.run_lc()
+        before = self.custody()
+        result = D.dispatch_lane(self.root, 'oracle', lambda *_: self.fail('adapter during pair gap'), NOW)
+        self.assertTrue(result['parked'])
+        self.assertEqual(result['attempts'], [])
+        self.assertEqual(self.custody(), before)
+        self.run_lc(now=NOW + dt.timedelta(seconds=5))
+        class NotSent:
+            max_ring_bytes = 24 * 1024
+            def status(self, address): return 'unknown'
+            def ring(self, *args):
+                return dict(outcome='returned-nonzero', path='none', reason='helper-unavailable',
+                            fallback_count=0, submission='unavailable')
+        profile = self.root / 'dispatch-profile'
+        profile.write_text('oracle_home=' + str(self.root) + '\n')
+        with patch.dict(os.environ, {'AO_PROFILE': str(profile)}):
+            result = D.dispatch_lane(self.root, 'oracle', lambda *_: NotSent(), NOW + dt.timedelta(seconds=6))
+        self.assertEqual(len(result['attempts']), 1)
+        self.assertEqual(result['attempts'][0]['ring'], 1)
+
+    def test_primary_relay_claim_waits_for_joint_keeper(self):
+        (self.root / 'inbox/bridge-claude').mkdir()
+        profile = self.root / 'relay-profile'
+        profile.write_text('oracle_home=' + str(self.root) + '\n')
+        M.send(self.root, 'oracle', 'synthetic-sender', 'Unread', 'Queued work')
+        root = self.root
+        class CommissionOnly:
+            max_ring_bytes = 24 * 1024
+            def status(self, address): return 'unknown'
+            def ring(self, address, mode, text, attempt):
+                R.commission(root, address, mode, text, 1, now=NOW)
+                return dict(outcome='returned-zero', path='claude-bridge', reason='cold-target',
+                            fallback_count=1, submission='submitted')
+        with patch.dict(os.environ, {'AO_PROFILE': str(profile)}):
+            dispatched = D.dispatch_lane(root, 'oracle', lambda *_: CommissionOnly(), NOW)
+            self.assertEqual(dispatched['attempts'][0]['submission'], 'submitted', dispatched)
+            events = D.bounded_events(root)
+            commission = next(json.loads(e['detail'])['commission'] for e in events
+                              if e['event'] == 'relay-commission')
+            bridge = L.resolve(L.read_lanes(self.table), 'bridge-claude')
+            M.next_mail(root, 'bridge-claude', bridge['generation'], bridge['provider'], bridge['address'], io.BytesIO())
+            self.lock.write_bytes(S.encode_keeper(dict(self.old_keeper, session=EXEC_ID)))
+            before = D.bounded_events(root)
+            with self.assertRaisesRegex(R.RelayRefused, 'target-stale'):
+                R.claim(root, commission, now=NOW + dt.timedelta(seconds=1))
+            self.assertEqual(D.bounded_events(root), before)
+            self.lock.write_bytes(S.encode_keeper(self.old_keeper))
+            claimed = R.claim(root, commission, now=NOW + dt.timedelta(seconds=2))
+            self.assertEqual(claimed['send_message']['to'], CL)
 
     def test_canonical_fetch_parks_both_tuples_in_route_keeper_gap(self):
         self.import_creation(self.open_creation())

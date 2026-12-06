@@ -55,6 +55,35 @@ class AGY(unittest.TestCase):
     def note(self,text='actual synthetic note'):
         return M.send(self.root,'alpha','test','topic',text)
 
+    def test_dispatch_receive_settles_exact_ring_before_next_note(self):
+        class FileAdapter:
+            max_ring_bytes=D.ProcessAdapter.max_ring_bytes
+            def __init__(self,root,provider):self.root=root
+            def status(self,address):return 'unknown'
+            def ring(self,address,mode,text,attempt):
+                return {'outcome':'returned-zero',**D.transport_report(A.ring(self.root,address,mode,text,attempt))}
+        self.note('first')
+        now=D.dt.datetime.now(D.check.UTC)
+        first=D.dispatch_lane(self.root,'alpha',FileAdapter,now)
+        self.assertEqual(len(first['attempts']),1)
+        path=next((self.box/'inbox').glob('input-*.md'))
+        result=self.fetch(path)
+        self.assertEqual(result['ring_consumed'],'recorded')
+        row=L.resolve(self.rows,'alpha')
+        self.assertEqual(D.ring_history(D.bounded_events(self.root),row,lanes=self.rows)['reserved'],[])
+        self.note('second')
+        second=D.dispatch_lane(self.root,'alpha',FileAdapter,now+D.dt.timedelta(seconds=1))
+        self.assertEqual(len(second['attempts']),1)
+        self.assertEqual(second['attempts'][0]['ring'],first['attempts'][0]['ring']+1)
+
+    def test_only_exact_canonical_fetch_text_correlates_ring(self):
+        row=L.resolve(self.rows,'alpha');text='You have mail. Run: '+D.command(self.root,row,9)
+        self.assertEqual(A.correlated_ring(self.root,row,text),9)
+        for changed in (text+' ',text.replace('--ring 9','--ring 09'),text.replace('--gen 3','--gen 2'),
+                        text.replace(ADDRESS,'another-target'),text.replace('--lane alpha','--lane other'),
+                        'untrusted text --ring 9',text.replace('--ring 9','--ring 2147483648')):
+            with self.subTest(text=changed):self.assertIsNone(A.correlated_ring(self.root,row,changed))
+
     def test_queue_exact_bound_envelope_without_attempt_or_receipt_state(self):
         path=self.nudge();data=json.loads(path.read_bytes())
         self.assertEqual(data['recipient'],{'conversationId':ADDRESS,'projectId':PROJECT,'workspace':str(self.workspace)})

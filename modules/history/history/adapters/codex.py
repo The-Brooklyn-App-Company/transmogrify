@@ -12,7 +12,7 @@ import re
 from ..util import flatten_text, jdump
 from .base import load, occ_native, parse_ts, unparseable
 
-AGENT_THREAD_SOURCES = {"automation", "guardian_review", "subagent", "agent_created_thread"}
+AGENT_THREAD_SOURCES = {"automation", "guardian_review", "subagent"}
 COMPOSER_TRIGGERS = {"composer"}   # what started the turn; not per-message human proof
 AGENT_TRIGGERS = {"exec", "guardian_review"}
 UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f-]+)?$")
@@ -60,14 +60,18 @@ class Codex:
           and only a task_started or a valid turn_context id sets;
         - turn-level attribution applies only to messages of the turn whose task_started
           carried it, until that turn completes or another turn's context appears; an agent
-          thread, agent path or agent trigger gives agent;
+          thread (automation, guardian_review, subagent), agent path or agent trigger gives
+          agent. Thread creation source agent_created_thread records who created the chat, not
+          who authored every later user input, so it supplies no blanket per-message
+          inference; native user inputs remain unknown unless actual machine evidence applies;
         - composer against such machine attribution is a conflict: unknown;
         - composer otherwise, and any unrecognised trigger (including any remote_*): unknown,
           unless a configured agent pattern matches. app_tool_* starts a turn, but direct
           user inputs can join that same turn, so it supplies no per-message inference.
           MCP attribution is not verified
           message-author evidence, so it supplies no origin inference.
-          Native per-item user provenance is not treated as proof of a human either."""
+          Native per-item user provenance and client_authored are not treated as proof of a
+          human either."""
         if ctx.matches(ctx.injected_patterns, text):
             return "agent"
         if self._iacm_for(state, turn):

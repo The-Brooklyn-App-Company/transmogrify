@@ -103,10 +103,21 @@ def retain(events, pending):
     # nothing, so they keep the existing episode rules.
     from mail_dispatch import ring_settlement
     states,_=ring_settlement(events)
+    live=set()
     for i,s in states.items():
         if s['state']=='outstanding':
             keep.add(i)
             if s['outcome_index'] is not None:keep.add(s['outcome_index'])
+            d=json.loads(events[i]['detail'])
+            live.add((events[i]['lane'],d.get('ring'),d.get('target'),d.get('generation')))
+    # Claude relay commission/claim/result custody (mail_relay) lives and dies with its
+    # exact targeted ring: kept while that ring is outstanding, so compaction neither
+    # blocks a first claim nor permits a second; droppable once the ring settles.
+    for i,event in enumerate(events):
+        if event['event'] in ('relay-commission','relay-claim','relay-result'):
+            d=json.loads(event['detail'])
+            if isinstance(d,dict) and (event['lane'],d.get('ring'),d.get('target'),d.get('generation')) in live:
+                keep.add(i)
     for i,s in states.items():
         if i in keep and s['ack_index'] is not None:keep.add(s['ack_index'])
     return [event for i,event in enumerate(events) if i in keep]

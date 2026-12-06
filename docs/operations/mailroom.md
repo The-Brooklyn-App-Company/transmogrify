@@ -192,9 +192,10 @@ fence above and composes as follows:
   alarms the Oracle once and frees nothing; a target-less legacy attempt stays
   parked unknown. The exact cooperative fetch is not a provider-consumed
   receipt.
-- **Claude relay (G1).** The Claude adapter sends no native input itself. It
-  reserves a fixed-schema commission in the same ledger and publishes it to
-  the `bridge-claude` lane after the recipient lock is released; that lane is
+- **Claude relay (G1).** Warm delivery retains the direct native socket path.
+  The cold bridge fallback stages a fixed-schema commission in the same ledger;
+  the dispatcher publishes it to `bridge-claude` after releasing the recipient
+  lock; that lane is
   rung through its own reservation. The bridge runs `ops/mail relay claim
   <COMMISSION>` before its one native `SendMessage` (the claim reconstructs
   target and fetch text from live routes, never from the note), then

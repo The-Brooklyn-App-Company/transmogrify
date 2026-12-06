@@ -59,9 +59,10 @@ source does not change client settings, grant policy or running hooks.
   cooperative fetch is not a provider-consumed receipt; native queue/UI
   absence remains unproved and unknown sends are never replayed
   ([Mailroom](docs/operations/mailroom.md#canonical-mail-dispatch-and-claude-relay)).
-- **Claude relay commissions** (K-28): the Claude adapter sends nothing
-  natively; it commissions `bridge-claude` through the same ledger, and the
-  bridge claims (`ops/mail relay claim`) before its one native `SendMessage`
+- **Claude relay commissions** (K-28): warm delivery retains the
+  native socket path. The cold bridge fallback stages a `bridge-claude`
+  commission in the same ledger; the dispatcher publishes it after releasing
+  the recipient lock. The bridge claims (`ops/mail relay claim`) before its one native `SendMessage`
   and records one result that frees nothing. No direct unreserved bridge wake.
 - **Mailroom lifecycle `version 4`/`version 5`** (K-01, K-08, K-26): operator
   and paired primary switches with Mailroom commissions, a designated creation
@@ -70,7 +71,9 @@ source does not change client settings, grant policy or running hooks.
   before primary fetch, dispatch, relay and commissions, and an exact incoming
   task claim before pins and retirement. Four read-only profile seams
   (`x_mail_grant_reader`, `x_mail_primary_gate`, `x_mail_primary_docs`,
-  `x_mail_keeper`) default to `BLOCKED`/unsupported and grant nothing.
+  `x_mail_keeper`) grant nothing. Unconfigured grant-reader/primary-gate hooks
+  block; documents have a bounded built-in list and keeper defaults beside
+  the configured lane table.
   Claude creation stays per-operation user-origin gated; Antigravity primary
   remains unsupported ([lifecycle](docs/operations/mailroom-lifecycle.md)).
 - **Native capability request/result** (K-37): `ops/mail capability

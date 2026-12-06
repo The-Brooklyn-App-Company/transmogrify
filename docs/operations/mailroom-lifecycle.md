@@ -224,3 +224,12 @@ defaults:
   The generic capability contract ([`ops/lib/mail_capabilities.py`](../../ops/lib/mail_capabilities.py))
   and this lifecycle controller represent implemented source design, not
   measured cross-app native acceptance.
+
+## Existing host integrations
+
+The portable CLI does not migrate an installation's custom approval-relay,
+retired-address parking, standby-notice or Bridge-rearm adapters. Preserve
+those host-owned interfaces during adoption; a profile is not a compatibility
+shim for missing commands. This release supplies the documented portable
+contracts and read-only seams only. Convergence of additional host adapters
+remains separate work, with its own compatibility and native acceptance proof.

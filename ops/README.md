@@ -26,6 +26,7 @@ and exit codes.
 | `status.sh` | One line per operator: activity, quiet list, inbox depth, switch-in audit; profile warnings; `--drift` reports mismatches between the clients with their fixes |
 | `inbox-put.sh` | Atomic note into an inbox, for hooks and adapters |
 | `jobs.sh` | Validate explicit schedule snapshots and plan safe owning-side job cutovers; no scheduler apply |
+| `skills-sync.py` | Manifest-driven skill `inventory`, symlink `install` (outside-catalog backup for byte-identical copies), and drift `check` (`--help`) |
 | `worktree.sh` | Create a scoped repo-local worktree after verified macOS churn exclusions; see `--help` |
 | `pr-watch.sh` | Deterministic change-only PR snapshots into the owning inbox; see `--help` |
 | `check.sh` | Links, duplicate rule text, skill shape, home layout, privacy scan, host settings (App Nap, launchd priority) |
@@ -380,3 +381,29 @@ preserved; unknown/mismatched state and active unmirrored old-side jobs block
 before any plan output. A supplied enabled snapshot is not live readback.
 See [the manual](../docs/operations/manual.md#job-registry-and-provider-cutover) for cutover and
 unshipped automation boundaries.
+
+## Skill inventory and sync
+
+Copy [the synthetic manifest template](templates/skills/MANIFEST.tsv) into your
+own repository and point `--manifest` at it explicitly:
+
+```sh
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv inventory
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv install --dry-run
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv install --backup-dir ~/archive/skill-backups
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv check --provider claude
+```
+
+`skills-sync.py` is local-only, model-free, standard-library Python with no
+default manifest path and no implicit home scan. Relative source and root paths
+resolve against the manifest's directory; `~` expands to `HOME`. `install`
+creates symlinks for configured canonical `skill` folders, refuses and leaves
+untouched any divergent folder, regular file, or foreign or broken symlink, and
+replaces a real directory only when it is byte-identical to its canonical copy
+and `--backup-dir` points outside every configured skill root (preserving the
+original copy there rather than deleting it). `--dry-run` changes nothing.
+`external` bundles (such as `transmogrify`) are checked for presence,
+cross-root consistency, and checkout version warnings only; `./install.sh` owns
+installing and upgrading the package, never this tool. This slice does not
+query native client catalogs, establish client adoption, or add native provider
+support.

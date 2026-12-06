@@ -1600,18 +1600,20 @@ def render_agy(src, reg, key, out_dir=None, dry=False):
             if cont_text is not None:
                 tmp_cont = write_temp(cont_path, cont_text, cont_mode)
         if tmp_agents is not None:
+            # From this boundary an interruption may follow a committed mutation.
+            # Keep its preimage; restoration still checks the expected postimage.
+            wrote_agents = True
             replace_if_unchanged(tmp_agents, agents_path, before_agents)
             tmp_agents = None
-            wrote_agents = True
         if tmp_cont is not None:
+            wrote_cont = True
             replace_if_unchanged(tmp_cont, cont_path, before_cont)
             tmp_cont = None
-            wrote_cont = True
         elif not cont_unchanged and cont_text is None:
             if current(cont_path) != before_cont:
                 raise Fail("%s changed during the render; nothing written, run it again" % cont_path)
-            os.unlink(cont_path)
             wrote_cont = True
+            os.unlink(cont_path)
         disk_agents = current(agents_path) or ""
         _, disk_blk, _ = split_agents(disk_agents)
         if block is not None:

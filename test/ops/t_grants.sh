@@ -1326,4 +1326,82 @@ if os.geteuid() != 0:
   assert_has "$T/out" "grants gate agy beta: REFUSED"
 }
 
+
+test_agy_interrupt_after_commit_preserves_each_preimage() {
+  gsetup
+  GRANTS_SOURCE=$T/home/operators/GRANTS.md \
+    GRANTS_REGISTRY=$T/home/operators/REGISTRY.tsv \
+    GRANTS_ORACLE_KEY=oracle \
+    GRANTS_ACCEPTED=$T/home/operators/GRANTS-ACCEPTED.tsv \
+    GRANTS_CLAUDE_SETTINGS=$T/claude/settings.json \
+    GRANTS_STATE=$T/state/grants \
+    /usr/bin/python3 -BI -c '
+import contextlib, importlib.util, io, os, sys
+spec = importlib.util.spec_from_file_location("grants", sys.argv[1])
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+src, reg = g.load()
+home = reg["beta"][1]
+ap = os.path.join(home, "AGENTS.md")
+cp = os.path.join(home, g.AGY_CONTINUED)
+with open(ap, "w", encoding="utf-8") as f:
+    f.write("# Beta Op\n" + ("q" * 99 + "\n") * 235)
+assert g.render_agy(src, reg, "beta") == g.E_OK
+os.chmod(ap, 0o640)
+os.chmod(cp, 0o600)
+original = {p: (open(p, "rb").read(), os.stat(p).st_mode & 0o777) for p in (ap, cp)}
+source = open(g.SOURCE, encoding="utf-8").read()
+with open(g.SOURCE, "w", encoding="utf-8") as f:
+    f.write(source.replace("one PR at a time", "one reviewed PR at a time", 1))
+src, reg = g.load()
+replace = g.replace_if_unchanged
+unlink = g.os.unlink
+for operation in ("agents-replace", "continuation-replace", "continuation-remove"):
+    for path, (raw, mode) in original.items():
+        with open(path, "wb") as f:
+            f.write(raw)
+        os.chmod(path, mode)
+    if operation == "continuation-remove":
+        block = g.split_agents(g.current(ap))[1]
+        with open(ap, "w", encoding="utf-8") as f:
+            f.write(g.compose_agents("# Beta Op\n\nShort.\n", block))
+    before = {p: (open(p, "rb").read(), os.stat(p).st_mode & 0o777) for p in (ap, cp)}
+    fired = [False]
+    target = ap if operation == "agents-replace" else cp
+    def committed_replace(temp, dest, expected):
+        replace(temp, dest, expected)
+        if operation != "continuation-remove" and dest == target and not fired[0]:
+            fired[0] = True
+            raise KeyboardInterrupt("injected immediately after committed replace")
+    def committed_unlink(path, *args, **kwargs):
+        unlink(path, *args, **kwargs)
+        if operation == "continuation-remove" and path == cp and not fired[0]:
+            fired[0] = True
+            raise KeyboardInterrupt("injected immediately after committed removal")
+    g.replace_if_unchanged = committed_replace
+    g.os.unlink = committed_unlink
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            try:
+                g.render_agy(src, reg, "beta")
+            except KeyboardInterrupt:
+                pass
+            else:
+                raise AssertionError("missing injected interruption: " + operation)
+    finally:
+        g.replace_if_unchanged = replace
+        g.os.unlink = unlink
+    assert fired[0], operation
+    message = err.getvalue()
+    assert "interrupted" in message and "nothing written" not in message, message
+    assert "rolled back " + target in message, message
+    for path, (raw, mode) in before.items():
+        assert open(path, "rb").read() == raw, (operation, path)
+        assert os.stat(path).st_mode & 0o777 == mode, (operation, path)
+    for directory in (home, os.path.dirname(cp)):
+        assert not [n for n in os.listdir(directory) if n.startswith(".grants.")], operation
+' "$SCRIPTS/lib/grants.py" >/dev/null || _fail "post-commit interrupt lost a preimage or reported no write"
+}
+
 ao_test_main "$0"

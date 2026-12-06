@@ -112,7 +112,7 @@ set -u
 AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$AO_SCRIPTS/lib/core.sh"
 
-KIT=$(CDPATH='' cd -- "$AO_SCRIPTS/.." && pwd)
+KIT=$(CDPATH='' cd -- "$AO_SCRIPTS/.." && pwd -P)
 TPL=$KIT/ops/templates
 dry_run=
 failures=0
@@ -185,11 +185,18 @@ inst_publish() {
 
 # inst_fill SRC  Print a template with its @NAME@ placeholders filled in.
 inst_fill() {
+  _if_profile=
+  if grep -qF '@PROFILE@' "$1"; then
+    ao_python
+    [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable; cannot bind profile"
+    _if_profile=$("$AO_PYTHON" -I -B -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve(strict=True))' "$(ao_profile_path)") ||
+      ao_die "$AO_E_FAIL" "profile cannot be resolved; duty not rendered"
+  fi
   sed -e "s|@KEY@|$(inst_sed_value "${v_key-}")|g" \
     -e "s|@NAME@|$(inst_sed_value "${v_name-}")|g" \
     -e "s|@CLIENT@|$(inst_sed_value "${v_client-}")|g" \
     -e "s|@KIT_DIR@|$(inst_sed_value "$KIT")|g" \
-    -e "s|@PROFILE@|$(inst_sed_value "$(inst_abs "${AO_PROFILE:-$(ao_profile_path)}")")|g" \
+    -e "s|@PROFILE@|$(inst_sed_value "$_if_profile")|g" \
     -e "s|@KIT_VERSION@|$(inst_sed_value "${kit_version-}")|g" \
     -e "s|@KIT_COMMIT@|$(inst_sed_value "${kit_commit-}")|g" \
     -e "s|@TEAM@|$(inst_sed_value "${v_team-}")|g" \

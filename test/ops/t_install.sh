@@ -771,4 +771,41 @@ test_claude_v1_duty_binds_profile_and_has_versioned_setup_steps() {
   assert_lacks "$T/out" 'Re-arm'
 }
 
+test_claude_v1_duty_resolves_profile_and_kit_aliases() {
+  oracle_home
+  assert_rc 0
+  assert_file "$AO_PROFILE"  # missing default profile still bootstraps v0 templates
+  physical_kit=$(CDPATH='' cd -- "$KIT_DIR" && pwd -P)
+  mkdir -p "$T/config-real/inner"
+  canonical_profile="$T/config-real/actual & profile|v1"
+  sed '/^mailroom_version=/d; /^bridge_claude_t1=/d' "$AO_PROFILE" >"$canonical_profile"
+  printf 'mailroom_version=1\nbridge_claude_t1=socket\n' >>"$canonical_profile"
+  ln -s "$T/config-real" "$T/config-alias"
+  ln -s "$canonical_profile" "$T/config-real/profile-link"
+  ln -s "$physical_kit" "$T/kit-alias"
+  AO_PROFILE="$T/config-alias/inner/../profile-link"
+  export AO_PROFILE
+  original_scripts=$SCRIPTS
+  SCRIPTS=$T/kit-alias/ops
+  run install.sh bridge claude
+  SCRIPTS=$original_scripts
+  assert_rc 0
+  expected_paths=$(AO_SCRIPTS="$physical_kit/ops" "$AO_TEST_SHELL" -c '
+    . "$AO_SCRIPTS/lib/core.sh"
+    ao_python
+    [ -n "$AO_PYTHON" ] || exit 1
+    exec "$AO_PYTHON" -I -B -c "import sys; sys.path.insert(0, sys.argv[1]); import mail_config; print(mail_config.profile()); print(mail_config.command())" "$AO_SCRIPTS/lib"
+  ') || _fail "cannot read public canonical path semantics"
+  expected_profile=$(printf '%s\n' "$expected_paths" | sed -n '1p')
+  expected_command=$(printf '%s\n' "$expected_paths" | sed -n '2p')
+  w=$T/ops/mailroom-claude/AGENTS.md
+  assert_eq "$expected_profile" "$canonical_profile" "profile file and directory aliases resolve"
+  assert_has "$w" "$expected_profile"
+  assert_lacks "$w" "$AO_PROFILE"
+  assert_has "$w" "$expected_command next --lane bridge-claude"
+  assert_has "$w" "$expected_command relay claim COMMISSION"
+  assert_lacks "$w" "$T/kit-alias"
+  assert_lacks "$w" '@PROFILE@'
+}
+
 ao_test_main "$0"

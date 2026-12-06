@@ -305,7 +305,7 @@ class Relay(unittest.TestCase):
 
     def test_publication_interrupted_after_reservation_completes_same_note_id_once(self):
         self.mail()
-        with patch.object(R.mail, 'send', side_effect=OSError('fixture interrupted before publication')):
+        with patch.object(R.mail, '_send_locked', side_effect=OSError('fixture interrupted before publication')):
             lane = self.dispatch()
         self.assertEqual((lane['attempts'][0]['submission'], lane['relay_commission']), ('submitted', 'unknown'))
         self.assertNotIn('custody', lane['attempts'][0])
@@ -382,6 +382,176 @@ class Relay(unittest.TestCase):
         self.assertEqual(self.bridge_unread(), [commission+'--queue.md'])  # exactly one source note
         self.assertEqual(self.adapter.sends, [])  # no native send, no bridge wake
 
+
+
+    def test_expired_unclaimed_prewrite_commission_reenters_once_and_old_claim_refuses(self):
+        self.mail(); self.dispatch(); [old] = self.commissions()
+        lane = self.dispatch(D.QUEUE_LEASE + 1)
+        self.assertEqual(lane['relay_cancelled'], {'ring': 1, 'custody': 'not-sent'})
+        self.assertEqual([a['ring'] for a in lane['attempts']], [2])
+        self.assertEqual(len(self.commissions()), 2)
+        self.bridge_fetch()
+        self.refused('commission-cancelled', old)
+        history = D.ring_history(D.bounded_events(self.root), self.route(), lanes=L.read_lanes(self.root/'operators/LANES.tsv'))
+        self.assertEqual([r['ring'] for r in history['reserved']], [2])
+        self.assertEqual(self.adapter.sends, [])
+
+    def test_claim_winner_keeps_expired_reservation_without_retry(self):
+        self.mail(); self.dispatch(); self.bridge_fetch(); [token] = self.commissions()
+        R.claim(self.root, token)
+        lane = self.dispatch(D.QUEUE_LEASE + 1)
+        self.assertEqual(lane['attempts'], [])
+        self.assertNotIn('relay_cancelled', lane)
+        self.assertEqual(lane['reason'], 'lane-not-consuming-input')
+        self.assertEqual(self.commissions(), [token])
+
+    def test_unknown_staging_is_not_cancelled_by_expiry(self):
+        real = C.append_ledger_unlocked
+        def uncertain(root, now, lane, event, *rest):
+            real(root, now, lane, event, *rest)
+            if event == 'relay-commission': raise OSError('fictional uncertain staging')
+        self.mail()
+        with patch.object(C, 'append_ledger_unlocked', side_effect=uncertain): self.dispatch()
+        later = self.dispatch(D.QUEUE_LEASE + 1)
+        self.assertEqual(later['attempts'], [])
+        self.assertNotIn('relay_cancelled', later)
+        self.assertEqual(len(self.commissions()), 1)
+
+    def test_cancelled_unpublished_commission_never_publishes_from_stale_prefilter(self):
+        self.mail()
+        with patch.object(R.mail, '_send_locked', side_effect=OSError('fictional publication gap')):
+            self.dispatch()
+        [token] = self.commissions()
+        self.assertEqual(self.bridge_unread(), [])
+        old_events = D.bounded_events(self.root)
+        self.assertEqual(R.cancel_unclaimed(self.root, self.route(), 1, now=self.now+dt.timedelta(seconds=D.QUEUE_LEASE+1)), token)
+        # Even a stale unlocked prefilter cannot admit a write under the bridge lock.
+        real_events = D.bounded_events
+        calls = [old_events]
+        def events(root): return calls.pop() if calls else real_events(root)
+        with patch.object(D, 'bounded_events', side_effect=events):
+            self.assertIsNone(R.publish_reserved(self.root, 'alpha'))
+        self.assertEqual(self.bridge_unread(), [])
+        self.refused('commission-cancelled', token)
+
+    def test_claim_cancel_race_has_one_winner_and_no_native_send(self):
+        self.mail(); self.dispatch(); self.bridge_fetch(); [token] = self.commissions()
+        barrier = threading.Barrier(2)
+        def claim():
+            barrier.wait(5)
+            try: return R.claim(self.root, token)['claim']
+            except R.RelayRefused as error: return str(error)
+        def cancel():
+            barrier.wait(5)
+            return R.cancel_unclaimed(self.root, self.route(), 1, now=self.now+dt.timedelta(seconds=D.QUEUE_LEASE+1))
+        with ThreadPoolExecutor(2) as pool:
+            a, b = pool.submit(claim), pool.submit(cancel)
+            claimed, cancelled = a.result(10), b.result(10)
+        self.assertIn((claimed, cancelled), [('reserved', None), ('commission-cancelled', token)])
+        self.assertEqual(self.adapter.sends, [])
+
+    def test_reentry_rechecks_hold_after_cancellation(self):
+        self.mail(); self.dispatch()
+        real = R.cancel_unclaimed
+        def cancel(*args, **kwargs):
+            value = real(*args, **kwargs)
+            (self.root/'inbox/logs/hold-alpha').write_text('held')
+            return value
+        with patch.object(R, 'cancel_unclaimed', side_effect=cancel):
+            lane = self.dispatch(D.QUEUE_LEASE+1)
+        self.assertEqual(lane['attempts'], [])
+        self.assertEqual(len(self.commissions()), 1)
+        self.assertTrue((self.root/'inbox/logs/hold-alpha').exists())
+
+    def test_publication_and_cancellation_share_bridge_section(self):
+        self.mail()
+        with patch.object(R.mail, '_send_locked', side_effect=OSError('fictional publication gap')): self.dispatch()
+        [token] = self.commissions()
+        entered, release, cancel_started, cancelled = (threading.Event() for _ in range(4))
+        real = M._send_locked
+        def send(*args, **kwargs):
+            entered.set()
+            if not release.wait(5): raise RuntimeError('fixture wait timed out')
+            return real(*args, **kwargs)
+        out = {}
+        def publisher(): out['published'] = R.publish_reserved(self.root, 'alpha')
+        def canceller():
+            cancel_started.set()
+            out['cancelled'] = R.cancel_unclaimed(self.root, self.route(), 1, now=self.now+dt.timedelta(seconds=D.QUEUE_LEASE+1))
+            cancelled.set()
+        with patch.object(M, '_send_locked', side_effect=send):
+            p = threading.Thread(target=publisher, daemon=True); p.start()
+            self.assertTrue(entered.wait(5))
+            c = threading.Thread(target=canceller, daemon=True); c.start()
+            self.assertTrue(cancel_started.wait(5))
+            self.assertFalse(cancelled.is_set())
+            release.set(); p.join(10); c.join(10)
+        self.assertFalse(p.is_alive() or c.is_alive(), 'bridge publication/cancellation deadlock')
+        self.assertEqual(out, {'published': 'published', 'cancelled': token})
+        self.assertEqual(self.bridge_unread(), [token+'--queue.md'])
+        self.assertIsNone(R.publish_reserved(self.root, 'alpha'))
+
+
+
+    def test_send_prevalidation_refuses_before_provisioning_with_extracted_seam(self):
+        self.rows['fresh'] = dict(zip(L.FIELDS, ('fresh', 'fresh', '/synthetic/fresh', 'operator', 'claude',
+                                 'local_55555555-5555-4555-8555-555555555555', '', '', 1)))
+        self.publish()
+        for kwargs in ({'reserved_identity':'invalid'}, {}):
+            with self.assertRaises(ValueError):
+                M.send(self.root, 'fresh', '' if not kwargs else 'test', 'topic', 'work', **kwargs)
+            self.assertFalse((self.root/'inbox/fresh').exists())
+
+
+    def test_cancel_compact_restart_preserves_ring_two_and_pending_work(self):
+        note = self.mail(); self.dispatch(); [old] = self.commissions()
+        lane = self.dispatch(D.QUEUE_LEASE+1)
+        self.assertEqual(lane['relay_cancelled'], {'ring': 1, 'custody': 'not-sent'})
+        self.assertEqual([a['ring'] for a in lane['attempts']], [2])
+        # Only the bridge reads its own fictional commission notes; target work stays unread.
+        self.bridge_fetch()
+        self.assertEqual(self.bridge_unread(), [])
+        self.compact()
+        self.refused('commission-unknown', old)
+        self.assertIsNone(R.publish_reserved(self.root, 'alpha'))
+        self.assertEqual(self.bridge_unread(), [])
+        # Restart view: reconstruct every decision from canonical files/retained ledger.
+        rows = L.read_lanes(self.root/'operators/LANES.tsv')
+        history = D.ring_history(D.bounded_events(self.root), L.resolve(rows, 'alpha'), lanes=rows)
+        self.assertEqual([r['ring'] for r in history['reserved']], [2])
+        self.assertEqual(history['next_ring'], 3)
+        again = self.dispatch(D.QUEUE_LEASE+2)
+        self.assertEqual(again['attempts'], [])
+        self.assertNotIn('relay_cancelled', again)
+        self.assertIsNotNone(M.find(self.root/'inbox/alpha', note['id']))
+        self.assertEqual(self.bridge_unread(), [])
+        self.assertEqual(self.adapter.sends, [])
+
+    def test_expired_warm_ring_skips_bridge_lock_before_alarm(self):
+        class Warm:
+            max_ring_bytes = 24*1024
+            def status(self, address): return 'unknown'
+            def ring(self, *args):
+                return {'outcome':'returned-zero', 'path':'claude-socket', 'reason':'requested',
+                        'submission':'submitted', 'fallback_count':0}
+        self.mail()
+        factory = lambda *args: Warm()
+        D.dispatch_lane(self.root, 'alpha', factory, self.now)
+        real_lock = M.lane_lock
+        bridge_sections = []
+        @contextlib.contextmanager
+        def checked_lock(root, lane, **kwargs):
+            if lane == 'bridge-claude':
+                bridge_sections.append(lane)
+                raise AssertionError('non-G1 recovery must not acquire bridge lane')
+            with real_lock(root, lane, **kwargs) as value: yield value
+        with patch.object(M, 'lane_lock', side_effect=checked_lock), patch.object(D, 'consumption_alarm', return_value='fixture-alarm'):
+            result = D.dispatch_lane(self.root, 'alpha', factory, self.now+dt.timedelta(seconds=D.QUEUE_LEASE+1))
+        self.assertEqual(result['attempts'], [])
+        self.assertEqual(result['reason'], 'lane-not-consuming-input')
+        self.assertNotIn('relay_cancelled', result)
+        self.assertEqual(bridge_sections, [])
+        self.assertEqual(self.commissions(), [])
 
 if __name__ == '__main__':
     unittest.main()

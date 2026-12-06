@@ -43,13 +43,21 @@ jobs:
 
   # The operations layer (ops/): POSIX sh under sh and dash, shellcheck and
   # the kit's own gate. No network and no model calls: the agent CLIs are
-  # fakes (test/ops/fakes).
+  # fakes (test/ops/fakes). Ubuntu runs every shell fixture under sh and dash
+  # in one job; macOS splits the same fixtures by shell into two jobs. Every
+  # job still runs the runner's canonical-mail and history Python suites.
   ops:
     timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 30 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            shells: sh dash
+          - os: macos-latest
+            shells: sh
+          - os: macos-latest
+            shells: dash
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,5 +83,14 @@ jobs:
           shellcheck ops/*.sh ops/lib/*.sh ops/adapters/*.sh ops/hist modules/history/bin/hist \
             ops/examples/hooks/*/* ops/examples/tracker-linear/*.sh \
             test/ops/*.sh test/ops/fakes/fake-agent
-      - name: Kit suite (sh and dash)
-        run: AO_TEST_SHELLS="sh dash" sh test/ops/run.sh
+      - name: Kit suite (${{ matrix.shells }})
+        shell: bash
+        env:
+          AO_TEST_SHELLS: ${{ matrix.shells }}
+        run: |
+          # The runner skips missing shells; a shard must not pass without its shell.
+          [ -n "${AO_TEST_SHELLS// /}" ] || { echo "no test shell selected" >&2; exit 1; }
+          for shell in $AO_TEST_SHELLS; do
+            command -v "$shell" >/dev/null || { echo "required test shell missing: $shell" >&2; exit 1; }
+          done
+          sh test/ops/run.sh

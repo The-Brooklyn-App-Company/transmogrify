@@ -61,6 +61,99 @@ test_inbox_put() {
   printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" nobody x 2>/dev/null
   assert_eq "$?" 2
   assert_count "$T/home/inbox/alpha" 2
+  # The two-argument form stays byte-for-byte: no envelope, even for a slug
+  # that reads like the new option.
+  printf 'raw' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" beta --from >"$T/out" 2>"$T/err"
+  assert_eq "$?" 0
+  f=$(cat "$T/out")
+  case $f in "$T/home/inbox/beta/"[0-9]*T[0-9]*-from.md) ;; *) _fail "unexpected path $f" ;; esac
+  assert_eq "$(cat "$f")" raw "legacy bytes"
+}
+
+# strict_mail FILE BODY  A strict reader of canonical notes, as a mail
+# adapter would read them: the name, every envelope field and the body's
+# exact bytes, or a failure.
+strict_mail() {
+  _sn=${1##*/}
+  _sid=$(printf '%s\n' "$_sn" | sed -n 's/^\([0-9]\{8\}T[0-9]\{6\}Z\)-\([0-9a-f]\{32\}\)--queue\.md$/\2/p')
+  [ -n "$_sid" ] || { _fail "not a canonical name: $_sn"; return 1; }
+  _sst=${_sn%%-*}
+  awk -v id="$_sid" -v st="$_sst" '
+    NR == 1 { ok = /^# [^ ]/ }
+    NR == 2 && $0 != "" { ok = 0 }
+    NR == 3 && !/^From: [^ ]/ { ok = 0 }
+    NR == 4 { w = $0; sub(/^Written: /, "", w)
+      if (w !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) ok = 0
+      gsub(/[-:]/, "", w); if (w != st) ok = 0 }
+    NR == 5 && $0 != "Note-ID: " id { ok = 0 }
+    NR == 6 && $0 != "" { ok = 0 }
+    END { exit !(ok && NR >= 6) }' "$1" || { _fail "envelope rejected: $_sn"; return 1; }
+  tail -n +7 "$1" >"$T/strict-body"
+  cmp -s "$T/strict-body" "$2" || _fail "body bytes differ in $_sn"
+}
+
+test_inbox_put_canonical() {
+  # A body that imitates envelope fields, carries shell and printf
+  # metacharacters and ends without a newline comes back exactly.
+  printf 'From: someone-else\nNote-ID: 0123\n\n$(boom) %%s \\n\ttab\nlast line, no newline' >"$T/body"
+  AO_NOW=$(epoch_of "2026-11-17 12:00")
+  AO_NOW=$AO_NOW "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha "Build finished: example/repo" --from "ci-watch (synthetic)" \
+    <"$T/body" >"$T/out" 2>"$T/err"
+  assert_eq "$?" 0
+  f=$(cat "$T/out")
+  case $f in "$T/home/inbox/alpha/"*) ;; *) _fail "unexpected path $f" ;; esac
+  strict_mail "$f" "$T/body"
+  id=$(printf '%s' "${f##*/}" | sed 's/^[^-]*-//; s/--queue\.md$//')
+  w=$(date -u -r "$AO_NOW" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$AO_NOW" +%Y-%m-%dT%H:%M:%SZ)
+  { printf '# Build finished: example/repo\n\nFrom: ci-watch (synthetic)\nWritten: %s\nNote-ID: %s\n\n' "$w" "$id"; cat "$T/body"; } >"$T/expect"
+  cmp -s "$T/expect" "$f" || _fail "canonical note bytes differ"
+  assert_count "$T/home/inbox/alpha" 1
+  set -- "$T/home/inbox/alpha"/.tmp.*
+  assert_no_file "$1"
+}
+
+test_inbox_put_canonical_rejects_bad_metadata_and_writes_nothing() {
+  nl='
+'
+  for bad in "" " " " lead" "trail " "two${nl}lines" "$(printf 'a\tb')" "$(printf 'a\033[31m')" \
+    "$(printf 'a\177b')" "$(printf 'a\302\205b')"; do
+    printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha "$bad" --from src 2>"$T/err"
+    assert_eq "$?" 2 "bad topic"
+    assert_has "$T/err" "nothing written"
+    printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha topic --from "$bad" 2>"$T/err"
+    assert_eq "$?" 2 "bad source"
+    assert_has "$T/err" "nothing written"
+  done
+  printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha topic --from 2>/dev/null
+  assert_eq "$?" 2 "missing source"
+  printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha --from src topic 2>/dev/null
+  assert_eq "$?" 2 "misplaced option"
+  printf '' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha topic --from src 2>/dev/null
+  assert_eq "$?" 2 "empty body"
+  assert_no_file "$T/home/inbox/alpha"
+  printf 'x\n' | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" nobody topic --from src 2>"$T/err"
+  assert_eq "$?" 2 "unknown recipient"
+  assert_has "$T/err" "not in the registry"
+  assert_no_file "$T/home/inbox/nobody"
+}
+
+test_inbox_put_canonical_concurrent_writers_never_collide() {
+  AO_NOW=$(epoch_of "2026-11-17 12:00")
+  export AO_NOW
+  for i in 1 2 3 4 5 6 7 8; do
+    printf 'note %s\n' "$i" | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" alpha "Topic $i" --from "writer-$i" >"$T/out.$i" 2>&1 &
+  done
+  wait
+  assert_count "$T/home/inbox/alpha" 8
+  assert_eq "$(cat "$T"/out.* | sed 's/.*-\([0-9a-f]*\)--queue\.md$/\1/' | sort -u | wc -l | tr -d ' ')" 8 "distinct ids"
+  for i in 1 2 3 4 5 6 7 8; do
+    printf 'note %s\n' "$i" >"$T/body.$i"
+    f=$(cat "$T/out.$i")
+    strict_mail "$f" "$T/body.$i"
+    assert_has "$f" "From: writer-$i"
+  done
+  set -- "$T/home/inbox/alpha"/.tmp.*
+  assert_no_file "$1"
 }
 
 dupe_fixture() {

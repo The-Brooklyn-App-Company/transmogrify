@@ -62,7 +62,7 @@ key.
 | `operators/REGISTRY.tsv` | `registry` | One row per session |
 | `operators/WATCHDOG-QUIET.tsv` | `quiet_list` | Dated watchdog exemptions |
 | `inbox/<key>/*.md` | `inbox_dir` | New notes waiting for a session; `.claimed/` holds notes being archived (an atomic rename, so a later note under the same name is untouched); `.relay-pending` lists archived notes whose pointer is not yet confirmed |
-| `inbox/sent/` | `sent_dir` | Archived notes, `<stamp>-<key>-<name>.md`; must be on a filesystem with hard links |
+| `inbox/sent/` | `sent_dir` | Archived notes, `<stamp>-<key>-<name>.md`, and canonical notes as `<key>/<name>`; must be on a filesystem with hard links |
 | `inbox/.mailroom/{claude,codex}/` | `bridge_dir` | Experimental [mailroom](../docs/operations/mailroom.md) rings, their `delivered/` folder and log, and the watchers' `.watcher/` state |
 | `hooks/{every,hourly,daily,weekly}/` | `hooks_dir` | Tick hooks; optional `hooks/gate` |
 | `~/.local/state/agent-operations/` | `state_dir` | Logs, stamps, locks, backoff, cross-review state and registry switch-in audit records (`audit/`) (machine-local; keep out of git and backups) |
@@ -98,6 +98,20 @@ are ignored.
 **Inbox notes** must appear atomically: write elsewhere and `mv`, or use
 `inbox-put.sh`. The relay only reads regular `*.md` files and ignores
 dotfiles, directories and dangling links.
+
+**Canonical notes**: `printf 'body\n' | ops/inbox-put.sh KEY TOPIC --from
+SOURCE` writes `<UTC stamp>-<id>--queue.md` (stamp `YYYYMMDDTHHMMSSZ`, id 32
+lowercase hex) with a fixed envelope: `# TOPIC`, a blank line, `From:
+SOURCE`, `Written:` (the RFC 3339 UTC time of the write), `Note-ID:` (the
+id), a blank line, then the body's exact bytes. `SOURCE` is the writer's
+attribution claim, never an approval, and publishing is not delivery. A
+blank TOPIC or SOURCE, one with a control character or a newline, or an
+unknown key writes nothing (exit 2). The relay archives a canonical note
+under its own name and bytes as `<sent_dir>/<key>/<name>` and lists it as
+`<key>/<name>` in the same `.relay-pending`; if a different file is already
+archived under that name, both are kept, nothing is overwritten or renamed,
+and the relay reports the failure. The two-argument form and notes written
+any other way are archived as before.
 
 ## Profile
 

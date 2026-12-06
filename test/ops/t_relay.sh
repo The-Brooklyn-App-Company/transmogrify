@@ -111,6 +111,133 @@ test_archive_on_another_filesystem_is_copied() {
   assert_no_file "$1"
 }
 
+# cnote KEY BODY  Publish a canonical note through the public facade; sets
+# CN to its path and CN_NAME to its file name, and keeps a copy of its bytes
+# in $T/orig/<name>.
+cnote() {
+  CN=$(printf '%s\n' "$2" | "$AO_TEST_SHELL" "$SCRIPTS/inbox-put.sh" "$1" "Synthetic topic" --from "example-watch") ||
+    _fail "inbox-put --from failed"
+  CN_NAME=${CN##*/}
+  mkdir -p "$T/orig"
+  cp "$CN" "$T/orig/$CN_NAME"
+}
+
+# lines_eq FILE LINE  How many lines of FILE are exactly LINE.
+lines_eq() { _l=$(grep -cxF -- "$2" "$1" 2>/dev/null); echo "${_l:-0}"; }
+
+test_canonical_note_keeps_its_name_and_bytes_in_the_key_archive() {
+  cnote alpha "canonical body text"
+  note alpha a.md "legacy body text"
+  printf 'old.md\n' >"$T/home/inbox/alpha/.relay-pending"
+  FAKE_MODE=failed run relay.sh --key alpha
+  assert_rc 1
+  p=$T/home/inbox/alpha/.relay-pending
+  assert_eq "$(wc -l <"$p" | tr -d ' ')" 3 "pending lines"
+  assert_eq "$(lines_eq "$p" old.md)" 1 "legacy pending kept"
+  assert_eq "$(lines_eq "$p" "alpha/$CN_NAME")" 1 "canonical pending entry"
+  assert_eq "$(grep -c '^[0-9]*T[0-9]*-alpha-a\.md$' "$p")" 1 "legacy flat entry"
+  : >"$FAKE_LOG"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_has "$FAKE_LOG" "3 new note(s) for alpha, now in $T/home/inbox/sent:"
+  assert_has "$FAKE_LOG" "- alpha/$CN_NAME"
+  assert_has "$FAKE_LOG" "-alpha-a.md"
+  assert_lacks "$FAKE_LOG" "body text"
+  assert_no_file "$p"
+  assert_no_file "$T/home/inbox/alpha/.claimed"
+  assert_count "$T/home/inbox/alpha" 0
+  cmp -s "$T/orig/$CN_NAME" "$T/home/inbox/sent/alpha/$CN_NAME" || _fail "archived bytes differ"
+  assert_count "$T/home/inbox/sent/alpha" 1
+  assert_has "$(ls "$T/home/inbox/sent"/*-alpha-a.md)" "legacy body text"
+}
+
+test_canonical_crash_between_archive_and_pending_is_finished_once() {
+  cnote alpha "first"
+  first=$CN_NAME
+  AO_TEST_CRASH_AT=relay-archived FAKE_MODE=sent run relay.sh --key alpha
+  assert_eq "$rc" 137 "killed after archiving"
+  assert_file "$T/home/inbox/sent/alpha/$first"
+  assert_eq "$(lines_eq "$T/home/inbox/alpha/.relay-pending" "alpha/$first")" 0 "not yet pending"
+  set -- "$T/home/inbox/alpha/.claimed"/c.*/"$first"
+  assert_file "$1"
+  cnote alpha "second"
+  second=$CN_NAME
+  AO_TEST_CRASH_AT=relay-pending FAKE_MODE=failed run relay.sh --key alpha
+  assert_eq "$rc" 137 "killed after recording"
+  # The next runs reuse the identical archive and list each note once.
+  for i in 1 2; do
+    FAKE_MODE=failed run relay.sh --key alpha
+    assert_rc 1
+    assert_eq "$(lines_eq "$T/home/inbox/alpha/.relay-pending" "alpha/$first")" 1 "first listed once"
+    assert_eq "$(lines_eq "$T/home/inbox/alpha/.relay-pending" "alpha/$second")" 1 "second listed once"
+    assert_no_file "$T/home/inbox/alpha/.claimed"
+  done
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_no_file "$T/home/inbox/alpha/.relay-pending"
+  assert_count "$T/home/inbox/sent/alpha" 2
+  for n in "$first" "$second"; do
+    cmp -s "$T/orig/$n" "$T/home/inbox/sent/alpha/$n" || _fail "archived bytes differ: $n"
+  done
+  set -- "$T/home/inbox/sent/alpha"/.tmp.*
+  assert_no_file "$1"
+}
+
+test_canonical_id_collision_never_overwrites_or_renames() {
+  cnote alpha "the claimed note"
+  mkdir -p "$T/home/inbox/sent/alpha"
+  printf 'an earlier archive under the same id\n' >"$T/home/inbox/sent/alpha/$CN_NAME"
+  cp "$T/home/inbox/sent/alpha/$CN_NAME" "$T/earlier"
+  note alpha b.md "unrelated"
+  for i in 1 2; do
+    FAKE_MODE=sent run relay.sh --key alpha
+    assert_rc 1
+    assert_has "$T/state/relay.log" "alpha/$CN_NAME is already archived with different content"
+    cmp -s "$T/earlier" "$T/home/inbox/sent/alpha/$CN_NAME" || _fail "earlier archive changed"
+    assert_count "$T/home/inbox/sent/alpha" 1
+    set -- "$T/home/inbox/alpha/.claimed"/c.*/"$CN_NAME"
+    cmp -s "$T/orig/$CN_NAME" "$1" || _fail "claimed input changed or missing"
+    assert_no_file "$T/home/inbox/alpha/.relay-pending"
+  done
+  assert_has "$FAKE_LOG" "-alpha-b.md"
+  assert_lacks "$FAKE_LOG" "$CN_NAME"
+  # An archive that already holds exactly these bytes is reused.
+  cnote alpha "already archived"
+  cp "$CN" "$T/home/inbox/sent/alpha/$CN_NAME"
+  : >"$FAKE_LOG"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_has "$FAKE_LOG" "- alpha/$CN_NAME"
+  cmp -s "$T/orig/$CN_NAME" "$T/home/inbox/sent/alpha/$CN_NAME" || _fail "reused archive changed"
+  assert_count "$T/home/inbox/sent/alpha" 2
+}
+
+test_canonical_lookalike_without_envelope_is_archived_flat() {
+  n=20261117T120000Z-0123456789abcdef0123456789abcdef--queue.md
+  note alpha "$n" "no envelope here"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_no_file "$T/home/inbox/sent/alpha"
+  assert_has "$(ls "$T/home/inbox/sent"/*-alpha-"$n")" "no envelope here"
+}
+
+test_canonical_notes_wait_while_held_or_passive() {
+  mkdir -p "$T/home/hooks"
+  printf '#!/bin/sh\n[ "$2" != alpha ]\n' >"$T/home/hooks/gate"
+  chmod +x "$T/home/hooks/gate"
+  cnote alpha "held by the gate"
+  codex_row
+  profile_set relay_codex off
+  cnote gamma "passive codex row"
+  g=$CN
+  FAKE_MODE=sent run relay.sh
+  assert_rc 0
+  assert_has "$T/state/relay.log" "to=alpha held by gate"
+  assert_count "$T/home/inbox/alpha" 1
+  assert_file "$g"
+  assert_no_file "$T/home/inbox/sent"
+  assert_no_file "$FAKE_LOG"
+}
+
 test_receipt_is_required() {
   for mode in failed error wrongto liar; do
     rm -rf "$T/state/relay" "$T/home/inbox/alpha/.relay-pending"

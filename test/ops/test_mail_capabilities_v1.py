@@ -122,6 +122,9 @@ class MailCapabilities(unittest.TestCase):
             'bridge-codex': make_row('bridge-codex', 'bridge', 'codex', cx=CX_BRIDGE, generation=4),
         }
         self.write_lanes()
+        # Faithful fictional keeper preimage: primary fetch needs LANES+keeper joint match.
+        (self.root / 'operators/ORACLE-LOCK').write_bytes(L.encode_keeper(dict(
+            holder='claude', session=CL_ORACLE, since=NOW.isoformat(), note='Synthetic settled holder')))
 
     def write_lanes(self):
         self.table.write_bytes(L.encode_lanes(self.lanes))

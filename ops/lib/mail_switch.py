@@ -140,55 +140,11 @@ def working_tasks(rows, after):
             and C.instant(r['claimed_at']) > C.instant(after)]
 
 
-def parse_keeper(raw):
-    if len(raw) > 4096:
-        raise ValueError('Oracle keeper exceeds bound')
-    lines = raw.decode('utf-8').splitlines()
-    fields = ('holder', 'session', 'since', 'note')
-    if len(lines) != len(fields) or not raw.endswith(b'\n'):
-        raise ValueError('invalid Oracle keeper')
-    keeper = {}
-    for name, line in zip(fields, lines):
-        key, sep, value = line.partition('=')
-        if key != name or not sep or not value or not L.clean(value):
-            raise ValueError('invalid Oracle keeper')
-        keeper[key] = value
-    if keeper['holder'] not in L.PROVIDERS:
-        raise ValueError('invalid Oracle keeper provider')
-    address = keeper['session']
-    if (any(c.isspace() for c in address) or address.lower() in L.PLACEHOLDERS
-            or (keeper['holder'] == 'codex' and not re.fullmatch(L.UUID, address))
-            or (keeper['holder'] == 'claude' and not re.fullmatch('local_' + L.UUID, address))):
-        raise ValueError('invalid Oracle keeper address')
-    C.instant(keeper['since'])
-    return keeper
-
-
-def encode_keeper(keeper):
-    if not isinstance(keeper, dict) or set(keeper) != {'holder', 'session', 'since', 'note'}:
-        raise ValueError('invalid Oracle keeper fields')
-    raw = ''.join(k + '=' + keeper[k] + '\n' for k in ('holder', 'session', 'since', 'note')).encode('utf-8')
-    parse_keeper(raw)
-    return raw
-
-
-def read_keeper(root):
-    """Existing four-line keeper authority; never a routing projection."""
-    raw = _read_bytes(config.keeper(root), 4096)
-    return parse_keeper(raw), L.digest(raw)
-
-
-def keeper_matches(root, route):
-    """Joint role/route/keeper check, NOT caller or native authentication."""
-    if route['role'] == 'standby-oracle':
-        return False
-    if route['role'] != 'oracle':
-        return True
-    try:
-        keeper, _ = read_keeper(root)
-        return keeper['holder'] == route['provider'] and keeper['session'] == route['address']
-    except (OSError, ValueError, UnicodeError):
-        return False
+# ONE keeper parser/predicate, shared with canonical fetch admission (mail_lanes).
+parse_keeper = L.parse_keeper
+encode_keeper = L.encode_keeper
+read_keeper = L.read_keeper
+keeper_matches = L.keeper_matches
 
 
 def journal_tail(path):
@@ -1319,7 +1275,12 @@ def run_switch(root, key, target, *, address=None, apply=False, handoff=None,
             send_switch_note(root, state, moment())
             steps[3] = 'done'
             fetched = note_fetched(root, state)
-            state['work'] = working_tasks(tasks(key), state['note']['sent_at']) if fetched else []
+            work = working_tasks(tasks(key), state['note']['sent_at']) if fetched else []
+            if state['version'] == 4:
+                # v4 completion: only a post-switch-in claim by the exact incoming
+                # address; bounded witness like v5. Legacy v1 witness unchanged.
+                work = [r for r in work if r['claimed_by'] == state['to']['address']][:1]
+            state['work'] = work
             if fetched and (state['work'] or state['idle_ok']):
                 steps[4] = 'done'
                 state['done_at'] = C.iso(now)

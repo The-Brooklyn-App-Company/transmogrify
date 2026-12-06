@@ -124,8 +124,8 @@ class OperatorLifecycleJourney(_EnvMixin, unittest.TestCase):
         self.released.append((lane, by))
         return 1 if len(self.released) == 1 else 0
 
-    def claimed(self, seconds=10):
-        self.rows = [dict(id='t-existing', owner='alpha', status='working', claimed_by='alpha',
+    def claimed(self, by=NEW, seconds=10):
+        self.rows = [dict(id='t-existing', owner='alpha', status='working', claimed_by=by,
                           hold=None, claimed_at=(NOW + dt.timedelta(seconds=seconds)).isoformat())]
 
     def lc(self, **kwargs):
@@ -203,11 +203,38 @@ class OperatorLifecycleJourney(_EnvMixin, unittest.TestCase):
         sent = self.lc(marks=['old-pin=owner observed', 'new-pin=owner observed', 'model-readback=gap:synthetic'])
         self.assertIsNotNone(sent['checklist']['note'])
         self.assertFalse(sent['complete'])
-        self.claimed()
         M.next_mail(self.root, 'alpha', 2, 'codex', NEW, io.BytesIO())
+        # v4 completion binds to a post-switch-in claim by the exact incoming address.
+        for by, seconds in ((CL, 10), (ORACLE_ID, 10), ('alpha', 10), (NEW, -1)):
+            self.claimed(by=by, seconds=seconds)
+            pending = self.lc()
+            self.assertFalse(pending['complete'])
+            self.assertEqual(pending['checklist']['work'], [])
+            self.assertIsNone(pending['checklist']['done_at'])
+        # Guarded idle stays refused while actual (foreign) working work remains.
+        self.claimed(by=CL)
+        with self.assertRaisesRegex(ValueError, 'idle-ok refused'):
+            self.lc(marks=['idle-ok=nothing'])
+        self.rows = [dict(r, claimed_by=CL) for r in self.rows] + [
+            dict(id='t-new', owner='alpha', status='working', claimed_by=NEW, hold=None,
+                 claimed_at=(NOW + dt.timedelta(seconds=10)).isoformat())]
         done = self.lc()
         self.assertTrue(done['complete'])
+        self.assertEqual([(r['id'], r['claimed_by']) for r in done['checklist']['work']], [('t-new', NEW)])
         self.assertEqual(self.lock.read_bytes(), keeper)
+
+    def test_ordinary_operator_fetch_needs_no_primary_keeper(self):
+        self.lock.unlink()
+        note = M.send(self.root, 'alpha', 'synthetic-sender', 'Ordinary', 'OPERATOR-BODY\n')
+        out = io.BytesIO()
+        result = M.next_mail(self.root, 'alpha', 1, 'claude', CL, out)
+        self.assertFalse(result['parked'])
+        self.assertEqual(result['read'], [note['id']])
+        self.assertIn(b'OPERATOR-BODY', out.getvalue())
+        # The primary tuple in the same table parks without a keeper, before any folder use.
+        out = io.BytesIO()
+        self.assertTrue(M.next_mail(self.root, 'oracle', 1, 'codex', ORACLE_ID, out)['parked'])
+        self.assertEqual(out.getvalue(), b'lane moved, you are parked\n')
 
     def test_executor_validation_and_changed_context_refuse_without_effects(self):
         before = self.table.read_bytes()
@@ -550,6 +577,68 @@ class PrimaryLifecycleJourney(_EnvMixin, unittest.TestCase):
         self.assertEqual(state['note']['id'], crashed['note']['id'])
         self.assertEqual(self.inbox(), [crashed['note']['filename']])
 
+    def custody(self):
+        ledger = config.inbox(self.root) / 'mail-ledger.tsv'
+        return (self.inbox(), sorted(p.name for p in (self.root / 'inbox/sent/oracle').iterdir()),
+                ledger.read_bytes() if ledger.exists() else None)
+
+    def assert_parked(self, gen, provider, address):
+        out = io.BytesIO()
+        result = M.next_mail(self.root, 'oracle', gen, provider, address, out, ring=5)
+        self.assertTrue(result['parked'])
+        self.assertEqual(result['read'], [])
+        self.assertNotIn('ring_consumed', result)
+        self.assertEqual(out.getvalue(), b'lane moved, you are parked\n')
+
+    def test_canonical_fetch_parks_both_tuples_in_route_keeper_gap(self):
+        self.import_creation(self.open_creation())
+        unread = M.send(self.root, 'oracle', 'synthetic-sender', 'Unread', 'GAP-BODY-MARKER\n')
+        # Actual writer crash after the LANES rename, before the keeper rename.
+        with patch.object(S, '_write_keeper', side_effect=OSError('synthetic crash after route CAS')):
+            with self.assertRaises(OSError):
+                self.run_lc()
+        crashed = S.load_state(self.root, 'oracle')
+        self.assertEqual(S.route_of(L.resolve(L.read_lanes(self.table), 'oracle')), crashed['to'])
+        self.assertEqual(S.read_keeper(self.root)[0], self.old_keeper)
+        before = self.custody()
+        self.assertEqual(before[0], [unread['filename']])
+
+        old_tuple, new_tuple = (1, 'claude', CL), (2, 'codex', NEW)
+        self.assert_parked(*old_tuple)   # LANES moved
+        self.assert_parked(*new_tuple)   # LANES moved but keeper still names old
+        self.assertEqual(self.custody(), before)
+
+        # Missing, malformed or mismatched keeper also fails closed for the new tuple.
+        keeper_saved = self.lock.read_bytes()
+        for variant in (None, b'holder=codex\nsession=' + NEW.encode() + b'\n',
+                        b'not a keeper\n',
+                        L.encode_keeper(dict(holder='codex', session=ORACLE_ID,
+                                             since=NOW.isoformat(), note='Other holder'))):
+            if variant is None:
+                self.lock.unlink()
+            else:
+                self.lock.write_bytes(variant)
+            self.assert_parked(*new_tuple)
+            self.assertEqual(self.custody(), before)
+        self.lock.write_bytes(keeper_saved)
+
+        # Joint recheck under the lane lock and again immediately before any body open.
+        for verdicts in ([True, False], [True, True, False]):
+            with patch.object(L, 'keeper_matches', side_effect=verdicts):
+                self.assert_parked(*new_tuple)
+            self.assertEqual(self.custody(), before)
+
+        # Only the controller's exact recorded pair publication opens the new tuple.
+        resumed = self.run_lc(now=NOW + dt.timedelta(seconds=5))['checklist']
+        self.assertEqual(S.keeper_phase(self.root, resumed), 'new')
+        self.assert_parked(*old_tuple)
+        out = io.BytesIO()
+        fetched = M.next_mail(self.root, 'oracle', *new_tuple, out)
+        self.assertFalse(fetched['parked'])
+        self.assertEqual(sorted(fetched['read']), sorted([unread['id'], resumed['note']['id']]))
+        self.assertIn(b'GAP-BODY-MARKER', out.getvalue())
+        self.assertEqual(self.inbox(), [])
+
     def test_claim_before_pins_and_results_route_to_new_joint_oracle(self):
         self.create()
         real_send = M.send
@@ -677,7 +766,27 @@ class PrimaryLifecycleJourney(_EnvMixin, unittest.TestCase):
             self.assertTrue((inbox / 'logs' / 'retired-addresses.tsv').exists())
             self.assertIn('From: chief\n', (inbox / 'chief' / st['note']['filename']).read_text())
 
-            M.next_mail(self.root, 'chief', 2, 'codex', NEW, io.BytesIO())
+            # Canonical fetch reads the CUSTOM keeper path (the default-path keeper
+            # still names the old holder) and the configured custom Oracle key.
+            unread = sorted(p.name for p in (inbox / 'chief').iterdir() if p.name.endswith('.md'))
+            self.assertEqual(unread, [st['note']['filename']])
+            keeper_saved = lock.read_bytes()
+            for variant in (None, b'garbage\n'):
+                if variant is None:
+                    lock.unlink()
+                else:
+                    lock.write_bytes(variant)
+                out = io.BytesIO()
+                self.assertTrue(M.next_mail(self.root, 'chief', 2, 'codex', NEW, out, ring=3)['parked'])
+                self.assertEqual(out.getvalue(), b'lane moved, you are parked\n')
+            lock.write_bytes(keeper_saved)
+            with patch.dict(os.environ, {'AO_ORACLE_KEY': 'oracle'}):
+                self.assertTrue(M.next_mail(self.root, 'chief', 2, 'codex', NEW, io.BytesIO())['parked'])
+            self.assertEqual(sorted(p.name for p in (inbox / 'chief').iterdir() if p.name.endswith('.md')), unread)
+            self.assertFalse((inbox / 'mail-ledger.tsv').exists() and b'ring-consumed' in (inbox / 'mail-ledger.tsv').read_bytes())
+            fetched = M.next_mail(self.root, 'chief', 2, 'codex', NEW, io.BytesIO())
+            self.assertFalse(fetched['parked'])
+            self.assertEqual(fetched['read'], [st['note']['id']])
             self.rows = [dict(id='t-chief', owner='chief', status='working', claimed_by=NEW,
                               hold=None, claimed_at=(NOW + dt.timedelta(seconds=10)).isoformat())]
             r4 = S.run_switch(self.root, 'chief', 'codex', apply=True, handoff=sha,

@@ -13,7 +13,7 @@ import sys
 import uuid
 
 import mail_check as check
-from mail_lanes import read_lanes, validate_caller, PROVIDERS, directory_lock
+from mail_lanes import read_lanes, validate_caller, fetch_admitted, PROVIDERS, directory_lock
 
 BUDGET = 24 * 1024
 READ_CHUNK = 16 * 1024
@@ -221,13 +221,16 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
     if ring is not None and (type(ring) is not int or ring < 1):
         raise ValueError('ring number must be a positive integer')
     table = config.lanes(root)
-    if not validate_caller(read_lanes(table), lane, generation, provider, address):
+    # Primary role also needs the configured keeper to jointly match (route-CAS ->
+    # keeper crash gap parks both tuples); operator/bridge admission is unchanged.
+    admitted = lambda: fetch_admitted(root, read_lanes(table), lane, generation, provider, address)
+    if not admitted():
         emit(output, 'lane moved, you are parked\n')
         return {'parked': True, 'read': [], 'remaining': None, 'total_unread': None, 'held': None}
     read, used = [], 0
     with lane_lock(root, lane) as directory:
         # Recheck routing after waiting for another fetch. Nothing opened before this.
-        if not validate_caller(read_lanes(table), lane, generation, provider, address):
+        if not admitted():
             emit(output, 'lane moved, you are parked\n')
             return {'parked': True, 'read': [], 'remaining': None, 'total_unread': None, 'held': None}
         folder(config.sent(root))  # parent provisioned by owner, never by sandbox fetch
@@ -261,7 +264,7 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
             # Holds and identity are rechecked immediately before opening payload.
             if holds(root, lane, path.name):
                 continue
-            if not validate_caller(read_lanes(table), lane, generation, provider, address):
+            if not admitted():
                 emit(output, 'lane moved, you are parked\n')
                 return {'parked': True, 'read': read, **unread_counts(root, lane, directory)}
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

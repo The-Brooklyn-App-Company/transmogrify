@@ -94,8 +94,12 @@ Creation readback requires exact fields `address`, `home`, `role`, `model`,
    `old-pin`, `new-pin` and `model-readback` marks are supplied, publish the
    reserved `--steer` switch-in note.
 5. Close only after the exact reserved switch-in envelope is filed (fetched) AND
-   either a post-switch owned working task claim or a guarded `idle-ok`
-   disposition is observed.
+   either a post-switch owned working task claimed by the exact incoming
+   address (`claimed_by == to.address`, bounded one-row witness) or a guarded
+   `idle-ok` disposition (refused while any ready/working owned task remains) is
+   observed. Claims by the outgoing or an unrelated identity, or from before the
+   switch-in, never close the lifecycle. Legacy `version 1` checklists keep
+   their original witness.
 
 ### Paired primary lifecycle (`version 5`)
 
@@ -143,6 +147,16 @@ and an unpublished switch-in note.
   than re-deriving intent.
 - A keeper restored to old bytes after the switch-in note was already published
   refuses (`switch-in-published-before-paired-keeper`).
+- **Canonical fetch during the gap:** `mail next` for the primary role requires
+  three things: the exact `LANES.tsv` claim, the configured `oracle_key`, and a
+  configured keeper whose `holder`/`session` equals the current route's
+  provider/address. This is checked before any note body is opened, again
+  under the lane lock, and again before each body opens. So during the gap
+  both the old and the incoming tuple park. No body is printed, no receipt is
+  written and no ring is acknowledged; unread mail stays. A missing, malformed
+  or mismatched keeper also parks. Fetch never creates or repairs the keeper;
+  only the controller's exact recorded pair resume publishes it. Operator and
+  bridge fetch admission is unchanged and never reads the keeper.
 
 ## Commission custody and terminal results
 
@@ -189,11 +203,12 @@ defaults:
   `grants.sh check --gate KEY antigravity` and `mail_switch.gate(...,
   'antigravity')` remain deliberately refused (`unsupported`); Antigravity
   creation, wake, steer, re-arm and primary adoption are not admitted.
-- **Fetch-side keeper joint check:** `ops/lib/mail_switch.py` enforces joint
-  `LANES.tsv` + `ORACLE-LOCK` matching across creation, paired publication, gap
-  resume, switch-in and post-claim pin commissioning; caller-side fetch
-  (`ops/lib/mail_cli.py`) currently validates `LANES.tsv` claims only and is
-  outside this controller module.
+- **Fetch-side keeper check is metadata consistency, not authority:** canonical
+  `mail next` uses the same keeper parser/predicate as the controller
+  (`ops/lib/mail_lanes.py`). This is a source-level fix with synthetic coverage
+  only; no native acceptance. It does not authenticate the caller or grant
+  anything. Before adoption, the live `ORACLE-LOCK` must already name the
+  current `LANES.tsv` Oracle provider/address, or the Oracle's own fetch parks.
 - **No new grants or live role adoption:** configuring a hook or porting this
   controller installs no grants and changes no live host or app configuration.
   The generic capability contract ([`ops/lib/mail_capabilities.py`](../../ops/lib/mail_capabilities.py))

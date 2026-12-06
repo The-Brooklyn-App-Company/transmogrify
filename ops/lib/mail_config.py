@@ -12,6 +12,59 @@ def inbox(home):
 def lanes(home):
     return Path(os.environ.get('AO_MAIL_LANES') or Path(home) / 'operators/LANES.tsv')
 
+def keeper(home):
+    return Path(os.environ.get('AO_MAIL_KEEPER') or lanes(home).parent / 'ORACLE-LOCK')
+
+def _configured_command(env_name, label):
+    value = os.environ.get(env_name, '')
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute() or '..' in path.parts:
+        raise ValueError(label + ' must be an absolute normalized path')
+    return path
+
+def grant_reader_command():
+    return _configured_command('AO_MAIL_GRANT_READER', 'grant reader command')
+
+def primary_gate_command():
+    return _configured_command('AO_MAIL_PRIMARY_GATE', 'primary gate command')
+
+DEFAULT_PRIMARY_DOCUMENTS = {
+    'AGENTS.md': 32768,
+    'BACKLOG.md': 32768,
+    'SCHEDULES.md': 32768,
+    'KIT.local.md': 8192,
+    'MANDATE.md': 16384,
+}
+
+def primary_documents():
+    raw = os.environ.get('AO_MAIL_PRIMARY_DOCS', '').strip()
+    if not raw:
+        return dict(DEFAULT_PRIMARY_DOCUMENTS)
+    docs = {}
+    items = [part.strip() for part in raw.split(',') if part.strip()]
+    if not items or len(items) > 16:
+        raise ValueError('invalid primary documents configuration')
+    for item in items:
+        name, sep, limit_raw = item.partition(':')
+        name = name.strip()
+        if (not name or name == '.' or name.startswith('/') or '..' in Path(name).parts
+                or os.path.normpath(name) != name
+                or any(ord(c) < 32 or ord(c) == 127 for c in name)
+                or name == 'JOURNAL.md' or name in docs):
+            raise ValueError('invalid primary document path')
+        if sep:
+            if not limit_raw.strip().isdigit():
+                raise ValueError('invalid primary document size bound')
+            limit = int(limit_raw.strip())
+            if not 1 <= limit <= 65536:
+                raise ValueError('primary document size bound out of range')
+        else:
+            limit = 32768
+        docs[name] = limit
+    return docs
+
 def command(): return Path(__file__).resolve().parent.parent / 'mail'
 def real_adapters(): return Path(__file__).resolve().parent.parent / 'adapters/mail'
 def adapters():

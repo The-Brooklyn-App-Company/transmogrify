@@ -26,7 +26,12 @@ AO_MAIL_LEGACY_HOOKS=$AO_HOOKS
 AO_MAIL_LEGACY_BRIDGE=$(ao_cfg_path bridge_dir "$AO_INBOX/.mailroom")
 AO_MAIL_FIXTURE_MODE=$(ao_cfg mail_fixture_mode off)
 AO_MAIL_TEST_ADAPTERS=$(ao_cfg_path mail_test_adapter_dir '')
+AO_MAIL_GRANT_READER=$(ao_cfg_path x_mail_grant_reader '')
+AO_MAIL_PRIMARY_GATE=$(ao_cfg_path x_mail_primary_gate '')
+AO_MAIL_PRIMARY_DOCS=$(ao_cfg x_mail_primary_docs '')
+AO_MAIL_KEEPER=$(ao_cfg_path x_mail_keeper '')
 export AO_MAIL_LEGACY_STATE AO_MAIL_LEGACY_HOOKS AO_MAIL_LEGACY_BRIDGE AO_MAIL_FIXTURE_MODE AO_MAIL_TEST_ADAPTERS
+export AO_MAIL_GRANT_READER AO_MAIL_PRIMARY_GATE AO_MAIL_PRIMARY_DOCS AO_MAIL_KEEPER
 export AO_MAIL_SENT AO_MAIL_INBOX AO_MAIL_LANES AO_MAIL_CODEX_CLI AO_MAIL_NODE AO_MAIL_CODEX_SERVER
 export AO_MAIL_TIMEZONE AO_MAIL_PUSH AO_MAIL_TASK_CLI AO_MAIL_VERSION AO_MAIL_LEGACY_REGISTRY
 # Shared chooser: never the macOS installer shim; no implicit interpreter fallback.

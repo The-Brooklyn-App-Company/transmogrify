@@ -34,6 +34,7 @@ Exit codes:
 """
 import argparse
 import datetime as dt
+import errno
 import fnmatch
 import glob
 import hashlib
@@ -90,6 +91,38 @@ def is_same_canonical_dir(source_real, dest):
         return os.path.samefile(source_real, dest)
     except OSError:
         return False
+
+
+# Errors that mean "absent" (matching classic pathlib); anything else is a read failure.
+ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
+
+
+def stat_mode(path, follow_symlinks):
+    """Return st_mode, or None when absent; raise OSError for other failures.
+
+    Newer pathlib is_dir/is_file/is_symlink return False on any OSError, which
+    would turn an unreadable canonical source into a misleading "missing" one.
+    """
+    try:
+        return os.stat(path, follow_symlinks=follow_symlinks).st_mode
+    except ValueError:
+        return None
+    except OSError as exc:
+        if exc.errno in ABSENT_ERRNOS:
+            return None
+        raise
+
+
+def canonical_source_ok(source, require_skill_md=True):
+    """True for a real (non-link) directory, optionally holding a regular SKILL.md
+    (followed). Raises OSError when the source cannot be read."""
+    mode = stat_mode(source, follow_symlinks=False)
+    if mode is None or not stat.S_ISDIR(mode):
+        return False
+    if not require_skill_md:
+        return True
+    skill_mode = stat_mode(source / 'SKILL.md', follow_symlinks=True)
+    return skill_mode is not None and stat.S_ISREG(skill_mode)
 
 
 def split_csv(text, field_name):
@@ -337,7 +370,7 @@ def check(roots, rows, provider=None):
                 continue
             source = Path(row['path'])
             try:
-                bad_source = source.is_symlink() or not source.is_dir() or not (source / 'SKILL.md').is_file()
+                bad_source = not canonical_source_ok(source)
             except OSError as exc:
                 fails.append(f'{row["name"]}: cannot read canonical copy ({source}): {exc}')
                 continue
@@ -462,7 +495,7 @@ def install(roots, rows, provider=None, backup_root=None, dry_run=False):
             continue
         raw_source = Path(row['path'])
         try:
-            bad_source = raw_source.is_symlink() or not raw_source.is_dir() or not (raw_source / 'SKILL.md').is_file()
+            bad_source = not canonical_source_ok(raw_source)
         except OSError as exc:
             refused.append(f'{row["name"]}: cannot read canonical copy ({raw_source}): {exc}')
             continue
@@ -568,7 +601,7 @@ def inventory(roots, rows, provider=None):
             continue
         source = Path(row['path'])
         try:
-            missing_source = not source.is_dir() or source.is_symlink()
+            missing_source = not canonical_source_ok(source, require_skill_md=False)
         except OSError as exc:
             lines.append(f'canonical\t{row["name"]}\t{source}\tUNREADABLE')
             errors.append(f'cannot read canonical {row["name"]} ({source}): {exc}')

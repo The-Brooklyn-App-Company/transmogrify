@@ -14,7 +14,12 @@ const test = require('node:test');
 const REPO_ROOT = path.resolve(__dirname, '..');
 const SCRIPT = path.join(REPO_ROOT, 'ops', 'skills-sync.py');
 const TEMPLATE = path.join(REPO_ROOT, 'ops', 'templates', 'skills', 'MANIFEST.tsv');
-const PYTHON = '/usr/bin/python3';
+// Test-only interpreter override (e.g. to exercise other installed Python 3 versions);
+// production interpreter selection is unchanged and the default stays /usr/bin/python3.
+const PYTHON = process.env.SKILLS_SYNC_TEST_PYTHON || '/usr/bin/python3';
+if (!path.isAbsolute(PYTHON)) {
+  throw new Error(`SKILLS_SYNC_TEST_PYTHON must be an absolute path, got ${JSON.stringify(PYTHON)}`);
+}
 
 function makeTempDir(t, prefix = 'skills-sync-') {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
@@ -45,12 +50,12 @@ function writeManifest(filePath, rows) {
   return filePath;
 }
 
-function runSync(args, { home, cwd = REPO_ROOT } = {}) {
+function runSync(args, { home, cwd = REPO_ROOT, python = PYTHON } = {}) {
   const env = { ...process.env };
   if (home) {
     env.HOME = home;
   }
-  const result = spawnSync(PYTHON, ['-I', SCRIPT, ...args], {
+  const result = spawnSync(python, ['-I', SCRIPT, ...args], {
     cwd,
     env,
     encoding: 'utf8',
@@ -632,6 +637,37 @@ test('provider filtering skips excluded providers missing or unreadable canonica
     assert.match(badRefCheck.stderr, /unknown root/);
   } finally {
     fs.chmodSync(lockedDir, 0o700);
+  }
+});
+
+test('unreadable canonical SKILL.md reports a read failure, not a missing source, and writes nothing', (t) => {
+  const base = makeTempDir(t);
+  const home = path.join(base, 'home');
+  fs.mkdirSync(home, { recursive: true });
+
+  // The canonical directory itself is listable from its parent but not searchable,
+  // so the SKILL.md stat fails with a permission error rather than "not found".
+  const sealed = createSkill(path.join(base, 'skills'), 'sealed', 'Sealed skill.\n');
+  fs.chmodSync(sealed, 0o000);
+
+  try {
+    const manifestPath = writeManifest(path.join(base, 'MANIFEST.tsv'), [
+      'root\tclaude-skills\t~/.claude/skills\tclaude\towner\tClaude root',
+      'skill\tsealed\t./skills/sealed\tclaude-skills\towner\tSealed skill',
+    ]);
+
+    const checked = runSync(['--manifest', manifestPath, 'check'], { home });
+    assert.equal(checked.code, 1);
+    assert.match(checked.stdout, /FAIL sealed: cannot read canonical copy/);
+    assert.doesNotMatch(checked.stdout, /canonical copy missing/);
+
+    const installed = runSync(['--manifest', manifestPath, 'install'], { home });
+    assert.equal(installed.code, 1);
+    assert.match(installed.stdout, /REFUSED sealed: cannot read canonical copy/);
+    assert.doesNotMatch(installed.stdout, /canonical copy missing/);
+    assert.equal(fs.existsSync(path.join(home, '.claude')), false);
+  } finally {
+    fs.chmodSync(sealed, 0o700);
   }
 });
 

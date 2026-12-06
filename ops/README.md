@@ -447,9 +447,11 @@ schedules are activated automatically; see
   path setting, not an authenticated native session root.
 - `for-owner` copies accessible regular files into
   `<delivery_dir>/<YYYY-MM-DD>/<basename>` (`0700`/`0600`) via an atomic temp
-  file and no-clobber link, preserves originals, reuses identical regular
-  copies, and refuses conflicting collisions, symlinks, foreign paths, and
-  secrets-looking names. No network, upload, or send occurs.
+  file and no-clobber link, prints escaped absolute local Markdown links
+  (`link:`) and canonical `send:` paths, preserves originals, reuses identical
+  regular copies, and refuses conflicting collisions, symlinks, foreign paths,
+  and secrets-looking names (a limited inherited filename heuristic only, not
+  content inspection or authorization). No network, upload, or send occurs.
 - `for-owner-guard` checks only the objective file-root invariant on documented
   Claude Code `PreToolUse` (`SendUserFile`) and `Stop` hook payloads, fails
   open on errors or unknown payloads, and never approves operations or grants

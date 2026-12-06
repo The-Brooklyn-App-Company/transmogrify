@@ -287,11 +287,13 @@ test_render_metadata_errors_preserve_complete_required_line() {
 
 test_no_developer_runtime_never_invokes_python_shim_and_keeps_read_first() {
   big_home
-  # Static check: bare /usr/bin/python3 appears in code only in the Linux branch.
-  grep -v '^[[:space:]]*#' "$SCRIPTS/recover-context.sh" | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/pyrefs"
+  # Static check on the shared chooser: only Linux uses bare /usr/bin/python3.
+  # shellcheck disable=SC2016
+  assert_has "$SCRIPTS/recover-context.sh" 'rc_python() { ao_python; RC_PYTHON=$AO_PYTHON; }'
+  sed -n '/^ao_python()/,/^}/p' "$SCRIPTS/lib/core.sh" | grep -v '^[[:space:]]*#' | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/pyrefs"
   assert_eq "$(wc -l <"$T/pyrefs" | tr -d ' ')" 1 "only one non-comment bare /usr/bin/python3 line"
-  assert_has "$T/pyrefs" '[ ! -x /usr/bin/python3 ] || RC_PYTHON=/usr/bin/python3'
-  sed -n '/Darwin)/,/Linux)/p' "$SCRIPTS/recover-context.sh" | grep -v '^[[:space:]]*#' | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/darwin-pyrefs"
+  assert_has "$T/pyrefs" '[ ! -x /usr/bin/python3 ] || AO_PYTHON=/usr/bin/python3'
+  sed -n '/^ao_python()/,/^}/p' "$SCRIPTS/lib/core.sh" | sed -n '/Darwin)/,/Linux)/p' | grep -v '^[[:space:]]*#' | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/darwin-pyrefs"
   assert_eq "$(wc -l <"$T/darwin-pyrefs" | tr -d ' ')" 0 "Darwin branch never references bare /usr/bin/python3"
   printf '#!/bin/sh\nprintf "Darwin\\n"\n' >"$T/bin/uname"
   printf '#!/bin/sh\nexit 1\n' >"$T/bin/xcode-select"

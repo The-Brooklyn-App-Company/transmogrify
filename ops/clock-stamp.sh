@@ -21,26 +21,6 @@ sh_usage() {
   sed -n '2,/^[^#]/{/^#/!d;s/^# \{0,1\}//;p;}' "$0"
 }
 
-sh_python() {
-  SH_PYTHON=
-  _u=$(command -v uname 2>/dev/null) || _u=
-  if [ -z "$_u" ]; then
-    if [ -x /usr/bin/uname ]; then _u=/usr/bin/uname
-    elif [ -x /bin/uname ]; then _u=/bin/uname
-    else return 0; fi
-  fi
-  _os=$("$_u" -s 2>/dev/null) || return 0
-  case $_os in
-    Darwin)
-      _dev=$(xcode-select -p 2>/dev/null) || return 0
-      case $_dev in /*) [ ! -x "$_dev/usr/bin/python3" ] || SH_PYTHON=$_dev/usr/bin/python3 ;; esac
-      ;;
-    Linux)
-      [ ! -x /usr/bin/python3 ] || SH_PYTHON=/usr/bin/python3
-      ;;
-  esac
-}
-
 main() {
   _mode='--plain'
   if [ $# -eq 1 ]; then
@@ -64,20 +44,27 @@ main() {
     cat >/dev/null 2>&1 || true
   fi
 
-  AO_SH_TZ=$(
+  AO_SH_TZ=''
+  _py=''
+  _cfg=$(
     (
       . "$AO_SCRIPTS/lib/core.sh"
+      ao_python
+      printf 'py=%s\n' "$AO_PYTHON"
       _pf=$(ao_profile_path)
       [ -r "$_pf" ] || exit 0
       ao_profile_parse "$_pf" 2>/dev/null || exit 0
-      ao_cfg owner_tz ''
+      printf 'tz=%s\n' "$(ao_cfg owner_tz '')"
     ) </dev/null 2>/dev/null
-  ) || AO_SH_TZ=''
+  ) || true
+  if [ -n "$_cfg" ]; then
+    _py=$(printf '%s\n' "$_cfg" | sed -n '1s/^py=//p')
+    AO_SH_TZ=$(printf '%s\n' "$_cfg" | sed -n '2s/^tz=//p')
+  fi
   export AO_SH_TZ
 
-  sh_python
-  if [ -n "$SH_PYTHON" ]; then
-    "$SH_PYTHON" -I -B "$AO_SCRIPTS/lib/session-helpers.py" clock "$_mode" </dev/null 2>/dev/null || true
+  if [ -n "$_py" ]; then
+    "$_py" -I -B "$AO_SCRIPTS/lib/session-helpers.py" clock "$_mode" </dev/null 2>/dev/null || true
     exit 0
   fi
 

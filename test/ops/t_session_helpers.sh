@@ -91,12 +91,40 @@ test_for_owner_stages_preserves_original_and_reuses_identical() {
     "$T/session/staged/files/$today_utc" "$staged")
   assert_eq "$modes" "0o700 0o600" "staged permissions"
 
-  # Output prints usable markdown link and send path.
-  assert_has "$T/out" "link: [brief (v1).txt](staged/files/$today_utc/brief%20%28v1%29.txt)"
-  assert_has "$T/out" "send: $staged"
-  assert_has "$T/out" "link: [plan.md](notes/plan.md) (already inside the session root; not copied)"
-  assert_has "$T/out" "send: $T/session/notes/plan.md"
+  # Output prints escaped absolute local markdown links and canonical send paths.
+  printf 'Bracket note.\n' >"$T/ext/notes [draft].txt"
+  run for-owner "$T/ext/brief (v1).txt" "$T/ext/notes [draft].txt" "$T/session/notes/plan.md"
+  assert_rc 0
+  staged_brackets="$T/session/staged/files/$today_utc/notes [draft].txt"
+  assert_file "$staged_brackets"
+  "$py" -I -B - "$T/out" "$staged" "$staged_brackets" "$T/session/notes/plan.md" <<'PY'
+import sys, urllib.parse
+out = open(sys.argv[1], encoding="utf-8").read().splitlines()
+staged, staged_brackets, inside = sys.argv[2:5]
+q = lambda p: urllib.parse.quote(p, safe="/-_.~")
+assert ("link: [brief (v1).txt](%s)" % q(staged)) in out, out
+assert ("send: %s" % staged) in out, out
+assert ("link: [notes \\[draft\\].txt](%s)" % q(staged_brackets)) in out, out
+assert ("send: %s" % staged_brackets) in out, out
+assert ("link: [plan.md](%s) (already inside the session root; not copied)" % q(inside)) in out, out
+assert ("send: %s" % inside) in out, out
+PY
+  assert_eq "$?" 0 "absolute escaped markdown links and send paths"
   assert_no_file "$T/session/staged/files/$today_utc/plan.md"
+
+  # Printed absolute links inside the session root are accepted by for-owner-guard stop.
+  "$py" -I -B - "$T/out" "$T/session" >"$T/guard-in" <<'PY'
+import json, sys
+links = [line[len("link: "):].split(" (already inside", 1)[0]
+         for line in open(sys.argv[1], encoding="utf-8").read().splitlines()
+         if line.startswith("link: ")]
+assert len(links) == 3, links
+print(json.dumps({"last_assistant_message": "Files: " + ", ".join(links), "cwd": sys.argv[2]}))
+PY
+  assert_eq "$?" 0 "build stop payload from printed absolute links"
+  "$AO_TEST_SHELL" "$SCRIPTS/for-owner-guard" stop <"$T/guard-in" >"$T/guard-out" 2>"$T/guard-err"
+  assert_eq "$?" 0 "guard stop on printed absolute links"
+  assert_eq "$(cat "$T/guard-out")" "" "printed absolute links inside root must not be blocked"
 
   # Idempotent reuse on identical bytes; no stray temp files.
   run for-owner "$T/ext/brief (v1).txt"
@@ -180,45 +208,53 @@ test_for_owner_refuses_collisions_symlinks_foreign_paths_and_secrets() {
 test_for_owner_interrupt_cleans_temp_and_preserves_original() {
   py=$(choose_python) || { _fail "system python3 unavailable"; return; }
   mkdir -p "$T/session" "$T/ext"
-  # Deterministic mid-copy SIGTERM against the real stage_file and signal handler.
-  "$py" -I -B - "$SCRIPTS/lib/session-helpers.py" "$T/session" "$T/ext/big.bin" <<'PY'
-import importlib.util
+  # Deterministic mid-copy SIGTERM (143) and SIGHUP (129) in disposable
+  # subprocesses against the real stage_file and signal handlers.
+  "$py" -I -B - "$py" "$SCRIPTS/lib/session-helpers.py" "$T/session" "$T/ext/big.bin" <<'PY'
 import os
 import signal
+import subprocess
 import sys
 
-spec = importlib.util.spec_from_file_location("session_helpers", sys.argv[1])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-
-root = os.path.realpath(sys.argv[2])
-src = sys.argv[3]
+py_bin, mod_path, root_arg, src = sys.argv[1:5]
+root = os.path.realpath(root_arg)
 payload = (b"0123456789abcdef" * 4096) * 4  # 256 KiB (4 chunks of 64 KiB)
 with open(src, "wb") as f:
     f.write(payload)
 
-day_dir = os.path.join(root, "for-owner", "2026-12-06")
+child_code = """
+import importlib.util, os, signal, sys
+spec = importlib.util.spec_from_file_location("session_helpers", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+root, src, day_dir, sig_name = sys.argv[2:6]
+sig = getattr(signal, sig_name)
 mod._install_signal_handlers()
 reads = {"n": 0}
-
 def interrupt_after_first_chunk(fd, size):
     reads["n"] += 1
     if reads["n"] == 2:
-        os.kill(os.getpid(), signal.SIGTERM)
+        os.kill(os.getpid(), sig)
     return os.read(fd, size)
+mod.stage_file(src, root, day_dir, read_fn=interrupt_after_first_chunk)
+"""
 
-exited = None
-try:
-    mod.stage_file(src, root, day_dir, read_fn=interrupt_after_first_chunk)
-except SystemExit as exc:
-    exited = exc.code
-
-assert exited == 128 + signal.SIGTERM, "expected SIGTERM exit, got %r" % (exited,)
-assert not os.path.exists(os.path.join(day_dir, "big.bin")), "partial target file left behind"
-leftovers = [n for n in os.listdir(day_dir) if n.startswith(".for-owner.tmp.")]
-assert not leftovers, "staging temp files left behind: %r" % (leftovers,)
-with open(src, "rb") as f:
-    assert f.read() == payload, "original source file modified"
+for sig_name, expected_rc in (("SIGTERM", 128 + signal.SIGTERM), ("SIGHUP", 128 + signal.SIGHUP)):
+    day_dir = os.path.join(root, "for-owner", "2026-12-06-" + sig_name.lower())
+    proc = subprocess.run(
+        [py_bin, "-I", "-B", "-c", child_code, mod_path, root, src, day_dir, sig_name],
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    assert proc.returncode == expected_rc, "%s: expected exit %d, got %d (stderr=%r)" % (
+        sig_name, expected_rc, proc.returncode, proc.stderr
+    )
+    assert not os.path.exists(os.path.join(day_dir, "big.bin")), "%s: partial target file left behind" % sig_name
+    leftovers = [n for n in os.listdir(day_dir) if n.startswith(".for-owner.tmp.")]
+    assert not leftovers, "%s: staging temp files left behind: %r" % (sig_name, leftovers)
+    with open(src, "rb") as f:
+        assert f.read() == payload, "%s: original source file modified" % sig_name
 PY
   rc=$?
   assert_rc 0
@@ -364,6 +400,91 @@ test_for_owner_guard_unknown_and_malformed_payloads_fail_open() {
     | "$AO_TEST_SHELL" "$SCRIPTS/for-owner-guard" pretool >"$T/out" 2>"$T/err"
   assert_eq "$?" 0
   assert_eq "$(cat "$T/out")" ""
+}
+
+test_for_owner_guard_nonregular_log_never_blocks() {
+  py=$(choose_python) || { _fail "system python3 unavailable"; return; }
+  mkdir -p "$T/session" "$T/ext"
+  printf 'outside\n' >"$T/ext/out.pdf"
+  profile_set x_session_root "$T/session"
+
+  # FIFO at <state_dir>/for-owner-guard.log with NO reader must never block
+  # stop or pretool hooks and must leave no runaway child processes.
+  fifo="$T/state/for-owner-guard.log"
+  mkfifo "$fifo"
+  "$py" -I -B - "$AO_TEST_SHELL" "$SCRIPTS/for-owner-guard" "$T/session" "$T/ext/out.pdf" "$fifo" <<'PY'
+import errno
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+
+shell, guard_script, session, outside, fifo = sys.argv[1:6]
+cases = [
+    ("stop", json.dumps({"last_assistant_message": "See [out](%s)" % outside, "cwd": session}),
+     lambda d: d.get("decision") == "block"),
+    ("pretool", json.dumps({"tool_name": "SendUserFile", "cwd": session, "tool_input": {"files": [outside]}}),
+     lambda d: d.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"),
+]
+for mode, payload, check in cases:
+    proc = subprocess.Popen(
+        [shell, guard_script, mode],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(payload.encode("utf-8"), timeout=3)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.communicate()
+        raise AssertionError("for-owner-guard %s blocked on FIFO log" % mode)
+    assert proc.returncode == 0, "%s exited %d (stderr=%r)" % (mode, proc.returncode, err)
+    parsed = json.loads(out.decode("utf-8"))
+    assert check(parsed), "%s unexpected output: %r" % (mode, parsed)
+    # Confirm no leftover processes remain in the child's process group.
+    try:
+        os.killpg(proc.pid, 0)
+        raise AssertionError("leftover process in guard %s process group" % mode)
+    except ProcessLookupError:
+        pass
+
+assert stat.S_ISFIFO(os.lstat(fifo).st_mode), "FIFO log path was altered"
+
+# Even if a FIFO is raced past lstat into os.open, O_NONBLOCK prevents blocking.
+flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+try:
+    fd = os.open(fifo, flags, 0o600)
+except OSError as exc:
+    assert exc.errno == errno.ENXIO, "unexpected errno opening readerless FIFO: %r" % (exc,)
+else:
+    os.close(fd)
+    raise AssertionError("O_WRONLY|O_NONBLOCK unexpectedly opened readerless FIFO")
+PY
+  rc=$?
+  assert_rc 0
+
+  # Symlink and directory log targets are refused without following or failing hook output.
+  rm -f "$fifo"
+  ln -s "$T/ext/should-not-create.log" "$fifo"
+  printf '{"last_assistant_message":"[out](%s)","cwd":"%s"}' "$T/ext/out.pdf" "$T/session" \
+    | "$AO_TEST_SHELL" "$SCRIPTS/for-owner-guard" stop >"$T/out" 2>"$T/err"
+  assert_eq "$?" 0
+  assert_has "$T/out" '"decision": "block"'
+  assert_no_file "$T/ext/should-not-create.log"
+
+  rm -f "$fifo"
+  mkdir -p "$fifo"
+  printf '{"last_assistant_message":"[out](%s)","cwd":"%s"}' "$T/ext/out.pdf" "$T/session" \
+    | "$AO_TEST_SHELL" "$SCRIPTS/for-owner-guard" stop >"$T/out" 2>"$T/err"
+  assert_eq "$?" 0
+  assert_has "$T/out" '"decision": "block"'
 }
 
 test_clock_stamp_formats_and_actual_timezone_read() {
@@ -630,10 +751,53 @@ test_session_helper_entrypoints_executable_and_darwin_chooser_safe() {
   for name in for-owner for-owner-guard clock-stamp.sh journal-add; do
     f="$SCRIPTS/$name"
     [ -x "$f" ] || _fail "not executable: ops/$name"
-    sed -n '/Darwin)/,/Linux)/p' "$f" | grep -v '^[[:space:]]*#' \
-      | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/darwin-pyrefs"
-    assert_eq "$(wc -l <"$T/darwin-pyrefs" | tr -d ' ')" 0 "Darwin branch in ops/$name never invokes bare /usr/bin/python3"
+    assert_has "$f" "ao_python"
+    assert_lacks "$f" "sh_python"
+    grep -v '^[[:space:]]*#' "$f" | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/facade-pyrefs"
+    assert_eq "$(wc -l <"$T/facade-pyrefs" | tr -d ' ')" 0 "ops/$name must delegate Python choice to ao_python"
   done
+
+  # Shared ao_python in core.sh never references bare /usr/bin/python3 in Darwin.
+  sed -n '/^ao_python()/,/^}/p' "$SCRIPTS/lib/core.sh" | grep -v '^[[:space:]]*#' \
+    | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/core-pyrefs"
+  assert_eq "$(wc -l <"$T/core-pyrefs" | tr -d ' ')" 1 "ao_python has one non-comment bare /usr/bin/python3 line"
+  assert_has "$T/core-pyrefs" '[ ! -x /usr/bin/python3 ] || AO_PYTHON=/usr/bin/python3'
+  sed -n '/^ao_python()/,/^}/p' "$SCRIPTS/lib/core.sh" | sed -n '/Darwin)/,/Linux)/p' \
+    | grep -v '^[[:space:]]*#' | grep -E '(^|[[:space:]=])/usr/bin/python3' >"$T/darwin-pyrefs"
+  assert_eq "$(wc -l <"$T/darwin-pyrefs" | tr -d ' ')" 0 "Darwin branch in ao_python never references bare /usr/bin/python3"
+
+  # Runtime check when ao_python finds no safe Python: preserve fail-closed vs fail-open.
+  mkdir -p "$T/session" "$T/ext"
+  printf 'hello\n' >"$T/ext/doc.txt"
+  printf '# Journal\n' >"$T/session/JOURNAL.md"
+  profile_set x_session_root "$T/session"
+  profile_set x_journal_path "$T/session/JOURNAL.md"
+  printf '#!/bin/sh\nprintf "Darwin\\n"\n' >"$T/bin/uname"
+  printf '#!/bin/sh\nexit 1\n' >"$T/bin/xcode-select"
+  chmod +x "$T/bin/uname" "$T/bin/xcode-select"
+
+  run for-owner "$T/ext/doc.txt"
+  assert_rc 1
+  assert_has "$T/err" "python3 unavailable"
+
+  run journal-add "No python"
+  assert_rc 1
+  assert_has "$T/err" "python3 unavailable"
+
+  printf '{"tool_name":"SendUserFile","cwd":"%s","tool_input":{"files":["%s"]}}' "$T/session" "$T/ext/doc.txt" \
+    | "$AO_TEST_SHELL" "$SCRIPTS/for-owner-guard" pretool >"$T/out" 2>"$T/err"
+  assert_eq "$?" 0 "for-owner-guard fails open when python unavailable"
+  assert_eq "$(cat "$T/out")" "" "for-owner-guard emits nothing when python unavailable"
+
+  run clock-stamp.sh
+  assert_rc 0
+  assert_has "$T/out" "UTC ("
+  run clock-stamp.sh --codex
+  assert_rc 0
+  assert_eq "$(cat "$T/out")" "" "clock-stamp --codex fails open silently without python"
+  run clock-stamp.sh --agy
+  assert_rc 0
+  assert_eq "$(cat "$T/out")" "" "clock-stamp --agy fails open silently without python"
 }
 
 ao_test_main "$0"

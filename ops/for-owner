@@ -8,13 +8,15 @@
 # atomic temp file and no-clobber link, preserving the original untouched.
 # A file already inside the session root is preserved in place and not copied.
 # Prints:
-#   link: [name](relative/path)    usable local Markdown link
+#   link: [name](/canonical/path)  usable local Markdown link (escaped absolute path)
 #   send: /canonical/path          absolute path (for Claude SendUserFile)
 #
 # Refuses symlinks (source, destination, root, or delivery-path components),
 # non-regular files, foreign paths outside the session root, secrets-looking
-# file names, and conflicting filename collisions (an identical existing regular
-# copy is reused without overwriting). Local-only: no network, upload, or send.
+# file names (inherited filename heuristic only, not content inspection or
+# authorization), and conflicting filename collisions (an identical existing
+# regular copy is reused without overwriting). Local-only: no network, upload,
+# or send.
 #
 # Profile keys (parsed via ops/lib/core.sh from AO_PROFILE):
 #   x_session_root  explicit session root directory (required unless --root)
@@ -29,27 +31,6 @@
 set -u
 AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$AO_SCRIPTS/lib/core.sh"
-
-# Choose the system Python without invoking macOS's /usr/bin/python3 shim.
-sh_python() {
-  SH_PYTHON=
-  _u=$(command -v uname 2>/dev/null) || _u=
-  if [ -z "$_u" ]; then
-    if [ -x /usr/bin/uname ]; then _u=/usr/bin/uname
-    elif [ -x /bin/uname ]; then _u=/bin/uname
-    else return 0; fi
-  fi
-  _os=$("$_u" -s 2>/dev/null) || return 0
-  case $_os in
-    Darwin)
-      _dev=$(xcode-select -p 2>/dev/null) || return 0
-      case $_dev in /*) [ ! -x "$_dev/usr/bin/python3" ] || SH_PYTHON=$_dev/usr/bin/python3 ;; esac
-      ;;
-    Linux)
-      [ ! -x /usr/bin/python3 ] || SH_PYTHON=/usr/bin/python3
-      ;;
-  esac
-}
 
 main() {
   case ${1-} in
@@ -74,9 +55,9 @@ main() {
   fi
   export AO_SH_SESSION_ROOT AO_SH_DELIVERY_DIR AO_SH_TZ
 
-  sh_python
-  [ -n "$SH_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable"
-  "$SH_PYTHON" -I -B "$AO_SCRIPTS/lib/session-helpers.py" stage "$@" </dev/null &
+  ao_python
+  [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable"
+  "$AO_PYTHON" -I -B "$AO_SCRIPTS/lib/session-helpers.py" stage "$@" </dev/null &
   AO_CHILD=$!
   wait "$AO_CHILD"
   _rc=$?

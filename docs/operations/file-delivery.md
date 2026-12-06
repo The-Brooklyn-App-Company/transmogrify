@@ -9,8 +9,8 @@ network calls, uploads, or correspondence sends:
 - `ops/clock-stamp.sh` — print the observed actual system clock in configured local time and UTC.
 - `ops/journal-add` — append a system-timestamped entry to an existing configured journal file.
 
-All four share [ops/lib/session-helpers.py](../../ops/lib/session-helpers.py)
-and read optional settings through the existing profile parser in
+All four share [ops/lib/session-helpers.py](../../ops/lib/session-helpers.py),
+the shared `ao_python` chooser, and the existing profile parser in
 [ops/lib/core.sh](../../ops/lib/core.sh). Nothing activates hooks, client
 settings, grants, schedules, or background services; adopting any helper is an
 explicit local choice.
@@ -42,17 +42,23 @@ ops/for-owner --root ~/workspace/example-session --delivery-dir staged ~/exports
 - Preserves every original file untouched; copies external regular files into
   `<delivery_dir>/<YYYY-MM-DD>/<basename>` (directory mode `0700`, file mode
   `0600`) through a private temporary file, `fsync`, and a no-clobber link so
-  an interrupted run leaves no partial destination file.
-- Leaves a regular file already strictly inside `x_session_root` in place and
-  prints its relative Markdown link (`link:`) and canonical path (`send:`,
-  matching Claude Code's documented `SendUserFile` file argument).
+  an interrupted run (`HUP`, `INT`, or `TERM`) cleans up its temporary file and
+  leaves no partial destination file.
+- Leaves a regular file already strictly inside `x_session_root` in place. For
+  both staged and in-place files, prints an escaped absolute local Markdown
+  link (`link: [name](/canonical/path)`) and canonical path (`send:`, matching
+  Claude Code's documented `SendUserFile` file argument).
 - Reuses an existing regular destination only when bytes are identical.
 - Refuses conflicting filename collisions (preserving both the existing staged
   file and the source), symlinks (source, destination, session root, or
   delivery-path components), non-regular files (directories, FIFOs, devices),
   foreign paths outside `x_session_root`, and secrets-looking filenames
   (`.env`, `*.pem`, `*.key`, `id_ed25519*`, `*secret*`, `*password*`,
-  `*credential*`, `*keychain*`).
+  `*credential*`, `*keychain*`). That filename glob list is a limited inherited
+  heuristic only — not content inspection, permission evidence, or
+  authorization; it can refuse ordinary names such as
+  `secret-sharing-paper.pdf` or `password-reset-design.md`, and passing it does
+  not prove a file's contents are safe to share.
 
 ## File-root guard (`ops/for-owner-guard`)
 
@@ -82,9 +88,11 @@ Safety and authority boundaries:
   or permission classifier.
 - **Fail-open on errors or unknown payloads.** Malformed JSON, unknown modes,
   missing roots, or oversized payloads emit nothing and exit `0`. When
-  `state_dir` is set in the profile, only a UTC timestamp, mode, and reason
-  class are appended to `<state_dir>/for-owner-guard.log` — never paths or
-  message text.
+  `state_dir` is set in the profile, optional logging appends only a UTC
+  timestamp, mode, and reason class to `<state_dir>/for-owner-guard.log` —
+  never paths or message text. Logging refuses symlinks and non-regular
+  targets (including FIFOs) with non-blocking open and descriptor checks so
+  log errors never delay or block the hook result.
 
 ### Client coverage and gaps
 

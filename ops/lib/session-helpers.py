@@ -26,6 +26,7 @@ MAX_HEADING_BYTES = 240
 MAX_BODY_BYTES = 65536
 COPY_CHUNK_BYTES = 65536
 
+# Inherited filename-only heuristic; not content inspection or authorization.
 SECRET_GLOBS = (
     ".env", ".env.*", "*.env", "*.pem", "*.key", "*.p12", "*.pfx",
     "*.keychain", "*.keychain-db", "id_rsa*", "id_ed25519*", "id_ecdsa*",
@@ -161,10 +162,11 @@ def secret_like(name):
     return any(fnmatch.fnmatchcase(low, g) for g in SECRET_GLOBS)
 
 
-def md_link(rel):
-    posix_rel = rel.replace(os.sep, "/")
-    name = posix_rel.rsplit("/", 1)[-1]
-    return "[%s](%s)" % (name.replace("]", "\\]"), urllib.parse.quote(posix_rel, safe="/-_.~"))
+def md_link(path):
+    posix_path = path.replace(os.sep, "/")
+    name = posix_path.rsplit("/", 1)[-1]
+    label = name.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+    return "[%s](%s)" % (label, urllib.parse.quote(posix_path, safe="/-_.~"))
 
 
 def _ensure_private_dir_tree(root_real, target_dir):
@@ -299,8 +301,10 @@ def stage_file(src_abs, root_real, day_dir, read_fn=None):
 def _install_signal_handlers():
     def _handle(signum, _frame):
         raise SystemExit(128 + signum)
-    signal.signal(signal.SIGINT, _handle)
-    signal.signal(signal.SIGTERM, _handle)
+    for sig_name in ("SIGHUP", "SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, _handle)
 
 
 def cmd_stage(argv):
@@ -438,8 +442,7 @@ def cmd_stage(argv):
                 print("for-owner: refused (%s): %s" % (exc, arg), file=sys.stderr)
                 rc = 1
                 continue
-        rel = os.path.relpath(dest, root_real)
-        print("link: %s%s" % (md_link(rel), note))
+        print("link: %s%s" % (md_link(dest), note))
         print("send: %s" % dest)
     return rc
 
@@ -453,21 +456,29 @@ def _guard_log(mode, cls):
         if not os.path.isabs(expanded):
             return
         try:
-            if stat.S_ISLNK(os.lstat(expanded).st_mode):
+            st_dir = os.lstat(expanded)
+            if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
                 return
         except FileNotFoundError:
-            pass
-        os.makedirs(expanded, mode=0o700, exist_ok=True)
+            os.makedirs(expanded, mode=0o700, exist_ok=True)
         log_path = os.path.join(expanded, "for-owner-guard.log")
         try:
-            if stat.S_ISLNK(os.lstat(log_path).st_mode):
+            st_log = os.lstat(log_path)
+            if stat.S_ISLNK(st_log.st_mode) or not stat.S_ISREG(st_log.st_mode):
                 return
         except FileNotFoundError:
             pass
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
         fd = os.open(log_path, flags, 0o600)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or fst.st_uid != os.geteuid():
                 return
             stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             os.write(fd, ("%s %s %s\n" % (stamp, mode, cls)).encode("utf-8"))

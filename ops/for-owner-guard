@@ -29,26 +29,6 @@ sh_usage() {
   sed -n '2,/^[^#]/{/^#/!d;s/^# \{0,1\}//;p;}' "$0"
 }
 
-sh_python() {
-  SH_PYTHON=
-  _u=$(command -v uname 2>/dev/null) || _u=
-  if [ -z "$_u" ]; then
-    if [ -x /usr/bin/uname ]; then _u=/usr/bin/uname
-    elif [ -x /bin/uname ]; then _u=/bin/uname
-    else return 0; fi
-  fi
-  _os=$("$_u" -s 2>/dev/null) || return 0
-  case $_os in
-    Darwin)
-      _dev=$(xcode-select -p 2>/dev/null) || return 0
-      case $_dev in /*) [ ! -x "$_dev/usr/bin/python3" ] || SH_PYTHON=$_dev/usr/bin/python3 ;; esac
-      ;;
-    Linux)
-      [ ! -x /usr/bin/python3 ] || SH_PYTHON=/usr/bin/python3
-      ;;
-  esac
-}
-
 main() {
   case ${1-} in
     -h | --help)
@@ -58,9 +38,12 @@ main() {
 
   AO_SH_SESSION_ROOT=''
   AO_SH_STATE_DIR=''
+  _py=''
   _cfg=$(
     (
       . "$AO_SCRIPTS/lib/core.sh"
+      ao_python
+      printf 'py=%s\n' "$AO_PYTHON"
       _pf=$(ao_profile_path)
       [ -r "$_pf" ] || exit 0
       ao_profile_parse "$_pf" 2>/dev/null || exit 0
@@ -68,16 +51,16 @@ main() {
       _sd=$(ao_cfg state_dir '')
       printf 'sr=%s\nsd=%s\n' "$_sr" "$_sd"
     ) </dev/null 2>/dev/null
-  ) || _cfg=''
+  ) || true
   if [ -n "$_cfg" ]; then
-    AO_SH_SESSION_ROOT=$(printf '%s\n' "$_cfg" | sed -n '1s/^sr=//p')
-    AO_SH_STATE_DIR=$(printf '%s\n' "$_cfg" | sed -n '2s/^sd=//p')
+    _py=$(printf '%s\n' "$_cfg" | sed -n '1s/^py=//p')
+    AO_SH_SESSION_ROOT=$(printf '%s\n' "$_cfg" | sed -n '2s/^sr=//p')
+    AO_SH_STATE_DIR=$(printf '%s\n' "$_cfg" | sed -n '3s/^sd=//p')
   fi
   export AO_SH_SESSION_ROOT AO_SH_STATE_DIR
 
-  sh_python
-  [ -n "$SH_PYTHON" ] || exit 0
-  "$SH_PYTHON" -I -B "$AO_SCRIPTS/lib/session-helpers.py" guard "$@" 2>/dev/null || true
+  [ -n "$_py" ] || exit 0
+  "$_py" -I -B "$AO_SCRIPTS/lib/session-helpers.py" guard "$@" 2>/dev/null || true
   exit 0
 }
 

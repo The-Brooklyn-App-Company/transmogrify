@@ -216,6 +216,28 @@ _ao_key_known() {
   return 1
 }
 
+# Never invoke macOS's /usr/bin/python3 shim: without selected developer tools
+# it can open an installer. xcode-select -p only reads the selected path.
+ao_python() {
+  AO_PYTHON=
+  _uname=$(command -v uname 2>/dev/null) || _uname=
+  if [ -z "$_uname" ]; then
+    if [ -x /usr/bin/uname ]; then _uname=/usr/bin/uname
+    elif [ -x /bin/uname ]; then _uname=/bin/uname
+    else return 0; fi
+  fi
+  _os=$("$_uname" -s 2>/dev/null) || return 0
+  case $_os in
+    Darwin)
+      _dev=$(xcode-select -p 2>/dev/null) || return 0
+      case $_dev in /*) [ ! -x "$_dev/usr/bin/python3" ] || AO_PYTHON=$_dev/usr/bin/python3 ;; esac
+      ;;
+    Linux)
+      [ ! -x /usr/bin/python3 ] || AO_PYTHON=/usr/bin/python3
+      ;;
+  esac
+}
+
 # ao_profile_path  Print the profile path in effect.
 ao_profile_path() {
   printf '%s\n' "${AO_PROFILE:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-operations/profile}"

@@ -292,6 +292,24 @@ def cancel_unclaimed(root, route, ring, *, now=None):
         return None
     target = D.native_target('claude', route['address'])
     lane, generation = route['key'], route['generation']
+    # Skip-only prefilter: ordinary warm/non-G1 or uncertain outcomes must not wait
+    # on the bridge lane. This bounded snapshot never admits cancellation; every
+    # condition below is checked again from current state inside bridge -> ledger.
+    preview = D.bounded_events(root)
+    preview_states, _ = D.ring_settlement(preview)
+    candidates = [h for h in _rows(preview, 'ring-attempt', ring=ring, target=target)
+                  if h[1]['lane'] == lane]
+    if len(candidates) != 1:
+        return None
+    i, _, data = candidates[0]
+    state = preview_states[i]
+    if (data.get('provider') != 'claude' or data.get('generation') != generation
+            or state['state'] != 'outstanding' or state['outcome_index'] is None):
+        return None
+    report = json.loads(preview[state['outcome_index']]['detail'])
+    if not (report.get('path') == 'claude-bridge' and report.get('reason') in PREWRITE_REASONS
+            and report.get('submission') == 'submitted'):
+        return None
     with mail.lane_lock(root, BRIDGE), check.ledger_lock(root):
         current = resolve(read_lanes(config.lanes(root)), lane)
         if (current['provider'], current['generation'], current['address']) != ('claude', generation, route['address']):

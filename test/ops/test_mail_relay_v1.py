@@ -502,5 +502,56 @@ class Relay(unittest.TestCase):
                 M.send(self.root, 'fresh', '' if not kwargs else 'test', 'topic', 'work', **kwargs)
             self.assertFalse((self.root/'inbox/fresh').exists())
 
+
+    def test_cancel_compact_restart_preserves_ring_two_and_pending_work(self):
+        note = self.mail(); self.dispatch(); [old] = self.commissions()
+        lane = self.dispatch(D.QUEUE_LEASE+1)
+        self.assertEqual(lane['relay_cancelled'], {'ring': 1, 'custody': 'not-sent'})
+        self.assertEqual([a['ring'] for a in lane['attempts']], [2])
+        # Only the bridge reads its own fictional commission notes; target work stays unread.
+        self.bridge_fetch()
+        self.assertEqual(self.bridge_unread(), [])
+        self.compact()
+        self.refused('commission-unknown', old)
+        self.assertIsNone(R.publish_reserved(self.root, 'alpha'))
+        self.assertEqual(self.bridge_unread(), [])
+        # Restart view: reconstruct every decision from canonical files/retained ledger.
+        rows = L.read_lanes(self.root/'operators/LANES.tsv')
+        history = D.ring_history(D.bounded_events(self.root), L.resolve(rows, 'alpha'), lanes=rows)
+        self.assertEqual([r['ring'] for r in history['reserved']], [2])
+        self.assertEqual(history['next_ring'], 3)
+        again = self.dispatch(D.QUEUE_LEASE+2)
+        self.assertEqual(again['attempts'], [])
+        self.assertNotIn('relay_cancelled', again)
+        self.assertIsNotNone(M.find(self.root/'inbox/alpha', note['id']))
+        self.assertEqual(self.bridge_unread(), [])
+        self.assertEqual(self.adapter.sends, [])
+
+    def test_expired_warm_ring_skips_bridge_lock_before_alarm(self):
+        class Warm:
+            max_ring_bytes = 24*1024
+            def status(self, address): return 'unknown'
+            def ring(self, *args):
+                return {'outcome':'returned-zero', 'path':'claude-socket', 'reason':'requested',
+                        'submission':'submitted', 'fallback_count':0}
+        self.mail()
+        factory = lambda *args: Warm()
+        D.dispatch_lane(self.root, 'alpha', factory, self.now)
+        real_lock = M.lane_lock
+        bridge_sections = []
+        @contextlib.contextmanager
+        def checked_lock(root, lane, **kwargs):
+            if lane == 'bridge-claude':
+                bridge_sections.append(lane)
+                raise AssertionError('non-G1 recovery must not acquire bridge lane')
+            with real_lock(root, lane, **kwargs) as value: yield value
+        with patch.object(M, 'lane_lock', side_effect=checked_lock), patch.object(D, 'consumption_alarm', return_value='fixture-alarm'):
+            result = D.dispatch_lane(self.root, 'alpha', factory, self.now+dt.timedelta(seconds=D.QUEUE_LEASE+1))
+        self.assertEqual(result['attempts'], [])
+        self.assertEqual(result['reason'], 'lane-not-consuming-input')
+        self.assertNotIn('relay_cancelled', result)
+        self.assertEqual(bridge_sections, [])
+        self.assertEqual(self.commissions(), [])
+
 if __name__ == '__main__':
     unittest.main()

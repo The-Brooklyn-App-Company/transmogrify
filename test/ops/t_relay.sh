@@ -197,6 +197,8 @@ test_canonical_id_collision_never_overwrites_or_renames() {
     assert_count "$T/home/inbox/sent/alpha" 1
     set -- "$T/home/inbox/alpha/.claimed"/c.*/"$CN_NAME"
     cmp -s "$T/orig/$CN_NAME" "$1" || _fail "claimed input changed or missing"
+    # Visible each run: the log names where the retained input is.
+    assert_has "$T/state/relay.log" "left claimed at $1 for a person to resolve"
     assert_no_file "$T/home/inbox/alpha/.relay-pending"
   done
   assert_has "$FAKE_LOG" "-alpha-b.md"
@@ -218,6 +220,25 @@ test_canonical_lookalike_without_envelope_is_archived_flat() {
   assert_rc 0
   assert_no_file "$T/home/inbox/sent/alpha"
   assert_has "$(ls "$T/home/inbox/sent"/*-alpha-"$n")" "no envelope here"
+  # Note-ID must be the name's whole <stamp>-<hex>: the hex alone is not
+  # canonical, so such a note is archived flat too.
+  h=fedcba9876543210fedcba9876543210
+  n=20261117T120000Z-$h--queue.md
+  note alpha "$n" "$(printf '# T\n\nFrom: x\nWritten: 2026-11-17T12:00:00Z\nNote-ID: %s\n\nhex only' "$h")"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_no_file "$T/home/inbox/sent/alpha"
+  assert_has "$(ls "$T/home/inbox/sent"/*-alpha-"$n")" "hex only"
+}
+
+test_canonical_note_id_is_the_full_name_id_end_to_end() {
+  cnote alpha "full id body"
+  id=${CN_NAME%--queue.md}
+  assert_eq "$(sed -n 5p "$CN")" "Note-ID: $id" "producer Note-ID"
+  FAKE_MODE=sent run relay.sh --key alpha
+  assert_rc 0
+  assert_eq "$(sed -n 5p "$T/home/inbox/sent/alpha/$CN_NAME")" "Note-ID: $id" "archived Note-ID"
+  cmp -s "$T/orig/$CN_NAME" "$T/home/inbox/sent/alpha/$CN_NAME" || _fail "archived bytes differ"
 }
 
 test_canonical_notes_wait_while_held_or_passive() {

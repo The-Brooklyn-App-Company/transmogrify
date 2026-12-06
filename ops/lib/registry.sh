@@ -344,14 +344,14 @@ ao_note_meta_ok() {
 }
 
 # ao_inbox_put_canonical KEY TOPIC SOURCE  Publish stdin as a canonical note
-# in KEY's inbox, named <UTC stamp>-<id>--queue.md (stamp YYYYMMDDTHHMMSSZ,
-# id 32 lowercase hex from ao_hex). The file is this envelope, then the
-# body's exact bytes:
+# in KEY's inbox, named <note id>--queue.md, where the note id is
+# <UTC stamp>-<hex> (stamp YYYYMMDDTHHMMSSZ, hex 32 lowercase from ao_hex).
+# The file is this envelope, then the body's exact bytes:
 #   # TOPIC
 #
 #   From: SOURCE
 #   Written: <the same clock reading as the stamp, RFC 3339 UTC>
-#   Note-ID: <id>
+#   Note-ID: <note id, the whole <UTC stamp>-<hex>, as in the name>
 #
 # SOURCE is the writer's attribution claim, never an approval. Callers check
 # TOPIC and SOURCE (ao_note_meta_ok) and KEY before reading the body. The
@@ -369,11 +369,13 @@ ao_inbox_put_canonical() {
   else
     _ao_utc=$(date -u -r "$AO_T_EPOCH" "$_ao_fmt")
   fi || ao_die "$AO_E_FAIL" "cannot format the clock"
+  # One identity, <stamp>-<hex>, names the file and fills Note-ID.
+  _ao_nid=${_ao_utc% *}-$_ao_id
   _ao_dir=$AO_INBOX/$1
-  _ao_dest=$_ao_dir/${_ao_utc% *}-$_ao_id--queue.md
+  _ao_dest=$_ao_dir/$_ao_nid--queue.md
   mkdir -p "$_ao_dir" || ao_die "$AO_E_FAIL" "cannot create $_ao_dir"
   _ao_tmp=$(mktemp "$_ao_dir/.tmp.XXXXXX") || ao_die "$AO_E_FAIL" "cannot write in $_ao_dir"
-  if ! { printf '# %s\n\nFrom: %s\nWritten: %s\nNote-ID: %s\n\n' "$2" "$3" "${_ao_utc#* }" "$_ao_id" && cat; } >"$_ao_tmp" ||
+  if ! { printf '# %s\n\nFrom: %s\nWritten: %s\nNote-ID: %s\n\n' "$2" "$3" "${_ao_utc#* }" "$_ao_nid" && cat; } >"$_ao_tmp" ||
     ! ln "$_ao_tmp" "$_ao_dest" 2>/dev/null; then
     rm -f "$_ao_tmp"
     ao_die "$AO_E_FAIL" "cannot publish a note in $_ao_dir"

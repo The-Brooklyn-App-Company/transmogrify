@@ -72,10 +72,11 @@ test_inbox_put() {
 
 # strict_mail FILE BODY  A strict reader of canonical notes, as a mail
 # adapter would read them: the name, every envelope field and the body's
-# exact bytes, or a failure.
+# exact bytes, or a failure. The note id is the name's whole
+# <stamp>-<hex>, and Note-ID must be exactly that.
 strict_mail() {
   _sn=${1##*/}
-  _sid=$(printf '%s\n' "$_sn" | sed -n 's/^\([0-9]\{8\}T[0-9]\{6\}Z\)-\([0-9a-f]\{32\}\)--queue\.md$/\2/p')
+  _sid=$(printf '%s\n' "$_sn" | sed -n 's/^\([0-9]\{8\}T[0-9]\{6\}Z-[0-9a-f]\{32\}\)--queue\.md$/\1/p')
   [ -n "$_sid" ] || { _fail "not a canonical name: $_sn"; return 1; }
   _sst=${_sn%%-*}
   awk -v id="$_sid" -v st="$_sst" '
@@ -103,8 +104,13 @@ test_inbox_put_canonical() {
   f=$(cat "$T/out")
   case $f in "$T/home/inbox/alpha/"*) ;; *) _fail "unexpected path $f" ;; esac
   strict_mail "$f" "$T/body"
-  id=$(printf '%s' "${f##*/}" | sed 's/^[^-]*-//; s/--queue\.md$//')
+  # Note-ID is the whole id from the name, stamp included, not the hex alone.
   w=$(date -u -r "$AO_NOW" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$AO_NOW" +%Y-%m-%dT%H:%M:%SZ)
+  id=${f##*/}
+  id=${id%--queue.md}
+  case $id in "$(printf '%s' "$w" | tr -d ':-')"-[0-9a-f]*) ;; *) _fail "id lacks the stamp: $id" ;; esac
+  assert_eq "${#id}" 49 "full id length"
+  assert_eq "$(sed -n 5p "$f")" "Note-ID: $id" "Note-ID is the full id"
   { printf '# Build finished: example/repo\n\nFrom: ci-watch (synthetic)\nWritten: %s\nNote-ID: %s\n\n' "$w" "$id"; cat "$T/body"; } >"$T/expect"
   cmp -s "$T/expect" "$f" || _fail "canonical note bytes differ"
   assert_count "$T/home/inbox/alpha" 1

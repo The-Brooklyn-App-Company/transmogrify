@@ -100,18 +100,23 @@ are ignored.
 dotfiles, directories and dangling links.
 
 **Canonical notes**: `printf 'body\n' | ops/inbox-put.sh KEY TOPIC --from
-SOURCE` writes `<UTC stamp>-<id>--queue.md` (stamp `YYYYMMDDTHHMMSSZ`, id 32
-lowercase hex) with a fixed envelope: `# TOPIC`, a blank line, `From:
-SOURCE`, `Written:` (the RFC 3339 UTC time of the write), `Note-ID:` (the
-id), a blank line, then the body's exact bytes. `SOURCE` is the writer's
+SOURCE` writes `<id>--queue.md`, where the note id is `<UTC stamp>-<hex>`
+(stamp `YYYYMMDDTHHMMSSZ`, hex 32 lowercase), with a fixed envelope: `#
+TOPIC`, a blank line, `From: SOURCE`, `Written:` (the RFC 3339 UTC time of
+the write), `Note-ID:` (the whole id, stamp included, exactly as in the file
+name), a blank line, then the body's exact bytes. `SOURCE` is the writer's
 attribution claim, never an approval, and publishing is not delivery. A
 blank TOPIC or SOURCE, one with a control character or a newline, or an
 unknown key writes nothing (exit 2). The relay archives a canonical note
 under its own name and bytes as `<sent_dir>/<key>/<name>` and lists it as
 `<key>/<name>` in the same `.relay-pending`; if a different file is already
 archived under that name, both are kept, nothing is overwritten or renamed,
-and the relay reports the failure. The two-argument form and notes written
-any other way are archived as before.
+and the relay logs the failure in `relay.log`, naming the claimed copy, and
+exits 1 on every run until a person resolves it. A Codex ring for canonical
+notes is `queue` unless a note's own name ends in `--steer.md`; the key never
+makes it urgent. `switch.sh verify` finds a token quoted in a canonical note
+to the Oracle in its inbox or under `<sent_dir>/<oracle key>/`. The
+two-argument form and notes written any other way are archived as before.
 
 ## Profile
 

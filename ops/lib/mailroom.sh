@@ -118,9 +118,15 @@ ao_mr_event() {
 
 # ao_mr_mode FILE KEY  Print steer when the sender's original name of any
 # note listed in FILE (archived as <stamp>-KEY-<name>) says urgent or steer
-# (any case), else queue. The archive prefix never counts.
+# (any case), else queue. The archive prefix never counts. A canonical note
+# (listed as KEY/<id>--<mode>.md) is steer only by its own mode suffix: the
+# key folder and the id never count.
 ao_mr_mode() {
   while IFS= read -r _mr_l; do
+    case $_mr_l in "$2"/*)
+      case ${_mr_l#"$2"/} in */*) ;; *--steer.md) echo steer; return 0 ;; esac
+      continue ;;
+    esac
     _mr_l=${_mr_l#*-"$2"-}
     case $_mr_l in *[Uu][Rr][Gg][Ee][Nn][Tt]* | *[Ss][Tt][Ee][Ee][Rr]*) echo steer; return 0 ;; esac
   done <"$1"

@@ -9,13 +9,14 @@
 # path written. This is the interface for hooks and adapters (a tracker
 # `poll`, a watch, a CI check) that need to tell a session something.
 #
-# With --from, the note is canonical: <inbox_dir>/KEY/<UTC stamp>-<id>--queue.md
-# (stamp YYYYMMDDTHHMMSSZ, id 32 lowercase hex), holding
+# With --from, the note is canonical: <inbox_dir>/KEY/<id>--queue.md, where
+# the note id is <UTC stamp>-<hex> (stamp YYYYMMDDTHHMMSSZ, hex 32 lowercase),
+# holding
 #   # TOPIC
 #
 #   From: SOURCE
 #   Written: <RFC 3339 UTC time of this write>
-#   Note-ID: <id>
+#   Note-ID: <id, the same <UTC stamp>-<hex> as in the file name>
 #
 # and then the note's exact bytes. SOURCE is who the writer says it is: an
 # attribution claim, never an approval. Publishing is not delivery; the relay

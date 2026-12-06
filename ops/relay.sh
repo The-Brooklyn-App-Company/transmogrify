@@ -94,8 +94,8 @@ relay_archive() {
   _n=${1##*/}
   # shellcheck disable=SC2254 # RELAY_CANONICAL is a pattern on purpose
   case $_n in $RELAY_CANONICAL)
-    _cid=${_n#*Z-}
-    if relay_canonical_envelope "$1" "${_cid%--queue.md}"; then
+    # The note id is the whole <stamp>-<hex>, as inbox-put.sh writes it.
+    if relay_canonical_envelope "$1" "${_n%--queue.md}"; then
       relay_archive_canonical "$1" "$_n"
       return 0
     fi ;;
@@ -120,13 +120,15 @@ relay_archive() {
   [ "${1%/*}" = "$claimdir" ] || rmdir "${1%/*}" 2>/dev/null
 }
 
-# A canonical note's name (inbox-put.sh --from): <UTC stamp>-<id>--queue.md.
+# A canonical note's name (inbox-put.sh --from): <id>--queue.md, the note id
+# being <UTC stamp>-<32 lowercase hex>.
 _d='[0-9]' _x='[0-9a-f]'
 _x8=$_x$_x$_x$_x$_x$_x$_x$_x
 RELAY_CANONICAL=$_d$_d$_d$_d$_d$_d$_d$_d'T'$_d$_d$_d$_d$_d$_d'Z-'$_x8$_x8$_x8$_x8'--queue.md'
 
 # relay_canonical_envelope FILE ID  True when FILE starts with the canonical
-# envelope for note ID (heading, From, Written, Note-ID, blank line). A file
+# envelope for note ID (heading, From, Written, Note-ID: ID, blank line),
+# ID being the whole <stamp>-<hex> of the file's name. A file
 # that only looks canonical by name is archived the legacy way.
 relay_canonical_envelope() {
   awk -v id="$2" '
@@ -167,7 +169,7 @@ relay_archive_canonical() {
     rm -f "$_stage"
   fi
   if [ -n "$_taken" ] && ! cmp -s "$1" "$_dest"; then
-    ao_log "$log" "to=$OP_KEY FAILED: $OP_KEY/$2 is already archived with different content; both kept, nothing overwritten; left claimed"
+    ao_log "$log" "to=$OP_KEY FAILED: $OP_KEY/$2 is already archived with different content; both kept, nothing overwritten; left claimed at $1 for a person to resolve"
     failures=$((failures + 1))
     return 0
   fi

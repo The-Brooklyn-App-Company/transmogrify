@@ -13,6 +13,7 @@
 #        install.sh [--dry-run] history [--target DIR]
 #        install.sh [--dry-run] bridge claude|codex [--home DIR] [--name NAME]
 #        install.sh [--dry-run] host [--apply]
+#        install.sh [--dry-run] mail-units --out-dir DIR [--label-prefix LABEL]
 #        install.sh [--dry-run] precommit [--denylist FILE] [--require-denylist | --no-denylist] [REPO]
 #
 # --dry-run lists every directory, file, link, worktree and timer the
@@ -84,6 +85,14 @@
 #           and expiry), the Oracle lock, and `check.sh host` (App Nap,
 #           launchd ProcessType Background or Adaptive). It never uses sudo
 #           and never opens an app.
+# mail-units Needs the profile. Renders, offline, the two generic v1 mail
+#           launchd units (LABEL.mail-dispatch runs `mail tick`,
+#           LABEL.mail-watchdog runs `mail check`, both bound to this exact
+#           profile) into DIR, owner-only (0600). LABEL defaults to
+#           org.example.agent-operations and must be reverse-DNS. Values are
+#           XML-escaped; an existing unit is refused, never replaced. It never
+#           loads launchd or changes the profile, a client or a running
+#           service; compare and load the units yourself.
 #
 # Options:
 #   --name NAME              session display name (default: Oracle, or KEY)
@@ -1047,6 +1056,70 @@ inst_history() {
   fi
 }
 
+# ---------------------------------------------------------------- mail units
+
+# inst_mail_units --out-dir DIR [--label-prefix LABEL]  Render only: never
+# load launchd, edit the profile or reconfigure a running service.
+inst_mail_units() {
+  _mu_out='' _mu_prefix=org.example.agent-operations
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --out-dir) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--out-dir needs a directory"; _mu_out=$2; shift ;;
+      --label-prefix) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--label-prefix needs a label"; _mu_prefix=$2; shift ;;
+      *) ao_die "$AO_E_USAGE" "mail-units accepts --out-dir and --label-prefix only" ;;
+    esac
+    shift
+  done
+  if [ -z "$_mu_out" ] || ! ao_is_name "$_mu_prefix"; then
+    ao_die "$AO_E_USAGE" "usage: install.sh mail-units --out-dir DIR [--label-prefix LABEL]"
+  fi
+  ao_load --no-state
+  inst_outside_kit "$(inst_abs "$_mu_out")" "unit output"
+  ao_python
+  [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable; no units rendered"
+  "$AO_PYTHON" -I -B - "$KIT" "$AO_PROFILE" "$(inst_abs "$_mu_out")" "$_mu_prefix" "${dry_run:-}" <<'PYUNIT'
+import os,re,stat,sys
+from pathlib import Path
+from xml.sax.saxutils import escape
+kit,profile,out,prefix,dry=sys.argv[1:]
+def refuse(why):
+    print('install.sh: mail-units: '+why,file=sys.stderr);raise SystemExit(2)
+if not re.fullmatch(r'[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+',prefix):refuse('label prefix must be reverse-DNS (letters, digits, hyphens, dots)')
+for value in (kit,profile,out):
+    if any(ord(c)<32 or ord(c)==127 for c in value):refuse('control characters are not allowed in unit paths')
+mail=Path(kit)/'ops/mail'
+if not os.access(mail,os.X_OK):refuse('ops/mail is not executable in this checkout')
+profile=Path(profile).absolute()
+try:st=os.lstat(profile)
+except OSError:refuse('profile not readable')
+if not stat.S_ISREG(st.st_mode):refuse('profile must be a regular file, not a link')
+if st.st_uid!=os.getuid() or st.st_mode&0o022:refuse('profile must be private: owned by you, not group/world-writable')
+out=Path(out)
+if out.is_symlink():refuse('unit destination is a link')
+if out.exists() and not out.is_dir():refuse('unit destination is not a directory')
+if not dry:out.mkdir(mode=0o700,parents=True,exist_ok=True)
+rendered=[]
+for name in ('mail-dispatch','mail-watchdog'):
+    target=out/(prefix+'.'+name+'.plist')
+    if os.path.lexists(target):refuse('unit exists; compare it before replacing: '+str(target))
+    text=(Path(kit)/'ops/units'/(name+'.plist.in')).read_text(encoding='utf-8')
+    values={'KIT_DIR':kit,'PROFILE':str(profile),'LABEL':prefix+'.'+name}
+    if set(re.findall(r'@([A-Z_]+)@',text))-set(values):refuse('unknown placeholder in '+name+' template')
+    for key,value in values.items():
+        text=text.replace('@'+key+'@',escape(value,{'"':'&quot;',"'":'&apos;'}))
+    rendered.append((target,text))
+for target,text in rendered:
+    if not dry:
+        fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'w',encoding='utf-8') as stream:stream.write(text)
+        os.chmod(target,0o600)
+    print(('would render ' if dry else 'rendered ')+str(target))
+print('Not loaded: compare the units, then load them yourself (launchctl bootstrap gui/$(id -u) FILE).')
+PYUNIT
+  _mu_rc=$?
+  [ "$_mu_rc" -eq 0 ] || exit "$_mu_rc"
+}
+
 # ---------------------------------------------------------------- main
 
 main() {
@@ -1062,6 +1135,7 @@ main() {
     sync) inst_sync "$@" ;;
     skills) inst_skills "$@" ;;
     history) inst_history "$@" ;;
+    mail-units) inst_mail_units "$@" ;;
     timers) inst_timers "$@" ;;
     host) inst_host "$@" ;;
     bridge) inst_bridge "$@" ;;

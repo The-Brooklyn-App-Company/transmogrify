@@ -15,11 +15,48 @@
 # shellcheck disable=SC1091 # lib/lease.sh is followed from the scripts and checked itself
 . "$AO_SCRIPTS/lib/lease.sh"
 
+# _ao_v1_resolve KEY NAME DIR SID PROVIDER  Populate OP_* from one strict
+# v1 LANES.tsv row, preserving the client vs. model-family split (agy/antigravity
+# never implies a review family without verified owner evidence).
+_ao_v1_resolve() {
+  OP_KEY=$1 OP_NAME=$2 OP_DIR=$3 OP_SID=$4
+  case $5 in
+    antigravity) OP_CLIENT=agy ;;
+    *) OP_CLIENT=$5 ;;
+  esac
+  OP_PROVIDER=$OP_CLIENT
+  OP_LEASE=none OP_AUDIT_LEASE=- OP_LEASE_TRANS='' OP_LEASE_HEADER='' OP_LEASE_TAG='' OP_LEASE_PREV=- OP_EPOCH=-
+  if [ "$OP_CLIENT" = agy ]; then
+    if ao_model_evidence "$OP_DIR" agy "$OP_SID"; then
+      OP_FAMILY=$(ao_client_family "$OP_DIR" agy) || OP_FAMILY=unknown
+    else
+      OP_FAMILY=unknown
+    fi
+  else
+    OP_FAMILY=$(ao_client_family "$OP_DIR" "$OP_CLIENT") || OP_FAMILY=unknown
+  fi
+  ao_audit_resolve
+}
+
 # ao_registry_each CALLBACK  Call CALLBACK once per registry row with
 # OP_KEY, OP_NAME, OP_DIR, OP_SID and OP_CLIENT set (see ao_operator_resolve).
 # The registry is read on fd 3 and the callback runs with fd 3 closed and
 # stdin from /dev/null, so nothing it runs can swallow the remaining rows.
 ao_registry_each() {
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    _ao_snapshot=$(mktemp "$AO_TMPDIR/lanes-view.XXXXXX") || ao_die "$AO_E_FAIL" "cannot create strict route snapshot"
+    if ! sh "$AO_SCRIPTS/mail" lanes compat >"$_ao_snapshot"; then
+      rm -f "$_ao_snapshot"
+      ao_die "$AO_E_USAGE" "strict LANES metadata unavailable"
+    fi
+    while IFS="$AO_TAB" read -r _ao_k _ao_nm _ao_d _ao_s _ao_p <&3 || [ -n "${_ao_k-}" ]; do
+      [ -n "${_ao_k-}" ] || continue
+      _ao_v1_resolve "$_ao_k" "${_ao_nm-}" "${_ao_d-}" "${_ao_s-}" "${_ao_p-}"
+      "$1" 3<&- </dev/null
+    done 3<"$_ao_snapshot"
+    rm -f "$_ao_snapshot"
+    return 0
+  fi
   [ -r "$AO_REGISTRY" ] || ao_die "$AO_E_USAGE" "registry not readable: $AO_REGISTRY"
   _ao_rn=0
   while IFS="$AO_TAB" read -r _ao_k _ao_nm _ao_d _ao_s _ao_c _ao_rest <&3 || [ -n "${_ao_k-}" ]; do
@@ -37,12 +74,16 @@ ao_registry_each() {
 # ao_is_bridge_key KEY  True for the reserved mailroom bridge keys
 # (EXPERIMENTAL, lib/mailroom.sh): never relayed to, watched or reviewed.
 ao_is_bridge_key() {
-  case $1 in mailroom-claude | mailroom-codex) return 0 ;; esac
+  case $1 in mailroom-claude | mailroom-codex | bridge-claude | bridge-codex | bridge-antigravity) return 0 ;; esac
   return 1
 }
 
 # ao_registry_has KEY  True when KEY has a registry row.
 ao_registry_has() {
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    sh "$AO_SCRIPTS/mail" lanes resolve -- "$1" >/dev/null 2>&1
+    return $?
+  fi
   [ -r "$AO_REGISTRY" ] || return 1
   awk -F'\t' -v k="$1" '$1 == k { found = 1; exit } END { exit !found }' "$AO_REGISTRY"
 }
@@ -55,6 +96,16 @@ ao_registry_has() {
 # EXPERIMENTAL, see ao_lease_route), and its switch-in audit state
 # (OP_AUDIT and friends, see ao_audit_resolve).
 ao_operator_resolve() {
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    _ao_compat=$(sh "$AO_SCRIPTS/mail" lanes compat) || ao_die "$AO_E_USAGE" "strict route unavailable"
+    _ao_row=$(printf '%s\n' "$_ao_compat" | awk -F'\t' -v k="$1" '$1 == k { print; exit }')
+    [ -n "$_ao_row" ] || ao_die "$AO_E_USAGE" "strict route unavailable"
+    IFS="$AO_TAB" read -r _ao_rk _ao_rnm _ao_rd _ao_rs _ao_rp <<EOF
+$_ao_row
+EOF
+    _ao_v1_resolve "$_ao_rk" "${_ao_rnm-}" "${_ao_rd-}" "${_ao_rs-}" "${_ao_rp-}"
+    return 0
+  fi
   OP_KEY=$1 OP_NAME=$2 OP_SID=$4
   OP_DIR=$(ao_expand_path "$3" /)
   OP_CLIENT=$(ao_cfg relay_default claude)
@@ -326,7 +377,15 @@ ao_quiet_until() {
 # partial note and concurrent writers never overwrite each other. Prints the
 # path written.
 ao_inbox_put() {
-  ao_is_name "$1" || ao_die "$AO_E_USAGE" "invalid inbox key '$1'"
+  ao_is_name "${1-}" || ao_die "$AO_E_USAGE" "invalid inbox key '${1-}'"
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    # Generic hooks/workers reuse the one publisher; no private routing parser.
+    _ao_topic=${2:-note}
+    ao_note_meta_ok "$_ao_topic" || _ao_topic=$(ao_slug "$_ao_topic")
+    [ -n "$_ao_topic" ] || _ao_topic=note
+    sh "$AO_SCRIPTS/mail" send --from=automation --topic="$_ao_topic" -- "$1"
+    return $?
+  fi
   _ao_slug=$(ao_slug "$2")
   _ao_dir=$AO_INBOX/$1
   mkdir -p "$_ao_dir" || ao_die "$AO_E_FAIL" "cannot create $_ao_dir"
@@ -364,7 +423,13 @@ ao_note_meta_ok() {
 # never a numbered suffix, never an overwrite. Publication is not delivery.
 # Prints the path written.
 ao_inbox_put_canonical() {
-  ao_is_name "$1" || ao_die "$AO_E_USAGE" "invalid inbox key '$1'"
+  ao_is_name "${1-}" || ao_die "$AO_E_USAGE" "invalid inbox key '${1-}'"
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    ao_note_meta_ok "${2-}" || ao_die "$AO_E_USAGE" "TOPIC must be one non-blank line without control characters; nothing written"
+    ao_note_meta_ok "${3-}" || ao_die "$AO_E_USAGE" "SOURCE must be one non-blank line without control characters; nothing written"
+    sh "$AO_SCRIPTS/mail" send --from="$3" --topic="$2" -- "$1"
+    return $?
+  fi
   _ao_id=$(ao_hex 16)
   case $_ao_id in *[!0-9a-f]* | '') _ao_id= ;; esac
   [ "${#_ao_id}" -eq 32 ] || ao_die "$AO_E_FAIL" "cannot read random bytes for a note id"

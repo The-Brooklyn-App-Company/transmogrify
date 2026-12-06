@@ -155,8 +155,25 @@ def replace_if_unchanged(tmp, path, expected):
 
 # ---- source and registry --------------------------------------------------------------------------------------------
 def registry():
-    """{key: (name, home)} from REGISTRY.tsv."""
+    """{key: (name, home)} from REGISTRY.tsv, or the strict LANES table once schema v1 is active."""
     reg = {}
+    lane_path = os.environ.get('GRANTS_LANES') or (
+        os.environ.get('AO_LANES', '') if os.environ.get('AO_MAILROOM_VERSION') == '1' else '')
+    if lane_path:
+        # Isolated mode drops the script folder from sys.path; import the sibling
+        # strict reader explicitly, never from PYTHONPATH or the working directory.
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from mail_lanes import read_lanes
+        try:
+            rows = read_lanes(lane_path)
+            reg = {k: (r['name'], r['home']) for k, r in rows.items() if r['role'] in ('operator', 'oracle')}
+        except (OSError, ValueError):
+            raise Fail('strict LANES metadata unavailable', E_USAGE)
+        if ORACLE not in reg or rows[ORACLE]['role'] != 'oracle':
+            raise Fail('configured Oracle role mismatch', E_USAGE)
+        return reg
     try:
         with open(REG, encoding="utf-8") as f:
             for line in f:

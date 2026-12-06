@@ -189,7 +189,8 @@ lease_stale doorbell_codex doorbell_rering_min
 relay_bridge bridge_dir bridge_codex_node bridge_codex_server bridge_claude_t1
 wake_link host_apps host_latency_jobs host_launchd_dirs owner_tz archive_dir
 grants_file grants_accepted grants_claude_settings grants_codex_bin
-grants_managed_requirements_ok codex_cli leak_denylist hist_cli'
+grants_managed_requirements_ok codex_cli leak_denylist hist_cli
+mailroom_version lanes_file mail_push_cmd task_cli'
 # Host defaults (install.sh host, check.sh host): desktop apps whose App Nap
 # is turned off, launchd label patterns that must not run as Background,
 # and the launchd folders scanned.
@@ -314,6 +315,7 @@ ao_cfg_path() {
 ao_load() {
   AO_PROFILE=$(ao_profile_path)
   ao_profile_parse "$AO_PROFILE"
+  [ "${AO_LEGACY_ENTRY:-}" != 1 ] || ao_mailroom_legacy_guard
   AO_HOME=$(ao_cfg oracle_home '')
   [ -n "$AO_HOME" ] || ao_die "$AO_E_USAGE" "profile key oracle_home is required ($AO_PROFILE)"
   AO_HOME=$(ao_expand_path "$AO_HOME" /)
@@ -321,6 +323,10 @@ ao_load() {
   AO_ORACLE_KEY=$(ao_cfg oracle_key oracle)
   ao_is_name "$AO_ORACLE_KEY" || ao_die "$AO_E_USAGE" "invalid oracle_key '$AO_ORACLE_KEY'"
   AO_REGISTRY=$(ao_cfg_path registry operators/REGISTRY.tsv)
+  AO_MAILROOM_VERSION=$(ao_cfg mailroom_version 0)
+  case $AO_MAILROOM_VERSION in 0|1) ;; *) ao_die "$AO_E_USAGE" "unsupported mailroom_version";; esac
+  AO_LANES=$(ao_cfg_path lanes_file operators/LANES.tsv)
+  export AO_MAILROOM_VERSION AO_LANES
   AO_QUIET=$(ao_cfg_path quiet_list operators/WATCHDOG-QUIET.tsv)
   AO_INBOX=$(ao_cfg_path inbox_dir inbox)
   AO_SENT=$(ao_cfg_path sent_dir "$AO_INBOX/sent")
@@ -686,4 +692,9 @@ ao_secret() {
       fi ;;
     *) "$(ao_expand_path "$_ao_slot")" get "$1" </dev/null 2>/dev/null ;;
   esac
+}
+
+# Versioned cutover: old entry points never send after the single new route is active.
+ao_mailroom_legacy_guard() {
+  [ "$(ao_cfg mailroom_version 0)" = 0 ] || ao_die "$AO_E_USAGE" "legacy mailroom retired; use ops/mail (schema v1)"
 }

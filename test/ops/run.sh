@@ -22,8 +22,16 @@ for shell in ${AO_TEST_SHELLS:-sh dash}; do
 done
 [ "$ran" -eq 1 ] || { echo "no test shell available" >&2; exit 2; }
 # Opt-in module checks use synthetic fixtures, never the caller's history.
-for history_test in test_history.py test_coverage.py test_query_revision.py; do
-  ( unset CONTINUITY_CONFIG; cd "$here/../../modules/history" && /usr/bin/python3 -I -B "tests/$history_test" ) || status=1
-done
+# shellcheck source=../../ops/lib/core.sh
+. "$here/../../ops/lib/core.sh"
+ao_python
+if [ -n "$AO_PYTHON" ]; then
+  for history_test in test_history.py test_coverage.py test_query_revision.py; do
+    ( unset CONTINUITY_CONFIG; cd "$here/../../modules/history" && "$AO_PYTHON" -I -B "tests/$history_test" ) || status=1
+  done
+else
+  echo "history module checks unavailable: supported Python 3 required" >&2
+  status=1
+fi
 [ "$status" -eq 0 ] && echo "ALL PASSED" || echo "FAILURES"
 exit "$status"

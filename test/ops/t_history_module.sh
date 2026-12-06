@@ -84,4 +84,52 @@ test_history_frontend_link_is_idempotent_through_a_kit_alias() {
   assert_has "$T/out" "already linked"
 }
 
+test_history_runner_uses_shared_chooser_and_fails_truthfully_without_clt() {
+  assert_has "$TESTS_DIR/run.sh" 'ops/lib/core.sh'
+  assert_has "$TESTS_DIR/run.sh" 'ao_python'
+  grep -v '^[[:space:]]*#' "$TESTS_DIR/run.sh" | grep -F '/usr/bin/python3' >"$T/run-pyrefs"
+  assert_eq "$(wc -l <"$T/run-pyrefs" | tr -d ' ')" 0 "run.sh must not reference /usr/bin/python3"
+
+  # shellcheck disable=SC2016
+  printf '#!/bin/sh\nprintf "noop:%%s\\n" "$AO_TEST_SHELL"\n' >"$T/t_noop.sh"
+  printf '#!/bin/sh\nprintf "Darwin\\n"\n' >"$T/bin/uname"
+  printf '#!/bin/sh\nexit 1\n' >"$T/bin/xcode-select"
+  printf '#!/bin/sh\n: >"%s"\nexit 99\n' "$T/stub-probed" >"$T/bin/python3"
+  chmod +x "$T/bin/uname" "$T/bin/xcode-select" "$T/bin/python3"
+
+  AO_TEST_SHELLS=$AO_TEST_SHELL "$AO_TEST_SHELL" "$TESTS_DIR/run.sh" "$T/t_noop.sh" >"$T/out" 2>"$T/err"
+  rc=$?
+  assert_rc 1
+  assert_has "$T/out" "noop:$AO_TEST_SHELL"
+  assert_has "$T/out" "FAILURES"
+  assert_lacks "$T/out" "ALL PASSED"
+  assert_has "$T/err" "history module checks unavailable: supported Python 3 required"
+  assert_no_file "$T/stub-probed"
+  assert_no_file "$HOME/.continuity"
+
+  mkdir -p "$T/clt/usr/bin"
+  printf '#!/bin/sh\nprintf "%%s\\n" "%s"\n' "$T/clt" >"$T/bin/xcode-select"
+  chmod +x "$T/bin/xcode-select"
+  AO_TEST_SHELLS=$AO_TEST_SHELL "$AO_TEST_SHELL" "$TESTS_DIR/run.sh" "$T/t_noop.sh" >"$T/out" 2>"$T/err"
+  rc=$?
+  assert_rc 1
+  assert_has "$T/out" "FAILURES"
+  assert_lacks "$T/out" "ALL PASSED"
+  assert_has "$T/err" "history module checks unavailable: supported Python 3 required"
+  assert_no_file "$T/stub-probed"
+
+  printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>"%s"\n' "$T/clt-py.log" >"$T/clt/usr/bin/python3"
+  chmod +x "$T/clt/usr/bin/python3"
+  AO_TEST_SHELLS=$AO_TEST_SHELL "$AO_TEST_SHELL" "$TESTS_DIR/run.sh" "$T/t_noop.sh" >"$T/out" 2>"$T/err"
+  rc=$?
+  assert_rc 0
+  assert_has "$T/out" "noop:$AO_TEST_SHELL"
+  assert_has "$T/out" "ALL PASSED"
+  assert_has "$T/clt-py.log" "-I -B tests/test_history.py"
+  assert_has "$T/clt-py.log" "-I -B tests/test_coverage.py"
+  assert_has "$T/clt-py.log" "-I -B tests/test_query_revision.py"
+  assert_no_file "$T/stub-probed"
+  assert_no_file "$HOME/.continuity"
+}
+
 ao_test_main "$0"

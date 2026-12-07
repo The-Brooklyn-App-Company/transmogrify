@@ -21,6 +21,11 @@ import mail_lanes as L
 NOW = dt.datetime(2020, 1, 2, 17, 0, tzinfo=dt.timezone.utc)
 
 
+def note_body(payload):
+    return ('test-owner → alpha: Synthetic fixture.\nNeeds: none\n'
+            'Stage: returned — seen: synthetic fixture\nEvidence: records/fixture.json\n' + payload)
+
+
 class MailCLI(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='file-mail-')
@@ -36,6 +41,8 @@ class MailCLI(unittest.TestCase):
         self.table.write_text('\t'.join(L.FIELDS)+'\n'+'\t'.join(('alpha', 'Alpha', '/synthetic/alpha', 'operator', 'codex', 'local_11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', 'agy-test', '7'))+'\n')
 
     def cli(self, *args, body=None, check=True, env=None):
+        if args and args[0] == 'send' and body is not None and not body.startswith('test-owner →'.encode()):
+            body = note_body(body.decode()).encode()
         proc = subprocess.run(['/bin/sh', str(SRC.parent/'mail'), *args], input=body,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         if check:
@@ -43,7 +50,13 @@ class MailCLI(unittest.TestCase):
         return proc
 
     def send(self, body='synthetic payload', steer=False):
-        return M.send(self.root, 'alpha', 'test-owner', 'topic', body, steer=steer, now=NOW)
+        if len(note_body(body).encode()) <= M.NOTE_MAX:
+            return M.send(self.root, 'alpha', 'test-owner', 'topic', note_body(body), steer=steer, now=NOW)
+        # Oversize legacy fixtures exercise fetch safety, not new-send admission.
+        token = NOW.strftime('%Y%m%dT%H%M%SZ') + '-' + M.uuid.uuid4().hex
+        name = token + ('--steer.md' if steer else '--queue.md')
+        M.check.publish_note(self.root, 'alpha', body, note_id=name)
+        return {'id':token, 'filename':name, 'lane':'alpha', 'sent_at':M.check.iso(NOW)}
 
     def fetch(self, output=None, **kw):
         return M.next_mail(self.root, 'alpha', kw.pop('generation', 7), kw.pop('provider', 'codex'),
@@ -79,7 +92,7 @@ class MailCLI(unittest.TestCase):
 
     def test_facade_send_preserves_crlf_and_bare_cr_body_bytes(self):
         # External contract through the real public facade, not the direct function.
-        body=b'first\r\nsecond\rthird\n'
+        body=note_body('first\r\nsecond\rthird\n').encode()
         note=json.loads(self.cli('send','alpha','--from','sender','--topic','topic',body=body).stdout)
         written=(self.root/'inbox/alpha'/note['filename']).read_bytes()
         self.assertTrue(written.endswith(b'\nNote-ID: '+note['id'].encode()+b'\n\n'+body),written)

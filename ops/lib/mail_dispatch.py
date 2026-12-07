@@ -537,9 +537,10 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None
         urgent = bool(urgent_ids)
         base = STEER_LEASE if urgent else QUEUE_LEASE
         requested_mode = 'steer' if urgent else 'queue'
-        # Typed capability gap: the public Antigravity file adapter is queue-only. A
-        # steer request is recorded as requested and never upgraded or rerouted.
-        queue_only = route['provider'] == 'antigravity'
+        # Typed capability gap: the public Antigravity file adapter and the Codex bridge's
+        # own CLI queue path are queue-only. A steer request is recorded as requested and
+        # never upgraded or rerouted.
+        queue_only = route['provider'] == 'antigravity' or own_codex_bridge(route)
         mode = 'queue' if queue_only else requested_mode
         capability = 'queue-only-no-steer-or-approval-turn' if queue_only else 'provider-native-contract'
         custody = ring_history(everything, route, lanes=lanes)

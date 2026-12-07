@@ -731,5 +731,26 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(self.run_dispatch(300)['lanes'][0]['reason'],'lane-not-consuming-input')
         self.assertEqual([(c[1],c[-1]) for c in self.adapter.calls],[('queue',1)])
 
+    def test_codex_bridge_queue_only_later_urgent_coalesces_without_second_queue_ring(self):
+        bridge_addr='55555555-5555-4555-8555-555555555555'
+        self.add_lane('bridge-codex','bridge','codex',bridge_addr,generation=4)
+        self.adapter.ring=lambda *a:(self.adapter.calls.append(a),{'outcome':'returned-zero','path':'codex-queue',
+            'reason':'requested','fallback_count':0,'submission':'submitted'})[1]
+        self.lane_send('bridge-codex')
+        first=self.lane_dispatch('bridge-codex',0)['attempts'][0]
+        self.assertEqual((first['mode'],first['requested_mode'],first['capability'],first['path']),
+                         ('queue','queue','queue-only-no-steer-or-approval-turn','codex-queue'))
+        urgent=M.send(self.root,'bridge-codex','sender','topic','urgent',now=NOW,steer=True)
+        os.utime(self.root/'inbox/bridge-codex'/urgent['filename'],(NOW.timestamp()+10,NOW.timestamp()+10))
+        self.assertEqual(self.lane_dispatch('bridge-codex',10)['reason'],'ring-lease-active')
+        self.assertEqual(self.lane_dispatch('bridge-codex',299)['reason'],'ring-lease-active')
+        self.assertEqual(self.lane_dispatch('bridge-codex',300)['reason'],'lane-not-consuming-input')
+        self.assertEqual([(c[1],c[-1]) for c in self.adapter.calls],[('queue',1)])
+        M.record_consumed(self.root,'bridge-codex',4,'codex',1,now=NOW+dt.timedelta(seconds=301),address=bridge_addr)
+        second=self.lane_dispatch('bridge-codex',302)['attempts'][0]
+        self.assertEqual((second['mode'],second['requested_mode'],second['capability'],second['lease_seconds'],second['ring']),
+                         ('queue','steer','queue-only-no-steer-or-approval-turn',D.STEER_LEASE,2))
+        self.assertEqual([c[1] for c in self.adapter.calls],['queue','queue'])
+
 
 if __name__=='__main__': unittest.main()

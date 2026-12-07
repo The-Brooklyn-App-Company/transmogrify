@@ -405,7 +405,7 @@ restart.
 
 ## Release gate and recorded exceptions
 
-### 2.1.0 release record (2026-12-06, candidate)
+### 2.1.0 release record (2026-12-06)
 
 Scope: the CHANGELOG 2.1.0 entries, from the reviewed composition of
 [PR #39](https://github.com/The-Brooklyn-App-Company/transmogrify/pull/39) and
@@ -415,7 +415,7 @@ supported on Claude Code and Codex only; the Node.js 20 minimum and every
 measured compatibility pin are unchanged. No client approval setting, hook or
 schedule is activated by installing or upgrading.
 
-Evidence scope: synthetic fixtures and unit tests only. They exercise the
+Evidence scope for the additions: synthetic fixtures and unit tests only. They exercise the
 source contracts, not native clients, actual model context or a fresh
 machine. Adopter scope: an adopter may enable each addition one at a time;
 none is active until installed and configured, and no adopter installation
@@ -425,9 +425,27 @@ Activation follows the existing [release checklist](CONTRIBUTING.md#release-chec
 consumer upgrades and local settings remain separate acceptance stages.
 Rollback retains the `v2.0.1` tag and its exact site pin.
 
-Pending, not yet recorded: final tag and commit, CI and maintainer checks at
-that exact commit, publication, deployed site runtime and user acceptance.
-The maintainer adds those receipts after settlement.
+Published [v2.1.0](https://github.com/The-Brooklyn-App-Company/transmogrify/releases/tag/v2.1.0)
+at `64055baaa8bb5f39e549837ed1744f2ac9394b5e`. The annotated tag peels to that
+commit, and a credential-free public fetch verified it. Normal source merges
+were [#39](https://github.com/The-Brooklyn-App-Company/transmogrify/pull/39),
+[#40](https://github.com/The-Brooklyn-App-Company/transmogrify/pull/40) and
+[#41](https://github.com/The-Brooklyn-App-Company/transmogrify/pull/41); their
+final integration tree matches the tagged artifact.
+
+Independent cross-family source and metadata reviews are clean. Full nine-job
+CI and Site checks passed at the release commit, as did the private-denylist
+check, package audit and both website build variants. The deployed landing
+page shows 2.1.0 and [`/start`](https://transmogrify.sh/start) pins that exact
+commit. Public readback verified 19 byte-identical files, the exact source
+`robots.txt` beneath [Cloudflare's managed prefix](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/),
+security headers and the 404 route. The normal maintainer skill installation is verified on
+Claude Code and Codex; previous installations are preserved.
+
+These are publication, served-artifact and filesystem-installation receipts.
+Fresh native instruction uptake, user acceptance and the native journeys
+below remain open. No client setting, hook, schedule or helper was activated
+by this release.
 
 2026-12-06 release-owner exception: 2.1.0 ships with four native requirements
 open. They remain active requirements, not permanent limits:

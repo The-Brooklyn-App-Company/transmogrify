@@ -228,6 +228,13 @@ def parse_source(path=None):
             text = f.read()
     except OSError:
         raise Fail("source: cannot read %s" % path, E_USAGE)
+    return parse_text(text)
+
+
+def parse_text(text):
+    """Parse already-bounded source text without reopening a caller-owned path."""
+    if not isinstance(text, str):
+        raise Fail("source: expected text", E_USAGE)
     src = {"sha": sha(text), "baselines": {}, "agy_preamble": None, "grants": []}
     for line in between(text, "baselines").splitlines():
         c = [x.strip() for x in line.strip().strip("|").split("|")]
@@ -327,19 +334,20 @@ def live(src):
     return [g for g in src["grants"] if not expired(g)]
 
 
-def expand(actors, reg):
+def expand(actors, reg, *, oracle=None):
+    oracle = ORACLE if oracle is None else oracle
     out = []
     for a in actors:
         if a == "operators":
-            out += [k for k in reg if k != ORACLE]
+            out += [k for k in reg if k != oracle]
         elif a == "oracle":
-            out.append(ORACLE)
+            out.append(oracle)
         else:
             out.append(a)
     return sorted(set(out))
 
 
-def validate(src, reg):
+def validate(src, reg, *, oracle=None):
     ids = [g["id"] for g in src["grants"]]
     errs = []
     if len(set(ids)) != len(ids):
@@ -402,7 +410,7 @@ def validate(src, reg):
                 errs.append(p + "codex: yes needs an Allowed list")
             if "Does NOT cover" not in kinds:
                 errs.append(p + "codex: yes needs a Does NOT cover list")
-            keys = expand(g["actors"], reg)
+            keys = expand(g["actors"], reg, oracle=oracle)
             for s in g["sections"]:
                 for b in s["bullets"]:
                     m = re.match(r"\[only: *([^\]]+)\]", b)

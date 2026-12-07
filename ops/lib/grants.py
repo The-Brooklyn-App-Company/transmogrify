@@ -77,6 +77,12 @@ AGY_CONTINUED_HEADING = "# AGENTS.md, continued (Antigravity rule-size cap)"
 AGY_FRONTMATTER = "---\ntrigger: always_on\n---\n"
 AGY_RULE_CAP = 24000
 AGY_RULE_SAFE = 23000
+CODEX_GRANTS_MAX_BYTES = 8192
+CODEX_INSTRUCTIONS_MAX_BYTES = 28672
+CODEX_CITATION_NOTE = (
+    "Citations below reference owner-approved standing grants; "
+    "verbatim owner quotes and full source evidence remain in the canonical grants file."
+)
 AGY_INCLUDE_RE = re.compile(r"@\[[^\]\n]*\]\(")
 TAG_RE = re.compile(r" \[grant:([a-z0-9][a-z0-9-]*)\]$")
 SECTION_RE = re.compile(r"^(Allowed|Limits|Does NOT cover)\b[^\n]*:$")
@@ -821,22 +827,99 @@ def codex_grants(src, reg, key):
     return [g for g in live(src) if g["codex"] and key in expand(g["actors"], reg)]
 
 
-def codex_grants_text(src, reg, key):
-    name, home = reg[key]
-    pre = src["preamble"].replace("{key}", key).replace("{name}", name).replace("{home}", home)
-    parts, used = [pre.rstrip("\n")], []
+def codex_citation(w):
+    return "%s; %s" % (w["date"], w["prov"])
+
+
+def codex_expected_clauses(src, reg, key):
+    """Structured source-to-render clause map for key's applicable live Codex grants."""
+    out = []
     for g in codex_grants(src, reg, key):
-        used.append(g["id"])
-        lines = ["### Grant `%s`: %s" % (g["id"], g["title"]), "", "The owner's words (verbatim):"]
-        lines += ['- "%s" (%s; %s)' % (w["quote"], w["date"], w["prov"]) for w in g["words"]]
-        if g["expires"] != "never":
-            lines += ["", "Expires: %s." % g["expires"]]
+        sections = []
         for s in g["sections"]:
             bl = grant_bullets(src, g, s, key)
             if bl:
-                lines += ["", s["header"]] + ["- " + b for b in bl]
+                sections.append((s["header"], list(bl)))
+        out.append({
+            "id": g["id"],
+            "title": g["title"],
+            "citations": [codex_citation(w) for w in g["words"]],
+            "expires": g["expires"],
+            "sections": sections,
+        })
+    return out
+
+
+def verify_codex_clauses(src, reg, key, text):
+    """Verify lossless source-to-render clause mapping for key's Codex grants text."""
+    expected = codex_expected_clauses(src, reg, key)
+    if expected and CODEX_CITATION_NOTE not in text:
+        raise Fail("codex %s: internal check failed (citation explanation missing)" % key)
+    lines = text.split("\n")
+    if "The owner's words (verbatim):" in lines:
+        raise Fail("codex %s: internal check failed (verbatim quote header present in citation projection)" % key)
+    rendered_ids = [m.group(1) for line in lines for m in [re.fullmatch(r"### Grant `([^`]+)`: .+", line)] if m]
+    if rendered_ids != [item["id"] for item in expected]:
+        raise Fail("codex %s: internal check failed (rendered grant list differs from source)" % key)
+    heading_idx = [i for i, line in enumerate(lines) if re.fullmatch(r"### Grant `[^`]+`: .+", line)]
+    for pos, item in enumerate(expected):
+        start = heading_idx[pos]
+        end = heading_idx[pos + 1] if pos + 1 < len(heading_idx) else len(lines)
+        chunk = lines[start:end]
+        want_chunk = [
+            "### Grant `%s`: %s" % (item["id"], item["title"]),
+            "",
+            "The owner's words (cited): " + "; ".join(item["citations"]),
+        ]
+        if item["expires"] != "never":
+            want_chunk += ["", "Expires: %s." % item["expires"]]
+        for header, bullets in item["sections"]:
+            want_chunk += ["", header] + ["- " + b for b in bullets]
+        trimmed = chunk[:]
+        while trimmed and trimmed[-1] == "":
+            trimmed.pop()
+        if trimmed != want_chunk:
+            raise Fail("codex %s: internal check failed (rendered clauses for grant %s differ from source)" % (
+                key, item["id"]))
+    return expected
+
+
+def codex_grants_text(src, reg, key):
+    name, home = reg[key]
+    pre = src["preamble"].replace("{key}", key).replace("{name}", name).replace("{home}", home)
+    expected = codex_expected_clauses(src, reg, key)
+    parts = [pre.rstrip("\n")]
+    if expected:
+        parts.append(CODEX_CITATION_NOTE + "\nSource SHA256: " + src["sha"])
+    used = []
+    for item in expected:
+        used.append(item["id"])
+        lines = [
+            "### Grant `%s`: %s" % (item["id"], item["title"]),
+            "",
+            "The owner's words (cited): " + "; ".join(item["citations"]),
+        ]
+        if item["expires"] != "never":
+            lines += ["", "Expires: %s." % item["expires"]]
+        for header, bullets in item["sections"]:
+            lines += ["", header] + ["- " + b for b in bullets]
         parts.append("\n".join(lines))
-    return "\n\n".join(parts) + "\n", used
+    text = "\n\n".join(parts) + "\n"
+    verify_codex_clauses(src, reg, key, text)
+    return text, used
+
+
+def codex_agents_block(src, reg, key):
+    body, used = codex_grants_text(src, reg, key)
+    if any(m in body for m in (AGENTS_BEGIN, AGENTS_END)):
+        raise Fail("codex %s: rendered grants text contains managed AGENTS markers" % key)
+    block = "\n".join([
+        AGENTS_BEGIN,
+        "<!-- client=codex actor=%s grants_sha256=%s source_sha256=%s -->" % (key, sha(body), src["sha"]),
+        body.rstrip("\n"),
+        AGENTS_END,
+    ])
+    return block, body, used
 
 
 def codex_policy(src, reg, key, base):
@@ -1091,98 +1174,492 @@ def resolve_verdict(rb, home, want_sha):
     return True, why + "; no managed requirements"
 
 
-def safe_target(path, root):
+def project_ancestors_info(home):
+    """(directories from nearest .git root down to home, git_root_or_None).
+
+    When no .git ancestor exists, returns ([abspath(home)], None) without crawling upward.
+    """
+    start = os.path.abspath(home)
+    cur = start
+    chain = []
+    while True:
+        chain.append(cur)
+        if os.path.lexists(os.path.join(cur, ".git")):
+            return list(reversed(chain)), cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return [start], None
+        cur = parent
+
+
+def project_ancestors(home):
+    return project_ancestors_info(home)[0]
+
+
+def safe_codex_home(root, check_ancestors=True):
+    """Ensure root itself (and any .git-bounded project ancestor) is not a symlink."""
+    r = root.rstrip(os.sep) or os.sep
+    if os.path.islink(r):
+        raise Fail("refusing: %s is a symlink" % r)
+    if check_ancestors:
+        for d in project_ancestors(r):
+            dp = d.rstrip(os.sep) or os.sep
+            if os.path.islink(dp):
+                raise Fail("refusing: %s is a symlink" % dp)
+
+
+def safe_target(path, root, check_ancestors=True):
     """The config must be a plain file inside the home's own .codex, never a link into the Codex user folder."""
-    for p in (os.path.dirname(path), path):
-        if os.path.islink(p):
-            raise Fail("refusing: %s is a symlink" % p)
+    safe_codex_home(root, check_ancestors=check_ancestors)
+    rel = os.path.relpath(path, root)
+    if rel.startswith("..") or os.path.isabs(rel):
+        raise Fail("refusing: %s is outside %s" % (path, root))
+    cur = root
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise Fail("refusing: %s is a symlink" % cur)
     real = os.path.realpath(path)
     user = os.path.realpath(CODEX_HOME)
     if real == user or real.startswith(user + os.sep) or not real.startswith(os.path.realpath(root) + os.sep):
         raise Fail("refusing: %s resolves outside the home's .codex (%s)" % (path, real))
 
 
+def safe_codex_agents_target(path, root, check_ancestors=True):
+    """AGENTS.md must be a plain file inside root, with no symlink components and never under CODEX_HOME."""
+    safe_codex_home(root, check_ancestors=check_ancestors)
+    rel = os.path.relpath(path, root)
+    if rel.startswith("..") or os.path.isabs(rel):
+        raise Fail("refusing: %s is outside %s" % (path, root))
+    cur = root
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise Fail("refusing: %s is a symlink" % cur)
+    real = os.path.realpath(path)
+    user = os.path.realpath(CODEX_HOME)
+    if real == user or real.startswith(user + os.sep):
+        raise Fail("refusing: %s resolves inside the Codex user folder (%s)" % (path, user))
+    if not real.startswith(os.path.realpath(root) + os.sep):
+        raise Fail("refusing: %s resolves outside %s (%s)" % (path, root, real))
+
+
+def _read_instruction_bytes(path):
+    """UTF-8 byte length of an instruction file, or None if absent; raises Fail if unreadable or invalid UTF-8."""
+    if not os.path.lexists(path):
+        return None
+    if os.path.isdir(path):
+        raise Fail("instruction path %s is a directory" % path)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise Fail("cannot read instruction file %s (%s)" % (path, type(e).__name__))
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail("instruction file %s is not valid UTF-8" % path)
+    return len(raw)
+
+
+def _select_agents_layer(directory, position_kind):
+    """Select the single AGENTS.override.md or AGENTS.md loaded at one directory position, or None."""
+    ov = os.path.join(directory, "AGENTS.override.md")
+    ag = os.path.join(directory, "AGENTS.md")
+    ov_bytes = _read_instruction_bytes(ov)
+    if ov_bytes is not None and ov_bytes > 0:
+        return {"position": position_kind, "kind": position_kind + "-override", "path": ov, "bytes": ov_bytes}
+    ag_bytes = _read_instruction_bytes(ag)
+    if ag_bytes is not None:
+        return {"position": position_kind, "kind": position_kind, "path": ag, "bytes": ag_bytes}
+    if ov_bytes is not None:
+        return {"position": position_kind, "kind": position_kind + "-override", "path": ov, "bytes": 0}
+    return None
+
+
+def instruction_chain_budget(home, planned_agents=None, *, codex_home=None):
+    """Measure global + .git-bounded project instruction chain UTF-8 bytes without printing policy text.
+
+    Counts actual global AGENTS selection once at the global position and each project ancestor position
+    independently (duplicate positions count even when aliased). Larger project_doc_max_bytes config does
+    not waive CODEX_INSTRUCTIONS_MAX_BYTES.
+    """
+    c_home = CODEX_HOME if codex_home is None else codex_home
+    layers = []
+    if c_home:
+        gl = _select_agents_layer(os.path.abspath(c_home), "global")
+        if gl is not None:
+            layers.append(gl)
+    ancestors, git_root = project_ancestors_info(home)
+    home_abs = ancestors[-1]
+    home_ov = os.path.join(home_abs, "AGENTS.override.md")
+    home_override = home_ov if os.path.lexists(home_ov) else None
+    for idx, d in enumerate(ancestors):
+        if idx == len(ancestors) - 1 and planned_agents is not None:
+            if home_override is not None:
+                ov_bytes = _read_instruction_bytes(home_ov)
+                if ov_bytes is not None and ov_bytes > 0:
+                    layers.append({"position": "project", "kind": "project-override", "path": home_ov, "bytes": ov_bytes})
+                    continue
+            if planned_agents != "" or os.path.lexists(os.path.join(d, "AGENTS.md")):
+                layers.append({
+                    "position": "project",
+                    "kind": "project",
+                    "path": os.path.join(d, "AGENTS.md"),
+                    "bytes": len(planned_agents.encode("utf-8")),
+                })
+        else:
+            pl = _select_agents_layer(d, "project")
+            if pl is not None:
+                layers.append(pl)
+    total_bytes = sum(x["bytes"] for x in layers)
+    return {
+        "total_bytes": total_bytes,
+        "limit_bytes": CODEX_INSTRUCTIONS_MAX_BYTES,
+        "ok": total_bytes <= CODEX_INSTRUCTIONS_MAX_BYTES,
+        "git_root": git_root,
+        "layers": layers,
+        "home_override": home_override,
+    }
+
+
+def _is_codex_agents_block(block):
+    return block is not None and "<!-- client=codex " in block
+
+
+def check_codex_home_aliases(src, reg, keys):
+    """Refuse when two Codex-active registry keys resolve to the same home directory."""
+    active = set(codex_targets(src, reg)) | set(keys)
+    by_real = {}
+    for k in sorted(active):
+        if k not in reg:
+            continue
+        real = os.path.realpath(reg[k][1])
+        by_real.setdefault(real, []).append(k)
+    for k in keys:
+        if k not in reg:
+            continue
+        real = os.path.realpath(reg[k][1])
+        peers = by_real.get(real, [])
+        if len(peers) > 1:
+            raise Fail("codex: registry keys %s share the same home (%s); refusing to alias" % (
+                ", ".join(peers), real))
+
+
 def codex_targets(src, reg):
     """Registry keys whose home gets (or must lose) a managed Codex block."""
     keys = [k for k in reg if codex_grants(src, reg, k)]
     for k, (_, home) in reg.items():
-        if k not in keys:
-            try:
-                with open(os.path.join(home, ".codex", "config.toml"), encoding="utf-8") as f:
-                    if BEGIN in f.read().split("\n"):
+        if k in keys:
+            continue
+        try:
+            with open(os.path.join(home, ".codex", "config.toml"), encoding="utf-8") as f:
+                if BEGIN in f.read().split("\n"):
+                    keys.append(k)
+                    continue
+        except OSError:
+            pass
+        agents_p = os.path.join(home, "AGENTS.md")
+        try:
+            if not os.path.islink(agents_p):
+                txt = current(agents_p)
+                if txt is not None:
+                    try:
+                        blk = split_agents(txt)[1]
+                    except Fail:
+                        blk = txt if "<!-- client=codex " in txt else None
+                    if _is_codex_agents_block(blk):
                         keys.append(k)
+        except (OSError, UnicodeDecodeError):
+            pass
+    return sorted(keys)
+
+
+def plan_codex_target(src, reg, key, out_dir=None):
+    """Validate path safety, markers, baseline, preimages and hard byte budgets before any write."""
+    if key not in reg:
+        raise Fail("codex: '%s' is not a registry key" % key, E_USAGE)
+    _, home = reg[key]
+    live_config = os.path.join(home, ".codex", "config.toml")
+    live_agents = os.path.join(home, "AGENTS.md")
+    live_override = os.path.join(home, "AGENTS.override.md")
+    root = os.path.join(out_dir, key) if out_dir else home
+    config_path = os.path.join(root, ".codex", "config.toml")
+    agents_path = os.path.join(root, "AGENTS.md")
+    override_path = os.path.join(root, "AGENTS.override.md")
+    check_anc = out_dir is None
+    safe_target(config_path, root, check_ancestors=check_anc)
+    safe_codex_agents_target(agents_path, root, check_ancestors=check_anc)
+    if os.path.isdir(config_path):
+        raise Fail("codex %s: %s is a directory" % (key, config_path))
+    if os.path.isdir(agents_path):
+        raise Fail("codex %s: %s is a directory" % (key, agents_path))
+    used_grants = codex_grants(src, reg, key)
+    if used_grants:
+        if os.path.lexists(override_path):
+            raise Fail("codex %s: unexpected project override %s shadows %s" % (key, override_path, agents_path))
+        if out_dir and os.path.lexists(live_override):
+            raise Fail("codex %s: unexpected project override %s shadows %s" % (key, live_override, live_agents))
+    base = baseline(src) if used_grants else None
+    try:
+        config_snap = current(config_path)
+        agents_snap = current(agents_path)
+        existing_config = config_snap if config_snap is not None else ((current(live_config) or "") if out_dir else "")
+        existing_agents = agents_snap if agents_snap is not None else ((current(live_agents) or "") if out_dir else "")
+    except (OSError, UnicodeDecodeError) as e:
+        raise Fail("codex %s: cannot read existing files (%s)" % (key, type(e).__name__))
+    try:
+        split_managed(existing_config)
+    except Fail as e:
+        raise Fail("codex %s: not rendered: %s (%s)" % (key, e, config_path))
+    try:
+        _, old_agents_blk, _ = split_agents(existing_agents)
+    except Fail as e:
+        raise Fail("codex %s: not rendered: %s (%s)" % (key, e, agents_path))
+    if base:
+        agents_block, grants_text, used = codex_agents_block(src, reg, key)
+        grants_bytes = len(grants_text.encode("utf-8"))
+        if grants_bytes > CODEX_GRANTS_MAX_BYTES:
+            raise Fail("codex %s: rendered grant text is %d bytes (hard cap %d bytes)" % (
+                key, grants_bytes, CODEX_GRANTS_MAX_BYTES))
+        policy = base["text"] + ("" if base["text"].endswith("\n") else "\n") + "\n" + grants_text
+        new_config = compose(existing_config, managed_block(key, policy, base, src))
+        new_agents = compose_agents(existing_agents, agents_block)
+        chain = instruction_chain_budget(home, planned_agents=new_agents)
+        if not chain["ok"]:
+            raise Fail("codex %s: instruction chain is %d bytes (hard cap %d bytes)" % (
+                key, chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
+        tag = ("codex %s: policy %s (%d bytes; baseline %s + grants %s; grants %d/%d bytes; chain %d/%d bytes)" % (
+            key, short(sha(policy)), len(policy.encode("utf-8")), short(base["sha"]), ",".join(used),
+            grants_bytes, CODEX_GRANTS_MAX_BYTES, chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
+    else:
+        policy, agents_block, grants_bytes, chain = None, None, 0, None
+        new_config = compose(existing_config, None)
+        new_agents = compose_agents(existing_agents, None) if _is_codex_agents_block(old_agents_blk) else existing_agents
+        tag = "codex %s: no grant applies; managed block removed" % key
+    config_unchanged = (config_snap == new_config) or (config_snap is None and new_config == "")
+    agents_unchanged = (agents_snap == new_agents) or (agents_snap is None and new_agents == "")
+    dest = config_path + " + " + agents_path
+    return {
+        "key": key,
+        "home": home,
+        "root": root,
+        "config_path": config_path,
+        "agents_path": agents_path,
+        "override_path": override_path,
+        "live_override": live_override,
+        "used_grants": used_grants,
+        "base": base,
+        "policy": policy,
+        "agents_block": agents_block,
+        "grants_bytes": grants_bytes,
+        "chain": chain,
+        "config_snap": config_snap,
+        "agents_snap": agents_snap,
+        "new_config": new_config,
+        "new_agents": new_agents,
+        "config_unchanged": config_unchanged,
+        "agents_unchanged": agents_unchanged,
+        "tag": tag,
+        "dest": dest,
+    }
+
+
+def execute_codex_plan(plan, src, out_dir=None, readback=True):
+    """Write a preflighted Codex target plan (.codex/config.toml and AGENTS.md) with readback and rollback."""
+    key = plan["key"]
+    home = plan["home"]
+    root = plan["root"]
+    config_path = plan["config_path"]
+    agents_path = plan["agents_path"]
+    override_path = plan["override_path"]
+    live_override = plan["live_override"]
+    policy = plan["policy"]
+    agents_block = plan["agents_block"]
+    base = plan["base"]
+    new_config = plan["new_config"]
+    new_agents = plan["new_agents"]
+    config_unchanged = plan["config_unchanged"]
+    agents_unchanged = plan["agents_unchanged"]
+    tag = plan["tag"]
+    dest = plan["dest"]
+    if config_unchanged and agents_unchanged:
+        print(tag + "; rendered, no change: " + dest)
+        return E_OK
+    check_anc = out_dir is None
+    if not config_unchanged:
+        os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    if not agents_unchanged:
+        os.makedirs(os.path.dirname(agents_path), exist_ok=True)
+    safe_target(config_path, root, check_ancestors=check_anc)
+    safe_codex_agents_target(agents_path, root, check_ancestors=check_anc)
+    if plan["used_grants"] and (os.path.lexists(override_path) or (out_dir and os.path.lexists(live_override))):
+        raise Fail("codex %s: unexpected project override appeared during the render; nothing written" % key)
+    before_config = current(config_path)
+    before_agents = current(agents_path)
+    if before_config != plan["config_snap"]:
+        raise Fail("codex %s: %s changed during the render; nothing written, run it again" % (key, config_path))
+    if before_agents != plan["agents_snap"]:
+        raise Fail("codex %s: %s changed during the render; nothing written, run it again" % (key, agents_path))
+    config_mode = (os.stat(config_path).st_mode & 0o7777) if before_config is not None else 0o644
+    agents_mode = (os.stat(agents_path).st_mode & 0o7777) if before_agents is not None else 0o644
+    bak_config = None
+    pre_agents = None
+    tmp_config = None
+    tmp_agents = None
+    wrote_config = False
+    wrote_agents = False
+    config_committed = False
+    agents_committed = False
+    why = ""
+    try:
+        if not config_unchanged:
+            if before_config is not None:
+                bak_config = "%s.bak-%s-grants" % (config_path, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
+                os.replace(write_temp(bak_config, before_config, config_mode), bak_config)
+            tmp_config = write_temp(config_path, new_config, config_mode)
+        if not agents_unchanged:
+            if before_agents is not None:
+                pre_agents = write_temp(agents_path, before_agents, agents_mode)
+            tmp_agents = write_temp(agents_path, new_agents, agents_mode)
+        if tmp_config is not None:
+            wrote_config = True
+            replace_if_unchanged(tmp_config, config_path, before_config)
+            config_committed = True
+            tmp_config = None
+            _, blk = split_managed(current(config_path) or "")
+            if policy is not None and (blk is None or block_policy(blk) != policy):
+                raise Fail("the written block does not decode to the rendered policy")
+        if policy is not None and readback and not out_dir:
+            ok, why = resolve_verdict(app_server_read(home), home, sha(policy))
+            if not ok:
+                raise Fail("written but not resolved (%s)" % why if wrote_config else "config not resolved (%s)" % why)
+        if tmp_agents is not None:
+            wrote_agents = True
+            replace_if_unchanged(tmp_agents, agents_path, before_agents)
+            agents_committed = True
+            tmp_agents = None
+        disk_agents = current(agents_path) or ""
+        _, disk_blk, _ = split_agents(disk_agents)
+        if agents_block is not None:
+            if disk_blk != agents_block:
+                raise Fail("written AGENTS.md managed block does not match projection")
+            if not out_dir and not instruction_chain_budget(home)["ok"]:
+                raise Fail("written AGENTS.md exceeds %d-byte instruction chain cap" % CODEX_INSTRUCTIONS_MAX_BYTES)
+        elif _is_codex_agents_block(disk_blk):
+            raise Fail("managed Codex AGENTS.md block was not cleanly removed")
+    except BaseException as e:  # restore any written file; report rollback state honestly without claiming atomicity
+        for t in (tmp_config, tmp_agents):
+            if t is not None:
+                try:
+                    os.unlink(t)
+                except OSError:
+                    pass
+        notes = []
+        rollback_ok = True
+        need_agents_restore = wrote_agents and (agents_committed or current(agents_path) == new_agents)
+        if not need_agents_restore and pre_agents is not None:
+            try:
+                os.unlink(pre_agents)
             except OSError:
                 pass
-    return sorted(keys)
+        if need_agents_restore:
+            a_ok, a_note = _restore_file(agents_path, before_agents, agents_mode, new_agents, pre_agents)
+            rollback_ok = rollback_ok and a_ok
+            notes.append(a_note)
+        if wrote_config:
+            try:
+                now_cfg = current(config_path)
+            except (OSError, UnicodeDecodeError) as err:
+                rollback_ok = False
+                notes.append("FAILED to roll back %s (%s; backup %s)" % (
+                    config_path, type(err).__name__, bak_config or "none: the file was new"))
+            else:
+                if now_cfg == new_config:
+                    try:
+                        c_note = rollback(config_path, bak_config, before_config, new_config)
+                    except OSError as err:
+                        rollback_ok = False
+                        c_note = "FAILED to roll back %s (%s; backup %s)" % (
+                            config_path, type(err).__name__, bak_config or "none: the file was new")
+                    if c_note.startswith("NOT "):
+                        rollback_ok = False
+                    notes.append(c_note)
+                elif config_committed:
+                    rollback_ok = False
+                    notes.append("NOT rolled back %s: changed after the write (backup %s)" % (
+                        config_path, bak_config or "none: the file was new"))
+        msg = "; ".join(notes) if notes else "nothing written"
+        if not isinstance(e, Exception):
+            print("codex %s: interrupted; %s" % (key, msg), file=sys.stderr)
+            raise
+        status = "failed" if not notes else ("rolled-back" if rollback_ok else "rollback-incomplete")
+        log("render-codex", "codex", key, status, sha(policy) if policy else "-")
+        raise Fail("codex %s: %s; %s" % (
+            key, e if isinstance(e, Fail) else "readback failed: %s" % type(e).__name__, msg))
+    if pre_agents is not None:
+        try:
+            os.unlink(pre_agents)
+        except OSError:
+            pass
+    print(tag + ("; written and resolved: " + why if why else "; written (not read back): " + dest))
+    if bak_config:
+        print("codex %s: backup %s" % (key, bak_config))
+    log("render-codex", "codex", key, "written" if why else "written-noreadback", sha(policy) if policy else "-",
+        "baseline=" + (base["sha"] if base else "-"))
+    return E_OK
+
+
+def render_codex_batch(src, reg, keys, out_dir=None, dry=False, readback=True):
+    """Preflight all Codex targets (baselines, markers, paths, overrides, aliases, budgets) before any write."""
+    for k in keys:
+        if k not in reg:
+            raise Fail("codex: '%s' is not a registry key" % k, E_USAGE)
+    check_codex_home_aliases(src, reg, keys)
+    plans = [plan_codex_target(src, reg, k, out_dir=out_dir) for k in keys]
+    warned = set()
+    for p in plans:
+        for w in (p["base"] or {}).get("warn", []):
+            if w not in warned:
+                print("codex: warning: " + w)
+                warned.add(w)
+    if dry:
+        for p in plans:
+            if p["config_unchanged"] and p["agents_unchanged"]:
+                print(p["tag"] + "; rendered, no change: " + p["dest"])
+            else:
+                print(p["tag"] + "; dry run, nothing written: " + p["dest"])
+        return E_OK
+    if any(not (p["config_unchanged"] and p["agents_unchanged"]) for p in plans):
+        writer_lock()
+    rc = E_OK
+    for p in plans:
+        try:
+            execute_codex_plan(p, src, out_dir=out_dir, readback=readback)
+        except Fail as e:
+            print(str(e), file=sys.stderr)
+            rc = max(rc, e.code)
+    return rc
 
 
 def render_codex(src, reg, key, out_dir=None, dry=False, readback=True):
     if key not in reg:
         raise Fail("codex: '%s' is not a registry key" % key, E_USAGE)
-    name, home = reg[key]
-    used_grants = codex_grants(src, reg, key)
-    base = baseline(src) if used_grants else None
-    for w in (base or {}).get("warn", []):
+    check_codex_home_aliases(src, reg, [key])
+    plan = plan_codex_target(src, reg, key, out_dir=out_dir)
+    for w in (plan["base"] or {}).get("warn", []):
         print("codex: warning: " + w)
-    live_path = os.path.join(home, ".codex", "config.toml")
-    path = os.path.join(out_dir, key, ".codex", "config.toml") if out_dir else live_path
-    root = os.path.join(out_dir, key) if out_dir else home
-    safe_target(path, root)
-    snap = current(path)
-    existing = snap if snap is not None else ((current(live_path) or "") if out_dir else "")
-    try:
-        split_managed(existing)
-    except Fail as e:
-        raise Fail("codex %s: not rendered: %s (%s)" % (key, e, path))
-    if base:
-        policy, used = codex_policy(src, reg, key, base)
-        new = compose(existing, managed_block(key, policy, base, src))
-        tag = "codex %s: policy %s (%d bytes; baseline %s + grants %s)" % (
-            key, short(sha(policy)), len(policy.encode("utf-8")), short(base["sha"]), ",".join(used))
-    else:
-        policy, new = None, compose(existing, None)
-        tag = "codex %s: no grant applies; managed block removed" % key
-    if snap == new or (snap is None and new == ""):
-        print(tag + "; rendered, no change: " + path)
-        return E_OK
     if dry:
-        print(tag + "; dry run, nothing written: " + path)
+        if plan["config_unchanged"] and plan["agents_unchanged"]:
+            print(plan["tag"] + "; rendered, no change: " + plan["dest"])
+        else:
+            print(plan["tag"] + "; dry run, nothing written: " + plan["dest"])
+        return E_OK
+    if plan["config_unchanged"] and plan["agents_unchanged"]:
+        print(plan["tag"] + "; rendered, no change: " + plan["dest"])
         return E_OK
     writer_lock()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    safe_target(path, root)
-    before = current(path)
-    if before != snap:
-        raise Fail("codex %s: %s changed during the render; nothing written, run it again" % (key, path))
-    mode = (os.stat(path).st_mode & 0o7777) if before is not None else 0o644
-    bak = None
-    if before is not None:
-        bak = "%s.bak-%s-grants" % (path, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
-        os.replace(write_temp(bak, before, mode), bak)
-    why = ""
-    try:
-        replace_if_unchanged(write_temp(path, new, mode), path, before)
-        _, blk = split_managed(current(path) or "")
-        if policy is not None and (blk is None or block_policy(blk) != policy):
-            raise Fail("the written block does not decode to the rendered policy")
-        if policy is not None and readback and not out_dir:
-            ok, why = resolve_verdict(app_server_read(home), home, sha(policy))
-            if not ok:
-                raise Fail("written but not resolved (%s)" % why)
-    except BaseException as e:  # any failure or interruption once the write may have landed restores the file
-        msg = rollback(path, bak, before, new) if current(path) == new else "nothing written"
-        if not isinstance(e, Exception):
-            print("codex %s: interrupted; %s" % (key, msg), file=sys.stderr)
-            raise
-        log("render-codex", "codex", key, "rolled-back", sha(policy) if policy else "-")
-        raise Fail("codex %s: %s; %s" % (key, e if isinstance(e, Fail) else "readback failed: %s" % type(e).__name__,
-                                          msg))
-    print(tag + ("; written and resolved: " + why if why else "; written (not read back): " + path))
-    if bak:
-        print("codex %s: backup %s" % (key, bak))
-    log("render-codex", "codex", key, "written" if why else "written-noreadback", sha(policy) if policy else "-",
-        "baseline=" + (base["sha"] if base else "-"))
-    return E_OK
+    return execute_codex_plan(plan, src, out_dir=out_dir, readback=readback)
 
 
 def rollback(path, bak, before, written):
@@ -1200,38 +1677,146 @@ def codex_state(src, reg, key, resolve=True):
     st = {"rendered": (False, ""), "resolved": (None, "not checked"), "sha": None}
     _, home = reg[key]
     path = os.path.join(home, ".codex", "config.toml")
+    agents_path = os.path.join(home, "AGENTS.md")
+    override_path = os.path.join(home, "AGENTS.override.md")
     try:
         safe_target(path, home)
+        safe_codex_agents_target(agents_path, home)
+        if os.path.isdir(path):
+            raise Fail("%s is a directory" % path)
+        if os.path.isdir(agents_path):
+            raise Fail("%s is a directory" % agents_path)
         _, blk = split_managed(current(path) or "")
-    except Fail as e:
+        agents_disk = current(agents_path)
+        _, agents_blk, _ = split_agents(agents_disk or "")
+    except (Fail, UnicodeDecodeError, OSError) as e:
         st["rendered"] = (False, "%s: %s" % (path, e))
         st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
         return st
     if not codex_grants(src, reg, key):
-        st["rendered"] = (blk is None, "no grant applies" if blk is None else
-                          "a managed block remains but no grant applies (render to remove it)")
-        st["resolved"] = (None, "nothing to resolve") if blk is None else (False, "not rendered")
+        has_codex_agents = _is_codex_agents_block(agents_blk)
+        if blk is None and not has_codex_agents:
+            st["rendered"] = (True, "no grant applies")
+            st["resolved"] = (None, "nothing to resolve")
+        else:
+            st["rendered"] = (False, "a managed block remains but no grant applies (render to remove it)")
+            st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
         return st
     try:
+        check_codex_home_aliases(src, reg, [key])
         base = baseline(src)
+        want_agents_blk, grants_text, _ = codex_agents_block(src, reg, key)
     except Fail as e:
         st["rendered"] = (False, str(e))
         st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
         return st
-    want, _ = codex_policy(src, reg, key, base)
+    grants_bytes = len(grants_text.encode("utf-8"))
+    want = base["text"] + ("" if base["text"].endswith("\n") else "\n") + "\n" + grants_text
     st["sha"] = sha(want)
-    if blk is None:
+    if grants_bytes > CODEX_GRANTS_MAX_BYTES:
+        st["rendered"] = (False, "rendered grant text is %d bytes (hard cap %d bytes)" % (
+            grants_bytes, CODEX_GRANTS_MAX_BYTES))
+    elif os.path.lexists(override_path):
+        st["rendered"] = (False, "unexpected project override %s shadows %s" % (override_path, agents_path))
+    elif blk is None:
         st["rendered"] = (False, "no managed [auto_review] block in %s" % path)
     else:
         got = block_policy(blk)
-        st["rendered"] = (True, "policy %s matches the grants file and baseline %s" % (
-            short(st["sha"]), short(base["sha"]))) if got == want else (
-            False, "disk policy %s differs from the rendering %s (grants file or baseline changed?)" % (
+        if got != want:
+            st["rendered"] = (False, "disk policy %s differs from the rendering %s (grants file or baseline changed?)" % (
                 short(sha(got)) if got else "undecodable", short(st["sha"])))
+        elif agents_disk is None or agents_blk is None:
+            st["rendered"] = (False, "no managed GRANTS block in %s" % agents_path)
+        elif agents_blk != want_agents_blk:
+            st["rendered"] = (False, "disk AGENTS.md block %s differs from rendering %s (grants file changed?)" % (
+                short(sha(agents_blk)), short(sha(want_agents_blk))))
+        else:
+            try:
+                chain = instruction_chain_budget(home)
+            except Fail as e:
+                st["rendered"] = (False, str(e))
+            else:
+                if not chain["ok"]:
+                    st["rendered"] = (False, "instruction chain is %d bytes (hard cap %d bytes)" % (
+                        chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
+                else:
+                    st["rendered"] = (
+                        True,
+                        "policy %s and AGENTS.md %s match the grants file and baseline %s "
+                        "(grants %d/%d bytes; chain %d/%d bytes)" % (
+                            short(st["sha"]), short(sha(want_agents_blk)), short(base["sha"]),
+                            grants_bytes, CODEX_GRANTS_MAX_BYTES,
+                            chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
     if resolve:
         st["resolved"] = resolve_verdict(app_server_read(home), home, st["sha"]) if st["rendered"][0] else (
             False, "not rendered")
     return st
+
+
+def cmd_check_instructions(args, src, reg):
+    """Count-only byte budget check for Codex grants text and global+project instruction chains."""
+    actor, all_flag, findings = None, False, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--actor" and i + 1 < len(args):
+            actor = args[i + 1]
+            i += 1
+        elif a == "--all":
+            all_flag = True
+        elif a == "--findings":
+            findings = True
+        else:
+            raise Fail("check-instructions: [--actor KEY | --all] [--findings]", E_USAGE)
+        i += 1
+    if actor is not None and all_flag:
+        raise Fail("check-instructions: pass either --actor KEY or --all, not both", E_USAGE)
+    if actor is not None:
+        if actor not in reg:
+            raise Fail("check-instructions: '%s' is not a registry key" % actor, E_USAGE)
+        keys = [actor]
+    else:
+        keys = sorted(reg)
+    bad, out = False, []
+    for k in keys:
+        _, home = reg[k]
+        has_grants = bool(codex_grants(src, reg, k))
+        try:
+            grants_bytes = len(codex_grants_text(src, reg, k)[0].encode("utf-8")) if has_grants else 0
+            chain = instruction_chain_budget(home)
+        except Fail as e:
+            bad = True
+            if findings:
+                out.append("- grants: codex-instructions %s: %s" % (k, e))
+            else:
+                out.append("codex-instructions %s: NO (%s)" % (k, e))
+            continue
+        grants_ok = grants_bytes <= CODEX_GRANTS_MAX_BYTES
+        chain_ok = chain["ok"]
+        override_ok = not (has_grants and bool(chain["home_override"]))
+        ok = grants_ok and chain_ok and override_ok
+        bad |= not ok
+        layer_desc = ", ".join("%s=%d" % (x["kind"], x["bytes"]) for x in chain["layers"]) or "none"
+        notes = []
+        if not grants_ok:
+            notes.append("grants text %d > %d" % (grants_bytes, CODEX_GRANTS_MAX_BYTES))
+        if not chain_ok:
+            notes.append("instruction chain %d > %d" % (chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
+        if not override_ok:
+            notes.append("project override shadows AGENTS.md")
+        if findings:
+            if not ok:
+                out.append("- grants: codex-instructions %s: %s (grants %d/%d bytes; chain %d/%d bytes; layers: %s)" % (
+                    k, "; ".join(notes), grants_bytes, CODEX_GRANTS_MAX_BYTES,
+                    chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES, layer_desc))
+        else:
+            extra = "; " + "; ".join(notes) if notes else ""
+            out.append("codex-instructions %s: %s (grants %d/%d bytes; chain %d/%d bytes; %d layers: %s%s)" % (
+                k, word(ok), grants_bytes, CODEX_GRANTS_MAX_BYTES,
+                chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES, len(chain["layers"]), layer_desc, extra))
+    if out:
+        print("\n".join(out))
+    return E_FINDINGS if bad else E_OK
 
 
 # ---- Antigravity: native always-on instruction projection (experimental/target) -------------------------------------
@@ -1300,6 +1885,12 @@ def split_agents(text):
     """(lines_before, block_or_None, lines_after) for AGENTS.md; markers count only outside fenced code blocks."""
     lines = text.split("\n")
     top = md_toplevel_lines(text)
+    stray = [i for i, line in enumerate(lines)
+             if top[i]
+             and line.rstrip("\r") not in (AGENTS_BEGIN, AGENTS_END)
+             and ("<!-- GRANTS:BEGIN" in line or "<!-- GRANTS:END" in line)]
+    if stray:
+        raise Fail("AGENTS.md contains unmanaged or ambiguous GRANTS markers")
     begins = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGENTS_BEGIN and top[i]]
     ends = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGENTS_END and top[i]]
     if len(begins) > 1 or len(ends) > 1 or bool(begins) != bool(ends):
@@ -1479,7 +2070,8 @@ def agy_targets(src, reg):
                 txt = current(agents_p)
                 if txt is not None:
                     try:
-                        has_blk = split_agents(txt)[1] is not None
+                        candidate_block = split_agents(txt)[1]
+                        has_blk = candidate_block is not None and not _is_codex_agents_block(candidate_block)
                     except Fail:
                         has_blk = True
                     if has_blk:
@@ -1581,8 +2173,9 @@ def render_agy(src, reg, key, out_dir=None, dry=False):
             key, short(proj_sha), info["prefix_bytes"], AGY_RULE_SAFE, cont_desc, ",".join(used))
     else:
         block, cont_text, proj_sha = None, None, None
-        had_managed = (split_agents(existing_agents)[1] is not None) or (cont_snap is not None)
-        new_agents = compose_agents(existing_agents, None)
+        old_block = split_agents(existing_agents)[1]
+        had_managed = (old_block is not None and not _is_codex_agents_block(old_block)) or (cont_snap is not None)
+        new_agents = existing_agents if _is_codex_agents_block(old_block) else compose_agents(existing_agents, None)
         tag = ("agy %s: no grant applies; managed projection removed" if had_managed else
                "agy %s: no grant applies") % key
     agents_unchanged = (agents_snap == new_agents) or (agents_snap is None and new_agents == "")
@@ -1752,7 +2345,7 @@ def agy_state(src, reg, key, resolve=True):
         st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
         return st
     if not agy_grants(src, reg, key):
-        clean = blk is None and cont_disk is None
+        clean = (blk is None or _is_codex_agents_block(blk)) and cont_disk is None
         if clean:
             st["rendered"] = (True, "no grant applies")
             st["resolved"] = (None, "nothing to resolve")
@@ -2056,6 +2649,8 @@ def main(argv):
                 j = rest.index("--out-dir")
                 out_dir = rest[j + 1]
                 del rest[j:j + 2]
+            if "--actor" in rest and "--all" in rest:
+                raise Fail("render-codex: pass either --actor KEY or --all, not both", E_USAGE)
             if "--actor" in rest:
                 j = rest.index("--actor")
                 keys = [rest[j + 1]]
@@ -2065,14 +2660,7 @@ def main(argv):
                 keys = codex_targets(src, reg)
             if keys is None or [a for a in rest if a not in ("--dry-run", "--no-readback")]:
                 raise Fail("render-codex: --actor KEY or --all, [--out-dir DIR] [--dry-run] [--no-readback]", E_USAGE)
-            rc = E_OK
-            for k in keys:
-                try:
-                    render_codex(src, reg, k, out_dir, "--dry-run" in rest, "--no-readback" not in rest)
-                except Fail as e:
-                    print(str(e), file=sys.stderr)
-                    rc = max(rc, e.code)
-            return rc
+            return render_codex_batch(src, reg, keys, out_dir, "--dry-run" in rest, "--no-readback" not in rest)
         if cmd == "render-agy":
             out_dir, keys, rest = None, None, list(args)
             if "--out-dir" in rest:
@@ -2105,6 +2693,8 @@ def main(argv):
             return rc
         if cmd == "check":
             return cmd_check(args, src, reg)
+        if cmd == "check-instructions":
+            return cmd_check_instructions(args, src, reg)
         if cmd == "accept":
             return cmd_accept(args, src, reg)
         raise Fail("unknown command %s (see --help)" % cmd, E_USAGE)

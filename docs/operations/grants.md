@@ -58,24 +58,65 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
   its tag; an edited untagged copy is refused for a person to reconcile.
   Every other key and entry stays byte for byte, a backup is written first,
   and `--prune` removes tagged entries no longer in the file.
-- **Codex:** `grants.sh render-codex --all` writes a managed root
-  `[auto_review]` table into each home's own `.codex/config.toml`, the
-  Oracle home's included when a `codex: yes` grant names the Oracle (never
-  the user config, whose `[projects]` tables take only `trust_level`):
-  `policy` is the bundled default reviewer policy verbatim, then the
-  preamble and the clauses of the grants that name that actor. A local
-  policy replaces the default rather than adding to it (observed in the
-  Codex 0.169.1 source, 2026-11-19), so the baseline is kept whole. The
-  baseline is `model_messages.auto_review.policy` of the `codex-auto-review`
-  row in `codex debug models --bundled`; rendering refuses unless its hash
-  is a known baseline, and refuses when the cached catalog carries a
-  different policy. An unmanaged `auto_review` setting, a symlinked
-  `.codex` or a path into the Codex user folder is refused. After writing,
-  `codex app-server` `config/read` must show the rendered policy coming
-  from that home's `.codex` layer; otherwise, or when the render is
-  interrupted, the previous file is restored. Markers, keys and tables count
-  only outside TOML strings, and the text outside the managed block must
-  survive byte for byte, line endings included.
+- **Codex:** `grants.sh render-codex --all` writes both:
+  1. a managed root `[auto_review]` table into each home's own
+     `.codex/config.toml` (the Oracle home's included when a `codex: yes`
+     grant names the Oracle; never the user config under `$CODEX_HOME`,
+     whose `[projects]` tables take only `trust_level`): `policy` is the
+     bundled default reviewer policy verbatim, followed by the preamble, a
+     concise citation note stating that verbatim owner quotes remain in the
+     canonical grants file, and the citation-only operative clauses
+     (`Allowed:`, `Limits:`, `Does NOT cover:`) of the live grants that name
+     that actor. Full owner quote bodies stay verbatim in `GRANTS.md` (and
+     remain validated verbatim in each `Claude:` entry); Codex renders
+     date + provenance citations (`The owner's words (cited): ...`) instead
+     of repeating quote bodies, while keeping every applicable clause,
+     `[only: ...]` qualifier, and `@include` / `[no-include]` exclusion
+     unchanged. A local policy replaces the default rather than adding to it
+     (observed in the Codex 0.169.1 source, 2026-11-19), so the baseline is
+     kept whole.
+  2. the same operative citation-only grant text inside the managed
+     `<!-- GRANTS:BEGIN ... -->` .. `<!-- GRANTS:END -->` block in each
+     target home's `AGENTS.md`, preserving every byte outside that block
+     (including line endings, fenced blocks, and unmanaged tail) and the
+     file mode, with no edits to `$CODEX_HOME` or user/global files.
+
+  Before any target write (including `--all` batches), `render-codex`
+  preflights every target's baseline, paths, markers, preimages, and hard
+  UTF-8 byte budgets:
+  - **Known baseline:** `model_messages.auto_review.policy` of the
+    `codex-auto-review` row in `codex debug models --bundled` must match a
+    known baseline hash, and the cached catalog must not carry a different
+    policy.
+  - **Path, marker, and shadowing safety:** unmanaged `auto_review`
+    settings, unmanaged or ambiguous `GRANTS:BEGIN`/`GRANTS:END` markers
+    outside fenced code blocks, symlinked targets or `.git`-bounded parent
+    directories, paths into `$CODEX_HOME`, unexpected `<home>/AGENTS.override.md`
+    shadowing, and registry keys aliasing the same home directory are all
+    refused before any write.
+  - **Hard byte budgets:** rendered Codex grant text must fit within
+    **8,192 UTF-8 bytes**, and the conservative global + `.git`-bounded
+    project instruction chain (`$CODEX_HOME` selection plus each project
+    layer from the nearest `.git` root down to the actor home, counting full
+    `AGENTS.md` / `AGENTS.override.md` bytes including unmanaged tails and
+    counting each position independently even when aliased) must fit within
+    **28,672 UTF-8 bytes**. A larger `project_doc_max_bytes` setting does
+    not waive this cap.
+
+  After writing `.codex/config.toml`, `codex app-server` `config/read` must
+  show the rendered policy coming from that home's `.codex` layer before
+  `AGENTS.md` is mutated; otherwise, or on failure or interruption, written
+  files are restored and any partial or rollback failure is reported
+  honestly without claiming cross-file atomicity or synchronization.
+  `--dry-run` and `--out-dir DIR` never touch live homes. Markers, keys and
+  tables count only outside TOML strings (or Markdown fenced blocks), and
+  text outside managed blocks must survive byte for byte.
+
+  Use `grants.sh check-instructions [--actor KEY | --all] [--findings]` for
+  a count-only check of rendered grant text bytes and global+project
+  instruction chain bytes across registered homes (no crawling beyond the
+  `.git`-bounded ancestor chain and registered homes; never prints policy or
+  instruction text).
 - **Antigravity (experimental/target):** `grants.sh render-agy (--actor KEY | --all)`
   projects only explicit owner-supplied `Antigravity:` grant text (plus the
   `agy-preamble` and verbatim owner words) into a canonical managed block
@@ -104,7 +145,7 @@ Antigravity projection:
 
 | State | Claude | Codex | Antigravity (experimental/target) |
 | --- | --- | --- | --- |
-| rendered | the tagged entries match the file | the home's managed block decodes to the current rendering | the home's `AGENTS.md` managed block (and `.agents/rules/AGENTS-continued.md` when needed) match the grants file |
+| rendered | the tagged entries match the file | the home's managed `.codex/config.toml` block decodes to the current rendering, the managed `AGENTS.md` block matches the same operative grant text (with no `<home>/AGENTS.override.md` shadowing), and both hard byte budgets (`<= 8,192` grant bytes; `<= 28,672` instruction-chain bytes) hold | the home's `AGENTS.md` managed block (and `.agents/rules/AGENTS-continued.md` when needed) match the grants file |
 | resolved | the settings parse | `config/read` shows that policy from the home's own `.codex`, the layer is trusted, no managed layer sets `auto_review`, and `configRequirements/read` answers with no managed requirement a person has not checked (profile key `grants_managed_requirements_ok`) | structurally native-loadable within the 23,000-byte safe / 24,000-byte native rule cap (valid UTF-8, no symlinks, no `@[...](...)` includes through `GRANTS:END`, valid `always_on` frontmatter and exact line coverage when continued); **no live Antigravity runtime readback** |
 | accepted | a fresh session passed a harmless probe, recorded with `grants.sh accept` | the same, per home | a fresh-session probe recorded with `grants.sh accept agy KEY NOTE` for that projection hash; invalidated by any source or prefix-cap change |
 
@@ -214,10 +255,11 @@ verified native exact-body path exists for them in this kit.
 - **Nightly hygiene** reports `grants.sh check --findings`.
 - **First run:** `bootstrap.sh` lists the grants check among the steps.
 
-Read commands (`validate`, `check`, the gate) and dry runs create nothing.
-The released renderers write only Claude settings and each home's
-`.codex/config.toml`; the experimental `render-agy` writes only the managed
-`GRANTS` block in each configured home's `AGENTS.md` and (when over the
-23,000-byte safe budget) `.agents/rules/AGENTS-continued.md`, only when run
-explicitly. Approval configuration changes are the owner's call; nothing in
-the kit runs a renderer on a schedule.
+Read commands (`validate`, `check`, `check-instructions`, the gate) and dry
+runs create nothing. The released renderers write only Claude settings, each
+Codex target home's `.codex/config.toml`, and the managed `GRANTS` block in
+each Codex target home's `AGENTS.md`; the experimental `render-agy` writes
+only the managed `GRANTS` block in each configured home's `AGENTS.md` and
+(when over the 23,000-byte safe budget) `.agents/rules/AGENTS-continued.md`,
+only when run explicitly. Approval configuration changes are the owner's
+call; nothing in the kit runs a renderer on a schedule.

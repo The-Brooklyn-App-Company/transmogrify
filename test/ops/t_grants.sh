@@ -6,6 +6,8 @@
 . "$(dirname -- "$0")/lib.sh"
 
 gsetup() {
+  # Bound instruction ancestry to the disposable fixture, never the caller home.
+  mkdir -p "$T/.git"
   cp "$TESTS_DIR/fixtures/GRANTS.example.md" "$T/home/operators/GRANTS.md"
   profile_set grants_codex_bin "$TESTS_DIR/fakes/fake-codex-grants"
   mkdir -p "$T/claude"
@@ -495,14 +497,15 @@ test_legacy_two_provider_fixture_unchanged_and_agy_reports_gap() {
   assert_rc 0
   assert_has "$T/out" "claude: rendered OK"
   assert_has "$T/out" "codex alpha: rendered OK"
+  cp "$T/proj/alpha/AGENTS.md" "$T/codex-agents-before"
   run grants.sh render-agy --all
   assert_rc 1
   assert_has "$T/err" "no Antigravity configuration"
-  assert_no_file "$T/proj/alpha/AGENTS.md"
+  cmp -s "$T/codex-agents-before" "$T/proj/alpha/AGENTS.md" || _fail "Codex instructions changed"
   run grants.sh render-agy --actor alpha
   assert_rc 1
   assert_has "$T/err" "no Antigravity configuration"
-  assert_no_file "$T/proj/alpha/AGENTS.md"
+  cmp -s "$T/codex-agents-before" "$T/proj/alpha/AGENTS.md" || _fail "Codex instructions changed"
   run grants.sh check --side agy
   assert_rc 1
   assert_has "$T/out" "agy: rendered NO"

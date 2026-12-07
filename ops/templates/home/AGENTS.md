@@ -27,6 +27,7 @@ At the start of every session, after a compaction, and whenever unsure:
 
 - Approvals go through the Oracle as one batched ask (K-08).
 - Report the highest stage you have evidence for (K-10).
+- Operator notes follow K-09; format and lookup: `@KIT_DIR@/docs/operations/mailroom.md`.
 - Commit this home at the end of every working turn (K-15).
 - Contributor work happens only in your own worktree, on `@KEY@/<topic>`
   branches (K-16).

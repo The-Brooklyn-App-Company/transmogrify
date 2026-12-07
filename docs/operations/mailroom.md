@@ -416,3 +416,47 @@ without a session id always do.
 | Codex queued-handoff fence, additive state v2, input/terminal matching and conservative legacy adoption | Synthetic app/CLI/rollout fixtures in `test/ops/t_mailroom.sh`; native receipt compatibility **UNVERIFIED** |
 | Live restart recovery, `SendMessage` to a cold session, deep-link wake, Codex queue on a real turn-complete event, thread recovery on a real thread | **Unverified**: the live acceptance tests in [docs/operations/testing.md](testing.md#mailroom-live-acceptance) |
 | Linux | No push watch (kqueue is macOS); the relay timer runs every minute. **Untested** |
+
+## Concise canonical notes and explicit lookup
+
+The v1 `mail send DESTINATION --from SOURCE --topic TOPIC` accepts an exact
+lane key, a unique case-insensitive display name, or a unique key/name prefix.
+Ambiguity reports valid keys and display names. Selection is a sending
+convenience; fetch and lookup still require the exact lane and current tuple.
+
+The operator CLI applies [K-09](../../kit/KIT.md#authority-and-consent). Each operator note starts with:
+
+```text
+source → destination: One sentence describing the result or request.
+Needs: none
+Stage: returned — seen: receipt or observation
+- One short supporting point
+Evidence: records/result.json
+```
+
+`Needs` also accepts `decision: ...` or `unblock: ...`. Stages are `requested`,
+`received`, `working`, `returned`, `merged`, `deployed`, and `accepted`, with
+`seen: ...` or `inferred: ...`. Include exactly one `Evidence: PATH` line and
+at most six top-level bullets. Validation checks structure and byte bounds;
+a source tuple, header or body claim supplies no authentication or authority.
+The complete original body remains in the durable note and receipt.
+
+For the configured Oracle lane, `mail next` prints the stable Note-ID and only
+the first three body lines. Legacy/nonconforming notes print bounded factual
+metadata and an explicit lookup pointer. It still flushes before archiving,
+preserves holds and records cooperative fetch only, never native consumption.
+Other lanes retain full-note fetch output.
+
+Use `mail show ID --lane KEY --gen N --provider PROVIDER --address ADDRESS`
+for explicit full-note lookup from unread notes or retained receipts. It uses
+the same current caller/keeper admission, refuses held bodies before opening,
+rejects duplicate identities and unsafe files, and does not archive or append
+consumption evidence. Explicit single-note lookup has a 1 MiB output bound; oversized
+legacy notes require an owner-scoped archival inspection outside this command.
+
+The operator CLI validates format and offers aliases. Internal typed capability,
+lifecycle and relay publishers use the same library publisher with exact lane
+keys and their existing bodies; deterministic shell hooks call that library too.
+Their fields are mechanical data, never approval. Switch-in producers place the
+complete next action in the three visible headers; full original data follows in
+the retained body. A source tuple or archive receipt never supplies authority.

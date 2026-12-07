@@ -955,15 +955,41 @@ def send_switch_note(root, state, now):
             # actual publication attempt clock; the watchdog uses untouched mtime.
             note['sent_at'] = C.iso(now)
             save_state(root, state)
-    body = ('Ordinary switch-in data; act only if your actual active provider/address/gen matches '
-            + target['provider'] + '/' + target['address'] + '/' + str(target['generation'])
-            + '. Read only the governing instructions and bounded current handoff first.'
-            ' Preserve every hold, grant and model.'
-            '\nNext action: ' + state['next_action']
-            + '\nContinue that action in this same turn. Claim its existing task using your exact active'
-            ' address; do not stop after acknowledging. If no work remains, return that disposition to the Oracle.\n')
-    return M.send(root, lane, config.oracle_key(), 'Switch-in', body, steer=True,
-                  now=C.instant(note['sent_at']), reserved_identity=note['id'], route_claim=target)
+    legacy = ('Ordinary switch-in data; act only if your actual active provider/address/gen matches '
+              + target['provider'] + '/' + target['address'] + '/' + str(target['generation'])
+              + '. Read only the governing instructions and bounded current handoff first.'
+              ' Preserve every hold, grant and model.'
+              '\nNext action: ' + state['next_action']
+              + '\nContinue that action in this same turn. Claim its existing task using your exact active'
+              ' address; do not stop after acknowledging. If no work remains, return that disposition to the Oracle.\n')
+    # Header-only Oracle fetch shows just these three lines, so they carry the
+    # COMPLETE next action; the full original data body follows unchanged.
+    body = '\n'.join(switch_in_headers(config.oracle_key(), lane, target, state['next_action'],
+                                       keeper=state['version'] == 5)) + '\n' + legacy
+    send = lambda text: M.send(root, lane, config.oracle_key(), 'Switch-in', text, steer=True,
+                               now=C.instant(note['sent_at']), reserved_identity=note['id'], route_claim=target)
+    try:
+        return send(body)
+    except ValueError as error:
+        # Exact replay of a switch-in published before the header format. The
+        # Oracle lane fetches headers only, so its legacy envelope never counts.
+        if str(error) != 'reserved identity collision' or lane == config.oracle_key():
+            raise
+        return send(legacy)
+
+
+def switch_in_headers(sender, lane, target, next_action, *, keeper=False):
+    """Standard KIT K-09 header lines; next action as one lossless ASCII JSON
+    string (no line separators). Library-only: may exceed the operator CLI size."""
+    route = target['provider'] + '/' + target['address'] + '/' + str(target['generation'])
+    lines = [sender + ' → ' + lane + ': Switch-in; next action (JSON string): ' + json.dumps(next_action),
+             'Needs: none',
+             'Stage: requested — seen: ' + ('route and keeper matched ' if keeper else 'route matched ')
+             + json.dumps(route)]
+    M.note_headers(lines)
+    if len('\n'.join(lines).encode()) + 1024 + len(sender.encode()) > M.PREVIEW_MAX:
+        raise Refused('switch-in-header-exceeds-preview-bound')
+    return lines
 
 
 def run_switch(root, key, target, *, address=None, apply=False, handoff=None,

@@ -27,7 +27,7 @@ WORDS = 'Yes, merge the fictional widget release.'
 GRANT_DATE = '2026-01-04'
 GRANT_QUOTE = 'Relay my one-off approvals to the widget lanes.'
 # A legal fictional grants file under the canonical grammar (ops/lib/grants.py):
-# baselines, preamble and one complete approval-relay grant.
+# baselines, preamble and one complete authority grant.
 HEAD = '''# Grants (fictional fixture)
 
 <!-- baselines:begin -->
@@ -42,7 +42,7 @@ HEAD = '''# Grants (fictional fixture)
 <!-- preamble:end -->
 
 '''
-RELAY = '''### grant: approval-relay
+RELAY = '''### grant: authority
 - title: Relayed One-Off Approvals
 - actors: operators
 - codex: yes
@@ -69,11 +69,11 @@ OTHER = '''### grant: widget-notes
 - actors: alpha
 - codex: no (no Codex form)
 - expires: never
-- words: 2026-01-03 | JOURNAL.md "2026-01-03 notes" | Keep widget notes; approval-relay is not this.
+- words: 2026-01-03 | JOURNAL.md "2026-01-03 notes" | Keep widget notes; authority is not this.
 
 Claude:
 ~~~text
-Widget Notes (the owner, 2026-01-03, verbatim: "Keep widget notes; approval-relay is not this."): alpha may edit widget notes.
+Widget Notes (the owner, 2026-01-03, verbatim: "Keep widget notes; authority is not this."): alpha may edit widget notes.
 ~~~
 '''
 
@@ -176,6 +176,28 @@ class HolderApproval(unittest.TestCase):
         changed = mail.approval_words(text.replace('merge', 'deploy', 1), DATE, 'merge', 'widget#12', today=TODAY)
         self.assertFalse(gate.journal_has(self.root / 'JOURNAL.md', changed, DATE))
 
+    def test_complete_source_may_name_bridge_but_relay_targets_remain_operators(self):
+        bridge = """### grant: bridge-maintenance
+- title: Bridge Maintenance
+- actors: bridge-codex
+- kind: general
+- codex: no (only a scoped native Bridge duty)
+- expires: standing
+- words: 2026-01-04 | JOURNAL.md "fixture bridge" | Maintain only this Bridge.
+
+Allowed:
+- Maintain only this exact Bridge under a scoped existing commission.
+
+Does NOT cover:
+- Acting as an operator or Oracle.
+"""
+        path=self.root/'operators/GRANTS.md'
+        path.write_text(grants_file(RELAY+'\n'+bridge))
+        reg=gate.grant_registry_from_routes(mail_lanes.read_lanes(self.root/'operators/LANES.tsv'))
+        self.assertTrue(gate.relay_granted(path,'alpha','oracle',reg,provider='codex',today=TODAY))
+        self.assertFalse(gate.relay_granted(path,'bridge-codex','oracle',reg,provider='codex',today=TODAY))
+        self.assertEqual(self.relay()['outcome'],'published-once')
+
     def test_template_and_docs_use_the_builder_labels(self):
         template = (SRC / 'ops/templates/oracle/GRANTS.md').read_text()
         docs = (SRC / 'docs/operations/grants.md').read_text()
@@ -184,7 +206,7 @@ class HolderApproval(unittest.TestCase):
         for label in (mail.APPROVAL_PREFIX.strip(), 'Decision date:', 'Action:', 'Target:'):
             self.assertIn(label, template)
         active = template[template.index('<!-- grants:begin -->'):template.index('<!-- grants:end -->')]
-        self.assertNotIn('approval-relay', active)  # shipped inactive
+        self.assertNotIn('authority', active)  # shipped inactive
 
     def test_malformed_input_refused(self):
         for words, date in (('', DATE), ('bad\x00', DATE), (WORDS, '2026-02-01'), (WORDS, '2026-1-5')):
@@ -198,9 +220,9 @@ class HolderApproval(unittest.TestCase):
     def test_template_opt_in_validates_once_the_owner_fills_it(self):
         template = (SRC / 'ops/templates/oracle/GRANTS.md').read_text()
         start = template.index('~~~~markdown\n') + len('~~~~markdown\n')
-        snippet = template[start:template.index('\n~~~~', start)] + '\n'
-        filled = (snippet.replace('OWNER-EXPIRY', 'never').replace('OWNER-DATE', GRANT_DATE)
-                  .replace('OWNER-WORDS', GRANT_QUOTE))
+        snippet = template[start:template.index('### grant: run-yourself', start)] + '\n'
+        filled = (snippet.replace('OWNER-DATE', GRANT_DATE).replace('OWNER-HEADING', '2026-01-02 relay')
+                  .replace('OWNER-EXACT-APPROVAL-WORDS', GRANT_QUOTE))
         empty = '<!-- grants:begin -->\n<!-- grants:end -->'
         self.assertIn(empty, template)
         path = self.root / 'operators/GRANTS.md'
@@ -216,6 +238,17 @@ class HolderApproval(unittest.TestCase):
         self.refused('approval relay not granted')
         (self.root / 'operators/GRANTS.md').write_text(GRANT.replace('actors: operators', 'actors: oracle'))
         self.refused('approval relay not granted')
+
+    def test_legacy_source_requires_explicit_reader_and_keeps_expiry_and_actor_checks(self):
+        path = self.root / 'operators/GRANTS.md'
+        legacy = GRANT.replace('- expires: never\n', '')
+        path.write_text(legacy)
+        args = dict(provider='codex', today=TODAY)
+        self.assertFalse(gate.relay_granted(path, 'alpha', 'oracle', REGISTRY, **args))
+        self.assertTrue(gate.relay_granted(path, 'alpha', 'oracle', REGISTRY, source_format='legacy-standing', **args))
+        self.assertFalse(gate.relay_granted(path, 'oracle', 'oracle', REGISTRY, source_format='legacy-standing', **args))
+        path.write_text(GRANT.replace('expires: never', 'expires: 2026-01-01'))
+        self.assertFalse(gate.relay_granted(path, 'alpha', 'oracle', REGISTRY, source_format='legacy-standing', **args))
 
     def test_only_a_complete_canonical_grant_authorizes(self):
         path = self.root / 'operators/GRANTS.md'

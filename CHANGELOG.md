@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- **Bounded standing grants** (K-08, K-10, K-14, K-15): render the same
+  operative grant clauses into Codex project instructions and reviewer policy,
+  citing approval dates and source headings while retaining verbatim words in
+  the canonical source. Preflight the whole batch, preserve foreign bytes and
+  modes, refuse combined instructions above 28 KiB and warn on grant text
+  from 14 KiB. Configurable legacy readers preserve explicit expiry
+  and actor limits; they do not adopt another producer's managed markers.
+- **Grant lifecycle and maintenance** (K-08, K-10, K-22): distinguish general
+  and expiring one-off grants, require a reason for new categories, share
+  exclusions with explicit applicability and derive typed Claude entries
+  mechanically from canonical clauses. The existing weekly review includes a
+  deterministic byte/overlap/expiry report. Successful render checks remove
+  only their own transient preimage; unknown and historical backups stay put.
+- **Instruction-load evidence** (K-10, K-11): compare a structured result
+  from an independently authorized fresh startup against the exact current
+  grant tail using the existing accepted-state ledger. Load observations and
+  real action admission remain separate; no model, restart or authority is
+  created by the probe. New setup templates contain inactive proposed
+  categories until the owner records actual approval.
+
+These grant changes have synthetic fixture coverage. Fresh native uptake,
+approval admission, provider adoption and the four native requirements below
+remain separate acceptance work; a source update does not complete them.
+
 ## 2.1.0
 
 Released 2026-12-06 on the release owner's dated exception

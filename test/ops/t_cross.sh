@@ -59,6 +59,38 @@ test_weekly_review_by_the_other_family() {
   assert_eq "$#" 1 "digests"
 }
 
+test_weekly_grant_report_success_is_recorded_once_without_blocking_reviews() {
+  both_families
+  friday
+  mkdir -p "$T/.git"
+  cp "$SCRIPTS/templates/oracle/GRANTS.md" "$T/home/operators/GRANTS.md"
+  run cross-review.sh
+  assert_rc 0
+  assert_eq "$(calls codex)" 3 "ordinary reviews still run"
+  set -- "$T/state/cross-review"/*/grants-report.json
+  assert_eq "$#" 1 "one weekly grant report"
+  assert_has "$1" '"recorded": true'
+  assert_no_file "${1%.json}.failed"
+  cp "$1" "$T/report-before"
+  run cross-review.sh
+  assert_rc 0
+  cmp -s "$1" "$T/report-before" || _fail "weekly report rewritten"
+}
+
+test_weekly_grant_report_failure_keeps_error_and_runs_other_reviews() {
+  both_families
+  friday
+  printf 'Malformed source\n' >"$T/home/operators/GRANTS.md"
+  run cross-review.sh
+  assert_rc 1
+  assert_eq "$(calls codex)" 3 "failed report must not stop ordinary reviews"
+  set -- "$T/state/cross-review"/*/grants-report.failed
+  assert_eq "$#" 1 "one report failure artifact"
+  assert_has "$1" '2'
+  assert_file "${1%.failed}.err"
+  assert_has "$T/err" 'weekly grant report has findings or failed'
+}
+
 test_codex_rows_are_reviewed_by_claude() {
   both_families
   friday

@@ -11,7 +11,7 @@ import re
 import stat
 import subprocess
 
-GRANT_ID = 'approval-relay'
+GRANT_ID = 'authority'
 FILE_LIMIT = 1024 * 1024
 HEADING_DATE = re.compile(r'^#{1,6}\s.*?(\d{4}-\d{2}-\d{2})', re.M)
 
@@ -111,13 +111,19 @@ def _read(path):
     return _read_bytes(path).decode('utf-8', 'strict')
 
 
-def relay_granted(grants_path, lane, oracle_key, registry, *, provider, today=None, expected=None):
+def grant_registry_from_routes(rows):
+    import grants
+    return grants.registry_from_lanes(rows)
+
+
+def relay_granted(grants_path, lane, oracle_key, registry, *, provider, today=None, expected=None,
+                  source_format='canonical', providers_source=''):
     """True only when the owner's whole grants file is valid under the canonical
     grammar (ops/lib/grants.py parse_text/validate) and carries exactly one live
-    `approval-relay` grant with `codex: yes` whose actors expand to this operator.
+    `authority` grant with `codex: yes` whose actors expand to this operator.
 
-    registry: {key: (name, home)} for the current operator and Oracle routes only
-    (never bridges or standbys). expected: the exact bytes the caller snapshotted.
+    registry: configured keys and optional verified roles. Explicit Bridge actors may
+    validate the complete source but never join operators/lanes or become relay targets. expected: the exact bytes the caller snapshotted.
     Read-only; never renders. The template ships the grant inactive.
     """
     try:
@@ -127,19 +133,25 @@ def relay_granted(grants_path, lane, oracle_key, registry, *, provider, today=No
         text = raw.decode('utf-8', 'strict')
         if '\r' in text:  # Existing relay contract requires unambiguous LF source bytes
             return False
-        reg = {str(k): (str(v[0]), str(v[1])) for k, v in registry.items()}
+        import grants
+        reg = grants.GrantRegistry({str(k): (str(v[0]), str(v[1])) for k, v in registry.items()},
+                                   getattr(registry, 'roles', None))
+        roles = getattr(reg, 'roles', None)
+        if roles is not None and roles.get(lane) != 'operator':
+            return False
         if provider != 'codex' or oracle_key not in reg or lane == oracle_key or lane not in reg:
             return False
         import grants  # canonical grammar; imports with empty defaults, renders nothing
         day = today or dt.date.today()
-        src = grants.validate(grants.parse_text(text), reg, oracle=oracle_key)
-        if src['sha'] != grants.sha(text):
+        expanded = grants.expand_provider_references(text, providers_source)
+        src = grants.validate(grants.parse_text(expanded, source_format=source_format), reg, oracle=oracle_key)
+        if src['sha'] != grants.sha(expanded):
             return False
         found = [g for g in src['grants'] if g['id'] == GRANT_ID]
         if len(found) != 1 or found[0]['codex'] is not True:
             return False
         expiry = found[0]['expires']
-        if expiry != 'never' and dt.date.fromisoformat(expiry) < day:
+        if expiry not in ('never', 'standing') and dt.date.fromisoformat(expiry) < day:
             return False
         return lane in grants.expand(found[0]['actors'], reg, oracle=oracle_key)
     except Exception:  # noqa: BLE001 - any read, decode, grammar or validation failure grants nothing

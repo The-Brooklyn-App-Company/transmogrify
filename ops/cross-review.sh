@@ -422,6 +422,22 @@ cr_count_row() {
 }
 
 # cr_digest  Once every row is reviewed this week, tell the Oracle once.
+# One deterministic grant report in this existing weekly directory, even if model reviews are pending.
+cr_grants_report() {
+  cr_due_week || return 0
+  _grants_source=$(ao_cfg_path grants_file operators/GRANTS.md)
+  [ -f "$_grants_source" ] || return 0
+  if [ ! -e "$week_dir/grants-report.json" ]; then
+    sh "$AO_SCRIPTS/grants.sh" report --record >"$week_dir/grants-report.json" 2>"$week_dir/grants-report.err"
+    _grants_rc=$?
+    [ "$_grants_rc" -eq 0 ] || printf '%s\n' "$_grants_rc" >"$week_dir/grants-report.failed"
+  fi
+  if [ -e "$week_dir/grants-report.failed" ]; then
+    ao_warn "weekly grant report has findings or failed; see this week's grants-report artifacts"
+    failures=$((failures + 1))
+  fi
+}
+
 cr_digest() {
   [ -s "$week_dir/results.tsv" ] && [ ! -e "$week_dir/digest-sent" ] || return 0
   remaining=0
@@ -431,6 +447,10 @@ cr_digest() {
     printf 'Cross-model review digest for %s (kit rule K-22). Each operator triages its own findings; recurring ones belong in the weekly rule review.\n\n' "$AO_T_WEEK"
     printf 'key\tkind\trole\tfamily\tresult\n'
     cat "$week_dir/results.tsv"
+    if [ -e "$week_dir/grants-report.json" ]; then
+      printf '\nDeterministic grant report: %s (counts/hashes; native acceptance is separate).\n' "$week_dir/grants-report.json"
+      [ ! -e "$week_dir/grants-report.failed" ] || printf 'Grant report has findings or failed; inspect its retained error artifact.\n'
+    fi
   } | ao_inbox_put "$AO_ORACLE_KEY" cross-review-digest >/dev/null && : >"$week_dir/digest-sent"
 }
 
@@ -467,6 +487,7 @@ main() {
   week_dir=$state/$AO_T_WEEK
   [ -n "$dry_run" ] || mkdir -p "$week_dir" || ao_die "$AO_E_FAIL" "cannot create $week_dir"
   packet=$(ao_tmp packet) out=$(ao_tmp out) err=$(ao_tmp err)
+  [ -n "$dry_run" ] || cr_grants_report
   ao_registry_each cr_row
   [ -n "$dry_run" ] || cr_digest
   [ "$failures" -eq 0 ] || exit "$AO_E_FAIL"

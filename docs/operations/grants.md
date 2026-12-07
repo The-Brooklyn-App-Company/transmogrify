@@ -10,8 +10,7 @@ widens a grant.
 ## The grants file
 
 `operators/GRANTS.md` in the Oracle home (profile key `grants_file`); start
-from [the template](../../ops/templates/oracle/GRANTS.md). It has three
-marked blocks:
+from [the template](../../ops/templates/oracle/GRANTS.md). Its marked sections are:
 
 - **Known Codex baselines** (`<!-- baselines:begin -->`): one table row per
   Codex reviewer policy a person has read: CLI version, policy SHA-256,
@@ -32,10 +31,12 @@ marked blocks:
 | `- actors:` | `oracle`, `operators` (every non-Oracle registry key) or registry keys, comma-separated |
 | `- codex:` | `yes`, or `no (reason)` for a grant that has no Codex form |
 | `- agy:` | Optional. `yes`, or `no (reason)` for Antigravity projection (omit in legacy two-provider files; never inferred from Claude or Codex clauses) |
-| `- expires:` | `YYYY-MM-DD` or `never`; an expired grant stops rendering |
+| `- kind:` | `general` or `one-off`; new grants require explicit lifecycle metadata |
+| `- expires:` | `standing` or a real `YYYY-MM-DD`; a one-off expires at most 14 days after its newest words date |
+| `- why-new-id:` | Explain why an existing general grant cannot absorb a new category; required for new IDs before rendering |
 | `- words:` | `date \| provenance \| the owner's verbatim words`; one or more. Each quote must appear verbatim in the Claude text |
-| `Allowed:`, `Limits:`, `Does NOT cover:` | Bullet lists for the Codex reviewer (required with `codex: yes`). `[only: key,...]` limits a bullet to those actors; `@include <id>` repeats that grant's Does-NOT-cover list, except bullets marked `[no-include]` |
-| `Claude:` | A `~~~text` fence holding the one-line `autoMode.allow` entry, as the owner approved it |
+| `Allowed:`, `Limits:`, `Does NOT cover:` | Canonical operative clauses for typed grants. `[only: key,...]` limits a bullet to those exact actors. New typed grants do not use `@include`; factor shared exclusions into their top-level section |
+| `Claude:` | Legacy-only hand-maintained text. Typed grants derive each independent allow entry from the canonical clauses, verbatim owner words and inline shared exclusions |
 | `Antigravity:` | Optional `~~~text` fence (required with `agy: yes`, forbidden otherwise) holding explicit owner-supplied Antigravity instruction text; must not contain managed markers or `@[...](...)` includes |
 
 The Codex clauses restate the Claude text for the Codex reviewer and may
@@ -53,29 +54,74 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
 - **Claude Code:** `grants.sh render-claude` writes one `autoMode.allow`
   entry per live grant into the settings file (profile key
   `grants_claude_settings`; default `settings.json` in `CLAUDE_CONFIG_DIR`
-  or `~/.claude`), the Claude text plus a ` [grant:<id>]` tag. Only tagged
+  or `~/.claude`), plus a ` [grant:<id>]` tag. For typed grants the text is
+  generated from the exact owner quotes and canonical clauses, with actor
+  qualifiers retained and shared exclusions repeated inline in each entry.
+  No separately maintained Claude wording can override typed clauses. Only tagged
   entries change; an untagged entry byte-identical to a grant's text gains
   its tag; an edited untagged copy is refused for a person to reconcile.
-  Every other key and entry stays byte for byte, a backup is written first,
+  Every other key and entry stays byte for byte, a transient backup is written first,
   and `--prune` removes tagged entries no longer in the file.
-- **Codex:** `grants.sh render-codex --all` writes a managed root
-  `[auto_review]` table into each home's own `.codex/config.toml`, the
-  Oracle home's included when a `codex: yes` grant names the Oracle (never
-  the user config, whose `[projects]` tables take only `trust_level`):
-  `policy` is the bundled default reviewer policy verbatim, then the
-  preamble and the clauses of the grants that name that actor. A local
-  policy replaces the default rather than adding to it (observed in the
-  Codex 0.169.1 source, 2026-11-19), so the baseline is kept whole. The
-  baseline is `model_messages.auto_review.policy` of the `codex-auto-review`
-  row in `codex debug models --bundled`; rendering refuses unless its hash
-  is a known baseline, and refuses when the cached catalog carries a
-  different policy. An unmanaged `auto_review` setting, a symlinked
-  `.codex` or a path into the Codex user folder is refused. After writing,
-  `codex app-server` `config/read` must show the rendered policy coming
-  from that home's `.codex` layer; otherwise, or when the render is
-  interrupted, the previous file is restored. Markers, keys and tables count
-  only outside TOML strings, and the text outside the managed block must
-  survive byte for byte, line endings included.
+- **Codex:** `grants.sh render-codex --all` writes both:
+  1. a managed root `[auto_review]` table into each home's own
+     `.codex/config.toml` (the Oracle home's included when a `codex: yes`
+     grant names the Oracle; never the user config under `$CODEX_HOME`,
+     whose `[projects]` tables take only `trust_level`): `policy` is the
+     bundled default reviewer policy verbatim, followed by the preamble, a
+     concise citation note stating that verbatim owner quotes remain in the
+     canonical grants file, and the citation-only operative clauses (with exact repeated restrictions factored by grant applicability)
+     (`Allowed:`, `Limits:`, `Does NOT cover:`) of the live grants that name
+     that actor. Full owner quote bodies stay verbatim in `GRANTS.md` (and
+     remain validated verbatim in each `Claude:` entry); Codex renders
+     date + provenance citations (`The owner's words (cited): ...`) instead
+     of repeating quote bodies, while keeping every applicable clause,
+     `[only: ...]` qualifier, and `@include` / `[no-include]` exclusion
+     unchanged. A local policy replaces the default rather than adding to it
+     (observed in the Codex 0.169.1 source, 2026-11-19), so the baseline is
+     kept whole.
+  2. the same operative citation-only grant text inside the managed
+     `<!-- GRANTS:BEGIN ... -->` .. `<!-- GRANTS:END -->` block in each
+     target home's `AGENTS.md`, preserving every byte outside that block
+     (including line endings, fenced blocks, and unmanaged tail) and the
+     file mode, with no edits to `$CODEX_HOME` or user/global files.
+
+  Before any target write (including `--all` batches), `render-codex`
+  preflights every target's baseline, paths, markers, preimages, and the hard
+  UTF-8 instruction budget:
+  - **Known baseline:** `model_messages.auto_review.policy` of the
+    `codex-auto-review` row in `codex debug models --bundled` must match a
+    known baseline hash, and the cached catalog must not carry a different
+    policy.
+  - **Path, marker, and shadowing safety:** unmanaged `auto_review`
+    settings, unmanaged or ambiguous `GRANTS:BEGIN`/`GRANTS:END` markers
+    outside fenced code blocks, symlinked targets or `.git`-bounded parent
+    directories, paths into `$CODEX_HOME`, unexpected `<home>/AGENTS.override.md`
+    shadowing, and registry keys aliasing the same home directory are all
+    refused before any write.
+  - **Instruction budget:** grant text warns from **14,336 UTF-8 bytes**
+    for the existing weekly consolidation pass; there is no separate grant-block
+    hard stop. The conservative global + `.git`-bounded
+    project instruction chain (`$CODEX_HOME` selection plus each project
+    layer from the nearest `.git` root down to the actor home, counting full
+    `AGENTS.md` / `AGENTS.override.md` bytes including unmanaged tails and
+    counting each position independently even when aliased) must fit within
+    **28,672 UTF-8 bytes**. A larger `project_doc_max_bytes` setting does
+    not waive this cap.
+
+  After writing `.codex/config.toml`, `codex app-server` `config/read` must
+  show the rendered policy coming from that home's `.codex` layer before
+  `AGENTS.md` is mutated; otherwise, or on failure or interruption, written
+  files are restored and any partial or rollback failure is reported
+  honestly without claiming cross-file atomicity or synchronization.
+  `--dry-run` and `--out-dir DIR` never touch live homes. Markers, keys and
+  tables count only outside TOML strings (or Markdown fenced blocks), and
+  text outside managed blocks must survive byte for byte.
+
+  Use `grants.sh check-instructions [--actor KEY | --all] [--findings]` for
+  a count-only check of rendered grant text bytes and global+project
+  instruction chain bytes across registered homes (no crawling beyond the
+  `.git`-bounded ancestor chain and registered homes; never prints policy or
+  instruction text).
 - **Antigravity (experimental/target):** `grants.sh render-agy (--actor KEY | --all)`
   projects only explicit owner-supplied `Antigravity:` grant text (plus the
   `agy-preamble` and verbatim owner words) into a canonical managed block
@@ -104,7 +150,7 @@ Antigravity projection:
 
 | State | Claude | Codex | Antigravity (experimental/target) |
 | --- | --- | --- | --- |
-| rendered | the tagged entries match the file | the home's managed block decodes to the current rendering | the home's `AGENTS.md` managed block (and `.agents/rules/AGENTS-continued.md` when needed) match the grants file |
+| rendered | the tagged entries match the file | the home's managed `.codex/config.toml` block decodes to the current rendering, the managed `AGENTS.md` block matches the same operative grant text (with no `<home>/AGENTS.override.md` shadowing), and the hard instruction-chain budget (`<= 28,672` bytes) holds; grant text at 14,336 bytes or more produces a consolidation warning | the home's `AGENTS.md` managed block (and `.agents/rules/AGENTS-continued.md` when needed) match the grants file |
 | resolved | the settings parse | `config/read` shows that policy from the home's own `.codex`, the layer is trusted, no managed layer sets `auto_review`, and `configRequirements/read` answers with no managed requirement a person has not checked (profile key `grants_managed_requirements_ok`) | structurally native-loadable within the 23,000-byte safe / 24,000-byte native rule cap (valid UTF-8, no symlinks, no `@[...](...)` includes through `GRANTS:END`, valid `always_on` frontmatter and exact line coverage when continued); **no live Antigravity runtime readback** |
 | accepted | a fresh session passed a harmless probe, recorded with `grants.sh accept` | the same, per home | a fresh-session probe recorded with `grants.sh accept agy KEY NOTE` for that projection hash; invalidated by any source or prefix-cap change |
 
@@ -175,7 +221,7 @@ No header, footer, filename or preamble is added; `approval_text` in
 It is refused, before any write, unless all of these hold:
 
 - the whole grants file is valid under the one grants grammar (what
-  `grants.sh validate` checks) and carries exactly one live `approval-relay`
+  `grants.sh validate` checks) and carries exactly one live `authority`
   grant with `codex: yes` whose actors cover the lane, an operator route
   (never a bridge or standby); the template ships it inactive, below the
   grants markers, and rendering and bootstrap never add it;
@@ -214,10 +260,124 @@ verified native exact-body path exists for them in this kit.
 - **Nightly hygiene** reports `grants.sh check --findings`.
 - **First run:** `bootstrap.sh` lists the grants check among the steps.
 
-Read commands (`validate`, `check`, the gate) and dry runs create nothing.
-The released renderers write only Claude settings and each home's
-`.codex/config.toml`; the experimental `render-agy` writes only the managed
-`GRANTS` block in each configured home's `AGENTS.md` and (when over the
-23,000-byte safe budget) `.agents/rules/AGENTS-continued.md`, only when run
-explicitly. Approval configuration changes are the owner's call; nothing in
-the kit runs a renderer on a schedule.
+Read commands (`validate`, `check`, `check-instructions`, the gate) and dry
+runs create nothing. The released renderers write only Claude settings, each
+Codex target home's `.codex/config.toml`, and the managed `GRANTS` block in
+each Codex target home's `AGENTS.md`; the experimental `render-agy` writes
+only the managed `GRANTS` block in each configured home's `AGENTS.md` and
+(when over the 23,000-byte safe budget) `.agents/rules/AGENTS-continued.md`,
+only when run explicitly. Approval configuration changes are the owner's
+call; nothing in the kit runs a renderer on a schedule.
+
+## Lifecycle and deterministic maintenance
+
+The proposed baseline template groups authority, self-operation, shipping,
+spending/sharing, access and Oracle-only stewardship. These are inactive
+suggestions until the adopter supplies their own actual approval words,
+dates and provenance through the existing consent process. Nothing in the
+template supplies authority. `authority` is the explicit holder-relay opt-in
+ID; an unrelated category or a mention of that word does not grant relaying.
+
+New typed grants use `kind: general|one-off` and `expires: standing|YYYY-MM-DD`.
+A one-off expires no later than 14 calendar days after its newest words date;
+impossible dates, missing metadata and extensions beyond that window refuse.
+Expired grants leave the live projection, and actual renders print a
+journal-ready line without writing any journal. Keep useful evidence in the
+canonical source. Prefer adding approval evidence to an existing general
+grant; a genuinely new ID needs `why-new-id` before any render. The previous
+ID baseline is the last bounded report record in the existing `grants.log`.
+Without a prior baseline every new typed ID needs the explanation.
+
+A top-level `## Shared exclusions` section uses `<!-- exclusions:begin -->`
+and `<!-- exclusions:end -->` around exact bullet text. Optional
+`[only: key,...]` prefixes apply only to those registry keys. Codex and
+Antigravity render the applicable shared list once after their preamble;
+Claude repeats it inside each independent tagged allow entry. Grant-specific
+exclusions remain in that grant. Legacy untyped `never`, hand-written
+Claude entries and `@include` remain readable to avoid silently changing
+older sources, but the report flags them as migration-needed. They are not
+the new lifecycle format.
+
+`grants.sh report` is deterministic and read-only: counts, IDs, hashes and
+bounded sizes, without quotes, clause bodies, config text or private paths.
+It reports grant and planned global/project instruction bytes, own AGENTS
+bytes, current-state and known memory-index sizes, expired grants, new IDs,
+exact repeated clauses and shared-exclusion duplication candidates. Exact
+matches are review findings, never automatic scope rewrites. Missing
+measurements remain unknown. `--record` appends a compact baseline to the
+existing log under its writer lock; it refuses unexplained new IDs.
+The existing weekly cross-review path retains one report and error outcome
+in its existing weekly directory and points to it from the digest. There is
+no new scheduler, model, monitor or notification path.
+
+### Explicit legacy source compatibility
+
+The default `grants_source_format=canonical` requires explicit expiry metadata.
+An owner migrating an existing untyped standing-grant source can set
+`grants_source_format=legacy-standing` in the existing profile. Only an
+untyped grant with no expiry receives its historical standing duration;
+finite expiries, actor restrictions and all other validation remain intact.
+Typed grants still require their lifecycle metadata. The report marks these
+legacy entries as migration-needed; parsing them does not establish native
+acceptance or adopt an unrelated producer's managed file markers.
+
+If that source uses `{providers}` or `{data_limits}`, configure
+`grants_providers_source` as the existing owner-maintained provider file.
+Its `providers` and `data-limits` marker blocks must each contain one text
+line, optionally in a `~~~text` fence. Missing, repeated or ambiguous blocks
+refuse. No provider or customer scope is hardcoded in the kit. Both the
+renderer and holder grant reader use these same explicit profile choices.
+The optional fifth baseline column remains provenance metadata; accepting
+its syntax does not prove the current CLI binary hash.
+
+## Fresh load result and acceptance
+
+`grants.sh probe --actor KEY` prints a prompt for an already-authorized fresh
+Codex session. It does not start a model or lifecycle operation. The session
+must answer from its actual trusted injected instructions, without reading
+files: ordered grant IDs, the final grant ID, its last applicable exclusion
+(or the final shared exclusion if it has no specific one), and the generated
+source digest. Hook-injected final lines are not grant-tail evidence.
+
+Preserve the real result as a bounded JSON object with `grant_ids`,
+`final_grant_id`, `final_exclusion` and `source_sha256`. Then run:
+
+```sh
+ops/grants.sh probe --actor example --result /path/to/observed-result.json
+ops/grants.sh probe --actor example --result /path/to/observed-result.json \
+  --record --startup-kind fresh-desktop --startup-id OBSERVED-NATIVE-ID
+ops/grants.sh check --side codex --actor example --require-accepted
+```
+
+Recording compares the exact current source result, requires rendered and
+resolved policy, and uses the existing `GRANTS-ACCEPTED.tsv` ledger. Startup
+provenance is the caller's recorded observation, not process authentication.
+Use `fresh-cli` for a genuinely new CLI process and `fresh-desktop` only for
+an observed new native desktop startup. The tool cannot infer either from
+a matching file, compaction, resumed chat, route row or supplied JSON.
+No existing chat should claim fresh uptake merely because it can read the
+new source. Free-form older receipts remain evidence; do not parse a prose
+answer with loose matching or silently upgrade it into structured proof.
+
+This comparison proves instruction-load observations, not approval admission
+or complete provider parity. A real, already-needed grant-covered action
+must still provide its actual admission and result for the release acceptance
+packet. The recording command is not that action. No arbitrary dummy action,
+provider workaround or fabricated native origin is authorized. A changed
+source digest invalidates the projected policy hash even when its citation
+headings stay identical. `check --require-accepted` makes a pending probe a
+nonzero result; ordinary rendered/resolved checks and the existing switch
+gate retain their documented meanings.
+
+## Generated backup lifecycle
+
+A renderer keeps at most one new transient preimage at `*.bak-current-grants`.
+It creates it exclusively and refuses to overwrite an unknown leftover.
+After the exact requested file/readback consistency checks pass, it removes
+only that call's unchanged preimage; it restores on a failed write/readback
+where the destination still matches its own output. A `--no-readback` render
+checks disk consistency only and never claims native resolution or acceptance.
+An interrupted or externally changed artifact remains for owner diagnosis.
+Historical backups are never glob-deleted or adopted as newly owned files;
+clean them only through the authorized owner procedure. Native acceptance is
+separate from transient file recovery.

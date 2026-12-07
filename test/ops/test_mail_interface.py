@@ -180,5 +180,36 @@ class MailInterface(unittest.TestCase):
         self.assertIn(BODY.encode(), out.getvalue())
         self.assertTrue((self.root/'inbox/sent/alpha'/note['filename']).read_bytes().endswith(BODY.encode()))
 
+    def test_oracle_preview_accepts_crlf_headers_and_rejects_bare_cr_or_controls(self):
+        self.oracle()
+        crlf_body = BODY.replace('\n', '\r\n')
+        note = json.loads(self.cli_send(crlf_body, check=True).stdout)
+        out = io.BytesIO(); result = self.fetch(out)
+        self.assertEqual(result['read'], [note['id']])
+        self.assertIn('\n'.join(BODY.splitlines()[:3]).encode(), out.getvalue())
+        self.assertNotIn(b'Legacy or nonconforming', out.getvalue())
+        self.assertNotIn(b'\r', out.getvalue())
+        self.assertNotIn(b'One result', out.getvalue())
+        self.assertTrue((self.root/'inbox/sent/alpha'/note['filename']).read_bytes().endswith(crlf_body.encode()))
+        token = '20200102T170000Z-cccccccccccccccccccccccccccccccc'
+        envelope = ('# Result\n\nFrom: source\nWritten: 2020-01-02T17:00:00Z\nNote-ID: ' + token + '\n\n').encode()
+        three_lf = '\n'.join(BODY.splitlines()[:3]).encode()
+        three_crlf = '\r\n'.join(BODY.splitlines()[:3]).encode()
+        for valid in (envelope + three_lf, envelope + three_lf + b'\n', envelope + three_crlf + b'\r\n'):
+            rendered = M.oracle_preview(valid, len(valid), 'alpha', token)
+            self.assertIn(three_lf, rendered)
+            self.assertNotIn(b'Legacy or nonconforming', rendered)
+            self.assertNotIn(b'\r', rendered)
+        for bad_body in (three_lf + b'\r', three_crlf + b'\r\r\nEvidence: records/result.json\r\n',
+                         BODY.replace('Result', 'Result\r').encode(),
+                         BODY.replace('Result', 'Result\x07').encode(),
+                         BODY.replace('Result', 'Result\x7f').encode(),
+                         BODY.replace('Result', 'Result\x85').encode(),
+                         BODY.replace('Result', 'Result\u2028').encode(),
+                         BODY.replace('Result', 'Result\u2029').encode()):
+            raw = envelope + bad_body
+            rendered = M.oracle_preview(raw, len(raw), 'alpha', token)
+            self.assertIn(b'Legacy or nonconforming', rendered)
+
 
 if __name__ == '__main__': unittest.main()

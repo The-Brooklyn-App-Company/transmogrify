@@ -432,7 +432,9 @@ lane key, a unique case-insensitive display name, or a unique key/name prefix.
 Ambiguity reports valid keys and display names. Selection is a sending
 convenience; fetch and lookup still require the exact lane and current tuple.
 
-The operator CLI applies [K-09](../../kit/KIT.md#authority-and-consent). Each operator note starts with:
+The operator CLI enforces this concise note contract, within
+[K-09](../../kit/KIT.md#authority-and-consent). Each operator note is at
+most **1,200 UTF-8 bytes** and starts with:
 
 ```text
 source → destination: One sentence describing the result or request.

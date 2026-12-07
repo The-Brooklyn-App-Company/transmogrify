@@ -101,7 +101,8 @@ def oracle_preview(raw, size, lane, token):
         parts = body.split(b'\n', 3)
         if len(parts) < 4 and not (len(raw) == size and len(parts) == 3):
             raise ValueError('header lines not wholly inside preview bound')
-        headers = note_headers(note_lines(b'\n'.join(parts[:3]).decode('utf-8')))
+        selected = b'\n'.join(parts[:3]) + (b'\n' if len(parts) == 4 else b'')
+        headers = note_headers(note_lines(selected.decode('utf-8')))
         return ('Note: ' + token + '\n' + '\n'.join(headers) + '\n').encode()
     except (ValueError, IndexError, UnicodeError):
         return ('Legacy or nonconforming note; bytes: ' + str(size) + '\nLookup: ' + pointer + '\n').encode()

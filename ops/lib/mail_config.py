@@ -17,7 +17,7 @@ def keeper(home):
 
 def grants_file(home):
     """The owner's GRANTS.md; the holder-approval relay is enabled only by its opt-in grant."""
-    return Path(os.environ.get('AO_GRANTS_FILE') or Path(home) / 'GRANTS.md')
+    return Path(os.environ.get('AO_GRANTS_FILE') or Path(home) / 'operators/GRANTS.md')
 
 def approval_journal(home):
     """The owner's dated source journal; relayed words must already appear there."""

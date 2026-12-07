@@ -102,7 +102,7 @@ class HolderApproval(unittest.TestCase):
             'AO_MAIL_LEGACY_HOOKS': str(self.root / 'hooks'), 'AO_ORACLE_KEY': 'oracle'})
         self.env.start()
         self.rows(oracle_provider='claude')
-        (self.root / 'GRANTS.md').write_text(GRANT)
+        (self.root / 'operators/GRANTS.md').write_text(GRANT)
         (self.root / 'JOURNAL.md').write_text('# Journal\n\n## ' + GRANT_DATE + ' approval relay\n\n' + GRANT_QUOTE
                                               + '\n\n## ' + DATE + ' release\n\n' + WORDS + '\n')
         self.keeper = mock.patch.multiple(mail_lanes, keeper_matches=lambda root, route: True,
@@ -152,6 +152,14 @@ class HolderApproval(unittest.TestCase):
         result = mail.send(self.root, 'alpha', 'oracle', 'Work result', 'The fictional widget is ready for review.')
         self.assertEqual(result['lane'], 'alpha')
 
+    def test_configured_grants_and_journal_paths(self):
+        self.assertEqual(mail.config.grants_file(self.root),self.root/'operators/GRANTS.md')
+        self.assertEqual(mail.config.approval_journal(self.root),self.root/'JOURNAL.md')
+        with mock.patch.dict(os.environ, {'AO_GRANTS_FILE':str(self.root/'custom-grants.md'),
+                                         'AO_APPROVAL_JOURNAL':str(self.root/'custom-journal.md')}):
+            self.assertEqual(mail.config.grants_file(self.root),self.root/'custom-grants.md')
+            self.assertEqual(mail.config.approval_journal(self.root),self.root/'custom-journal.md')
+
     def test_exact_five_part_body_and_inverse(self):
         text = mail.approval_text(WORDS, DATE, 'merge', 'widget#12', today=TODAY)
         self.assertEqual(text, "The owner's words (verbatim):\n" + WORDS
@@ -184,7 +192,7 @@ class HolderApproval(unittest.TestCase):
                 mail.approval_text(words, date, 'merge', 'widget#12', today=TODAY)
 
     def test_default_template_grants_nothing(self):
-        (self.root / 'GRANTS.md').write_text((SRC / 'ops/templates/oracle/GRANTS.md').read_text())
+        (self.root / 'operators/GRANTS.md').write_text((SRC / 'ops/templates/oracle/GRANTS.md').read_text())
         self.refused('approval relay not granted')
 
     def test_template_opt_in_validates_once_the_owner_fills_it(self):
@@ -195,22 +203,22 @@ class HolderApproval(unittest.TestCase):
                   .replace('OWNER-WORDS', GRANT_QUOTE))
         empty = '<!-- grants:begin -->\n<!-- grants:end -->'
         self.assertIn(empty, template)
-        path = self.root / 'GRANTS.md'
+        path = self.root / 'operators/GRANTS.md'
         path.write_text(template.replace(empty, '<!-- grants:begin -->\n' + filled + '<!-- grants:end -->', 1))
         self.assertTrue(gate.relay_granted(path, 'alpha', 'oracle', REGISTRY, provider='codex', today=TODAY))
         path.write_text(template.replace(empty, '<!-- grants:begin -->\n' + snippet + '<!-- grants:end -->', 1))
         self.assertFalse(gate.relay_granted(path, 'alpha', 'oracle', REGISTRY, provider='codex', today=TODAY))
 
     def test_expired_or_unnamed_grant_refused(self):
-        (self.root / 'GRANTS.md').write_text(GRANT.replace('expires: never', 'expires: 2026-01-01'))
+        (self.root / 'operators/GRANTS.md').write_text(GRANT.replace('expires: never', 'expires: 2026-01-01'))
         self.refused('approval relay not granted')
-        (self.root / 'GRANTS.md').write_text(GRANT.replace('actors: operators', 'actors: beta'))
+        (self.root / 'operators/GRANTS.md').write_text(GRANT.replace('actors: operators', 'actors: beta'))
         self.refused('approval relay not granted')
-        (self.root / 'GRANTS.md').write_text(GRANT.replace('actors: operators', 'actors: oracle'))
+        (self.root / 'operators/GRANTS.md').write_text(GRANT.replace('actors: operators', 'actors: oracle'))
         self.refused('approval relay not granted')
 
     def test_only_a_complete_canonical_grant_authorizes(self):
-        path = self.root / 'GRANTS.md'
+        path = self.root / 'operators/GRANTS.md'
         cut = RELAY.index('Does NOT cover:')
         claude = RELAY.index('Claude:')
         cases = {
@@ -240,7 +248,7 @@ class HolderApproval(unittest.TestCase):
         self.assertTrue(gate.relay_granted(path, 'alpha', 'oracle', REGISTRY, provider='codex', today=TODAY))
 
     def test_grant_applies_only_to_a_current_operator_route(self):
-        path = self.root / 'GRANTS.md'
+        path = self.root / 'operators/GRANTS.md'
         args = dict(provider='codex', today=TODAY)
         self.assertTrue(gate.relay_granted(path, 'alpha', 'oracle', REGISTRY, **args))
         self.assertFalse(gate.relay_granted(path, 'bridge-codex', 'oracle', REGISTRY, **args))  # not a registry route
@@ -255,7 +263,7 @@ class HolderApproval(unittest.TestCase):
         self.assertFalse(gate.relay_granted(path, 'hub', 'hub', renamed, **args))
 
     def test_safe_read_refuses_links_directories_and_oversize(self):
-        path = self.root / 'GRANTS.md'
+        path = self.root / 'operators/GRANTS.md'
         args = dict(provider='codex', today=TODAY)
         link = self.root / 'linked.md'
         link.symlink_to(path)
@@ -312,7 +320,7 @@ class HolderApproval(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:  # well-formed body, words not in the dated journal
             mail.approval_consume(self.root, {**envelope, 'text': changed}, **self.checks)
         self.assertEqual(str(caught.exception), 'approval envelope refused')
-        (self.root / 'GRANTS.md').write_text(GRANT.replace('expires: never', 'expires: 2099-12-31'))
+        (self.root / 'operators/GRANTS.md').write_text(GRANT.replace('expires: never', 'expires: 2099-12-31'))
         with self.assertRaises(ValueError):
             mail.approval_consume(self.root, envelope, **self.checks)  # grant changed after publication
 

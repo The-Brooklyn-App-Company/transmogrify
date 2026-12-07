@@ -179,7 +179,7 @@ It is refused, before any write, unless all of these hold:
   grant with `codex: yes` whose actors cover the lane, an operator route
   (never a bridge or standby); the template ships it inactive, below the
   grants markers, and rendering and bootstrap never add it;
-- the words appear verbatim in the owner's journal (profile path, default
+- the words appear verbatim in the owner's journal (`x_mail_approval_journal`, default
   `JOURNAL.md`) under a heading carrying DATE, and DATE is not in the future;
   retrieved words alone are not approval;
 - the caller is the current Claude Oracle holder: the only Oracle route, the

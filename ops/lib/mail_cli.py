@@ -102,7 +102,7 @@ def oracle_preview(raw, size, lane, token):
         if len(parts) < 4 and not (len(raw) == size and len(parts) == 3):
             raise ValueError('header lines not wholly inside preview bound')
         headers = note_headers(note_lines(b'\n'.join(parts[:3]).decode('utf-8')))
-        return ('\n'.join(headers) + '\n').encode()
+        return ('Note: ' + token + '\n' + '\n'.join(headers) + '\n').encode()
     except (ValueError, IndexError, UnicodeError):
         return ('Legacy or nonconforming note; bytes: ' + str(size) + '\nLookup: ' + pointer + '\n').encode()
 
@@ -559,8 +559,8 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
                     continue
                 raise FileExistsError('archive conflict; unread retained')
             token = identity(path.name)
-            heading = '\n--- mail ' + token + ' (' + display_mode(path.name) + ') ---\n'
-            ending = '\n--- end mail ' + token + ' ---\n'
+            heading = '' if headers_only else '\n--- mail ' + token + ' (' + display_mode(path.name) + ') ---\n'
+            ending = '\n' if headers_only else '\n--- end mail ' + token + ' ---\n'
             envelope = len(heading.encode()) + len(ending.encode())
             if read and used + before.st_size + envelope + footer_size > budget:
                 break

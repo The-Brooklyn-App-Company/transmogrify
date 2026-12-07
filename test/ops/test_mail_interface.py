@@ -93,6 +93,7 @@ class MailInterface(unittest.TestCase):
         self.assertIn('\n'.join(BODY.splitlines()[:3]).encode(), out.getvalue())
         self.assertNotIn(b'One result', out.getvalue()); self.assertNotIn(b'Evidence:', out.getvalue())
         self.assertIn(note['id'].encode(), out.getvalue())
+        self.assertEqual(out.getvalue().count(note['id'].encode()), 1)
         after = io.BytesIO(); self.show(note['id'], after)
         self.assertEqual(after.getvalue(), raw)
 

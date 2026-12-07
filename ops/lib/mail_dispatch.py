@@ -15,8 +15,14 @@ import mail_cli as mail
 import mail_check as check
 from mail_lanes import read_lanes, resolve, fetch_admitted
 
-# Ring custody: at most ONE reserved input per exact native target, across lanes,
-# fetch epochs and urgency. The lease only times the existing not-consuming alarm;
+# Ring custody: at most ONE reserved ordinary input per exact native target, across
+# lanes and fetch epochs, plus at most ONE distinct urgent STEER ring (existing class
+# 'urgent') when unheld urgent mail would otherwise coalesce behind a reserved QUEUE
+# ring on a steer-capable provider. The steer never replaces, frees or replays the
+# queue ring; each urgent note identity buys at most one such ring (a later different
+# urgent note may buy its own once no steer ring is reserved); later notes of any
+# urgency coalesce behind a reserved steer ring. Queue-only transports never send a
+# second queue ring. The lease only times the existing not-consuming alarm;
 # it never buys a second ring by itself. Evidence-gated unclaimed G1 cancellation
 # records proven not-sent custody; expiry alone never releases a ring.
 # Release: an exact cooperative fetch ack, a proven
@@ -398,13 +404,16 @@ def ring_history(events, route, *, lanes=None):
                  ended by a committed transition: released-by-transition, never consumed.
     'legacy_parked_unknown': this lane's target-less unresolved rows; they block nothing.
     'candidates': this target's unsettled rings (for the not-sent cooldown).
+    'steered':   note identities that already bought a distinct urgent steer ring on this
+                 lane for this exact target (any state except proven not-sent/not-started),
+                 so an unchanged urgent note never buys a second one.
     """
     lane = route['key']
     if lanes is None:
         lanes = {lane: route}
     states, next_ring = ring_settlement(events)
     target = native_target(route['provider'], route['address'])
-    reserved, unproven, released, candidates, legacy = [], [], [], [], 0
+    reserved, unproven, released, candidates, legacy, steered = [], [], [], [], 0, set()
     for i, s in states.items():
         event = events[i]
         d = json.loads(event['detail'])
@@ -419,7 +428,9 @@ def ring_history(events, route, *, lanes=None):
             raise ValueError('invalid ring lease')
         item = {'at': check.instant(event['at']), 'ring': d.get('ring') or 0, 'lease': lease, 'lane': event['lane'],
                 'generation': d.get('generation'), 'outcome': s['outcome'], 'custody': s['custody'],
-                'state': s['state'], 'same_target': mine}
+                'state': s['state'], 'same_target': mine, 'mode': d.get('mode')}
+        if mine and event['lane'] == lane and d.get('class') == 'urgent' and s['state'] != 'freed':
+            steered.add(event['note'])
         if s['state'] == 'outstanding':
             witness = route_transition(lanes, event['lane'], d)
             if witness == 'released-by-transition':
@@ -431,7 +442,7 @@ def ring_history(events, route, *, lanes=None):
             candidates.append(item)
     return {'reserved': reserved, 'unproven': unproven, 'released': released, 'candidates': candidates,
             'gap': 'transition-witness-unproven' if unproven else None,
-            'legacy_parked_unknown': legacy, 'next_ring': next_ring.get(lane, 1)}
+            'legacy_parked_unknown': legacy, 'next_ring': next_ring.get(lane, 1), 'steered': steered}
 
 
 def transition_report(root, route, released):
@@ -518,8 +529,12 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None
         if not pending:
             return result
         adapter = adapter_factory(root, route['provider'])
-        # Urgency is note content, not transport: it only shortens the alarm lease.
-        urgent = any(check.urgent(p.name) for p, _ in pending)
+        # Urgency is note content: it changes the requested mode and the alarm lease, and
+        # (below) may buy ONE distinct steer ring instead of coalescing behind a queue ring
+        # on steer-capable providers. Only unheld pending notes count: a held urgent note
+        # can never buy it.
+        urgent_ids = [mail.identity(p.name) for p, _ in pending if check.urgent(p.name)]
+        urgent = bool(urgent_ids)
         base = STEER_LEASE if urgent else QUEUE_LEASE
         requested_mode = 'steer' if urgent else 'queue'
         # Typed capability gap: the public Antigravity file adapter is queue-only. A
@@ -535,13 +550,15 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None
             result['transition'] = transition_report(root, route, custody['released'])
         target = native_target(route['provider'], route['address'])
 
-        def attempt(kind, number, lease):
+        def attempt(kind, number, lease, token=None):
             if not same_route(root, route):
                 raise ValueError('lane route changed')
             for path, before in pending:
                 if mail.holds(root, lane, path.name) or mail.signature(check.regular(path)) != mail.signature(before):
                     raise ValueError('note or hold changed before ring')
-            token = mail.identity(pending[0][0].name)
+            # The row's note is the dedup identity: the oldest pending note, or for a
+            # distinct steer ring the urgent note that bought it.
+            token = token or mail.identity(pending[0][0].name)
             text = 'You have mail. Run: ' + command(root, route, next_ring)
             limit = getattr(adapter, 'max_ring_bytes', None)
             if not isinstance(limit, int) or limit < 1:
@@ -600,7 +617,16 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None
         # Age, urgency, a new fetch epoch, a manual fetch or a higher-numbered ack
         # never release a reservation.
         reserved = custody['reserved']
-        if reserved:
+        # Distinct urgent delivery: unheld urgent mail whose note never bought a steer ring
+        # does not coalesce behind live reserved QUEUE rings on steer-capable providers. It
+        # gets one native steer ring of its own (class 'urgent'); every reserved ring keeps
+        # its custody, lease and unknown outcome untouched, and the gap, not-sent cooldown,
+        # drain grace and waiting checks below still apply. With a steer ring already
+        # reserved for this target (or on a queue-only transport), everything coalesces
+        # exactly as before.
+        unsteered = [t for t in urgent_ids if t not in custody['steered']]
+        steer_due = bool(not queue_only and reserved and unsteered and not any(r['mode'] == 'steer' for r in reserved))
+        if reserved and not steer_due:
             last = max(reserved, key=lambda r: (r['at'], r['ring']))
             # Lease times only the existing alarm; later urgency may shorten it.
             expires = last['at'] + dt.timedelta(seconds=min(last['lease'], base))
@@ -649,6 +675,12 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None
             return result
         if waiting():
             result['reason'] = 'target-waiting'
+            return result
+        if steer_due:
+            # Same canonical fetch text with the next ring number; its exact ack settles only
+            # this ring. The queue ring stays reserved until its own exact ack, a proven
+            # not-sent/not-started outcome or a committed transition.
+            attempt('urgent', 1, STEER_LEASE, unsteered[0])
             return result
         # One fetch drains all pending notes; every arrival coalesces into this ring.
         attempt('first', 1, base)

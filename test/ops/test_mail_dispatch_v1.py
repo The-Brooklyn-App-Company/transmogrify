@@ -130,15 +130,23 @@ class Dispatch(unittest.TestCase):
         self.send();self.run_dispatch()
         self.assertEqual(len(self.fetch()['read']),1)  # manual fetch: no --ring, no ack
         b=self.send();self.send(steer=True);M.steer(self.root,'alpha',b['id'])
-        for seconds in (1,240,300,900,5000,99999):
+        # Manual fetch + same-timestamp synthetic notes enter partial-fetch drain grace first;
+        # once drain grace passes, unheld urgent mail buys ONE distinct steer ring (ring 2)
+        # behind reserved queue ring 1, and later urgent notes and time coalesce behind it.
+        self.assertEqual(self.run_dispatch(1)['lanes'][0]['reason'],'partial-fetch-drain-grace')
+        first_steer=self.run_dispatch(240)['lanes'][0]
+        self.assertEqual([(a['class'],a['mode'],a['ring']) for a in first_steer['attempts']],[('urgent','steer',2)])
+        for seconds in (241,300,900,5000,99999):
             lane=self.run_dispatch(seconds)['lanes'][0]
             self.assertEqual(lane['attempts'],[])
         self.assertEqual(lane['reason'],'lane-not-consuming-input')
-        self.assertEqual(len(self.adapter.calls),1)
-        # The exact ack of ring 1 releases it: exactly one ring for the remaining work.
+        self.assertEqual(len(self.adapter.calls),2)
+        # Acking ring 1 alone leaves steer ring 2 reserved; acking ring 2 too releases the target.
         M.record_consumed(self.root,'alpha',7,'codex',1,now=NOW+dt.timedelta(seconds=99999),address=ADDRESS)
-        self.run_dispatch(100000);self.run_dispatch(100001)
-        self.assertEqual([(c[1],c[2].endswith('--ring 2')) for c in self.adapter.calls[1:]],[('steer',True)])
+        self.assertEqual(self.run_dispatch(100000)['lanes'][0]['attempts'],[])
+        M.record_consumed(self.root,'alpha',7,'codex',2,now=NOW+dt.timedelta(seconds=100000),address=ADDRESS)
+        self.run_dispatch(100001);self.run_dispatch(100002)
+        self.assertEqual([(c[1],c[2].endswith('--ring 3')) for c in self.adapter.calls[2:]],[('steer',True)])
     def test_wrong_target_stale_or_higher_number_ack_releases_nothing(self):
         self.send();self.run_dispatch()
         other='33333333-3333-4333-8333-333333333333'
@@ -247,14 +255,23 @@ class Dispatch(unittest.TestCase):
         self.fetch(ring=1)
         states=D.ring_settlement(M.ledger_events(self.root))[0]
         self.assertEqual([s['state'] for s in states.values()],['legacy-parked-unknown']*3+['settled'])
-    def test_later_urgency_shortens_alarm_lease_without_a_second_ring(self):
+    def test_later_urgency_buys_one_distinct_steer_ring_keeping_queue_reserved(self):
         self.send();self.run_dispatch()
-        self.send(steer=True);self.run_dispatch(10);self.run_dispatch(299)
-        self.assertEqual(len(self.adapter.calls),1)
-        self.assertEqual(self.run_dispatch(300)['lanes'][0]['reason'],'lane-not-consuming-input')
-        self.assertEqual([(c[1],c[-1]) for c in self.adapter.calls],[('queue',1)])
-        self.assertEqual(len(self.fetch(ring=1)['read']),2)
-        self.assertEqual(self.run_dispatch(301)['lanes'][0]['unread'],0)
+        urgent=self.send(steer=True)
+        lane=self.run_dispatch(10)['lanes'][0]
+        self.assertEqual([(a['class'],a['mode'],a['ring']) for a in lane['attempts']],[('urgent','steer',2)])
+        self.run_dispatch(309)
+        self.assertEqual(len(self.adapter.calls),2)
+        self.assertEqual(self.run_dispatch(310)['lanes'][0]['reason'],'lane-not-consuming-input')
+        self.assertEqual([(c[1],c[-1]) for c in self.adapter.calls],[('queue',1),('steer',1)])
+        custody=D.ring_history(M.ledger_events(self.root),L.resolve(L.read_lanes(self.table),'alpha'))
+        self.assertEqual(sorted(r['ring'] for r in custody['reserved']),[1,2])
+        self.assertEqual(custody['steered'],{urgent['id']})
+        self.assertEqual(len(self.fetch(ring=2)['read']),2)
+        self.assertEqual(self.run_dispatch(311)['lanes'][0]['unread'],0)
+        # Exact ack of ring 2 settles only ring 2; queue ring 1 stays reserved/unknown.
+        custody=D.ring_history(M.ledger_events(self.root),L.resolve(L.read_lanes(self.table),'alpha'))
+        self.assertEqual([r['ring'] for r in custody['reserved']],[1])
     def test_initial_urgent_uses_one_steer_for_entire_batch(self):
         self.send(steer=True);self.send(steer=True);self.send()
         self.run_dispatch();self.assertEqual(len(self.adapter.calls),1)
@@ -330,21 +347,22 @@ class Dispatch(unittest.TestCase):
         self.send();self.adapter.failure=D.AdapterNotStarted();self.run_dispatch()
         maintain(self.root,'alpha',apply=True,now=NOW)
         self.adapter.failure=None;self.run_dispatch(60);self.send(steer=True);self.run_dispatch(61)
-        self.assertEqual(len(self.adapter.calls),2)
+        self.assertEqual(len(self.adapter.calls),3)
         maintain(self.root,'alpha',apply=True,now=NOW+dt.timedelta(seconds=62))
         restarted=ControlledAdapter()
         D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=200),adapter_factory=lambda *a:restarted)
         self.assertEqual(restarted.calls,[])
-        row=D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=360),adapter_factory=lambda *a:restarted)['lanes'][0]
+        row=D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=361),adapter_factory=lambda *a:restarted)['lanes'][0]
         self.assertEqual((row['reason'],restarted.calls),('lane-not-consuming-input',[]))
         self.fetch(ring=2)
-        maintain(self.root,'alpha',apply=True,now=NOW+dt.timedelta(seconds=361))
+        M.record_consumed(self.root,'alpha',7,'codex',3,now=NOW+dt.timedelta(seconds=361),address=ADDRESS)
+        maintain(self.root,'alpha',apply=True,now=NOW+dt.timedelta(seconds=362))
         self.send()
-        for seconds in (362,600,601):
+        for seconds in (363,600,601):
             D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=seconds),adapter_factory=lambda *a:restarted)
-        self.assertEqual(len(restarted.calls),1);self.assertIn('--ring 3',restarted.calls[0][2])
+        self.assertEqual(len(restarted.calls),1);self.assertIn('--ring 4',restarted.calls[0][2])
         details=[json.loads(e['detail']) for e in D.bounded_events(self.root) if e['event']=='ring-attempt']
-        self.assertEqual([(d['class'],d['ring']) for d in details],[('first',1),('first',2),('first',3)])
+        self.assertEqual([(d['class'],d['ring']) for d in details],[('first',1),('first',2),('urgent',3),('first',4)])
     def test_crash_after_reservation_then_compaction_and_restart_sends_nothing_more(self):
         from mail_maintenance import maintain
         self.send();real=D.record;calls=[]
@@ -567,6 +585,151 @@ class Dispatch(unittest.TestCase):
         self.assertEqual(proc.returncode,0,proc.stderr)
         self.assertTrue(receipt.exists(),'configured fake adapter did not run')
         self.assertEqual(json.loads(proc.stdout)['lanes'][0]['attempts'][0]['outcome'],'returned-nonzero')
+
+    def test_held_urgent_note_never_buys_steer_ring_behind_queue_reservation(self):
+        self.send();self.run_dispatch()
+        u1=self.send(steer=True)
+        M.hold(self.root,'alpha','owner','review','2020-01-03T00:00:00Z',note=u1['id'])
+        u2=self.send(steer=True)
+        (self.root/'inbox/state'/('note-hold-alpha--'+u2['filename']+'.json')).write_text('malformed')
+        for seconds in (1,300,900):
+            self.assertEqual(self.run_dispatch(seconds)['lanes'][0]['attempts'],[])
+        self.assertEqual(len(self.adapter.calls),1)
+        # Lane hold also prevents an unheld urgent note from buying a steer ring.
+        self.send(steer=True)
+        M.hold(self.root,'alpha','owner','lane-hold','2020-01-03T00:00:00Z')
+        self.assertEqual(self.run_dispatch(901)['lanes'][0]['unread'],0)
+        self.assertEqual(len(self.adapter.calls),1)
+
+    def test_concurrent_and_unknown_urgent_steer_never_duplicates_and_survives_restart(self):
+        import threading
+        self.send();self.run_dispatch()
+        u1=self.send(steer=True)
+        entered,release=threading.Event(),threading.Event()
+        calls,errors=[],[]
+        def ring(*args):
+            calls.append(args);entered.set()
+            if not release.wait(5):raise OSError('fixture release timed out')
+            return {'outcome':'returned-nonzero','path':'codex-native','reason':'socket-write-unknown',
+                    'fallback_count':0,'submission':'unknown'}
+        self.adapter.ring=ring
+        def run():
+            try:self.run_dispatch(1)
+            except BaseException as exc:errors.append(exc)
+        workers=[threading.Thread(target=run,daemon=True) for _ in range(2)]
+        workers[0].start()
+        try:
+            self.assertTrue(entered.wait(3));workers[1].start()
+        finally:
+            release.set()
+            for worker in workers:
+                if worker.ident is not None:worker.join(10)
+        self.assertEqual(errors,[]);self.assertEqual(len(calls),1)
+        self.assertEqual(calls[0][1],'steer');self.assertIn('--ring 2',calls[0][2])
+        # Manual fetch (new epoch) + restart + later ticks never duplicate the steer ring.
+        self.fetch();restarted=ControlledAdapter()
+        for seconds in (2,301,99999):
+            D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=seconds),adapter_factory=lambda *a:restarted)
+        self.assertEqual(restarted.calls,[])
+        custody=D.ring_history(M.ledger_events(self.root),L.resolve(L.read_lanes(self.table),'alpha'))
+        self.assertEqual(sorted(r['ring'] for r in custody['reserved']),[1,2])
+        self.assertEqual(custody['steered'],{u1['id']})
+
+    def test_same_urgent_dedup_survives_settlement_compaction_and_second_distinct_urgent_needs_release(self):
+        from mail_maintenance import maintain
+        first=self.send('x'*20000)
+        os.utime(self.root/'inbox/alpha'/first['filename'],(NOW.timestamp()-2,NOW.timestamp()-2))
+        self.run_dispatch()
+        u1=self.send('y'*20000,steer=True)
+        os.utime(self.root/'inbox/alpha'/u1['filename'],(NOW.timestamp()-1,NOW.timestamp()-1))
+        lane=self.run_dispatch(1)['lanes'][0]
+        self.assertEqual([(a['class'],a['mode'],a['ring']) for a in lane['attempts']],[('urgent','steer',2)])
+        # While steer ring 2 is reserved, a second distinct urgent note coalesces; wrong acks do not release it.
+        u2=self.send('z'*100,steer=True)
+        os.utime(self.root/'inbox/alpha'/u2['filename'],(NOW.timestamp()+2,NOW.timestamp()+2))
+        M.record_consumed(self.root,'alpha',7,'codex',2,now=NOW+dt.timedelta(seconds=2),address='33333333-3333-4333-8333-333333333333')
+        M.record_consumed(self.root,'alpha',6,'codex',2,now=NOW+dt.timedelta(seconds=2),address=ADDRESS)
+        self.assertEqual(self.run_dispatch(3)['lanes'][0]['attempts'],[])
+        # Hold u2 temporarily so we can prove u1 alone cannot re-buy a steer after ring 2 settles + compaction.
+        M.hold(self.root,'alpha','owner','pause-u2','2020-01-03T00:00:00Z',note=u2['id'])
+        # Partial fetch acks ring 2 and reads 'first', leaving u1 unread while queue ring 1 stays reserved.
+        self.assertEqual(self.fetch(ring=2)['read'],[first['id']])
+        maintain(self.root,'alpha',apply=True,now=NOW+dt.timedelta(seconds=5))
+        restarted=ControlledAdapter()
+        for seconds in (6,200,1000):
+            D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=seconds),adapter_factory=lambda *a:restarted)
+        self.assertEqual(restarted.calls,[])
+        # Unhold u2: since ring 2 was released and u2 is a distinct urgent note, u2 buys steer ring 3.
+        (self.root/'inbox/state'/('note-hold-alpha--'+u2['filename']+'.json')).unlink()
+        row=D.dispatch(self.root,lane='alpha',now=NOW+dt.timedelta(seconds=1001),adapter_factory=lambda *a:restarted)['lanes'][0]
+        self.assertEqual([(a['class'],a['mode'],a['ring']) for a in row['attempts']],[('urgent','steer',3)])
+        self.assertEqual(len(restarted.calls),1);self.assertIn('--ring 3',restarted.calls[0][2])
+        # Queue ring 1 is still reserved untouched alongside new steer ring 3; both u1 and u2 are steered.
+        custody=D.ring_history(D.bounded_events(self.root),L.resolve(L.read_lanes(self.table),'alpha'))
+        self.assertEqual(sorted(r['ring'] for r in custody['reserved']),[1,3])
+        self.assertEqual(custody['steered'],{u1['id'],u2['id']})
+
+    def test_freed_not_sent_urgent_steer_retries_same_note_after_cooldown(self):
+        self.send();self.run_dispatch()
+        u1=self.send(steer=True)
+        self.adapter.ring=lambda *a:(self.adapter.calls.append(a),{'outcome':'returned-nonzero','path':'codex-native',
+            'reason':'helper-refused','fallback_count':0,'submission':'unavailable'})[1]
+        first_try=self.run_dispatch(1)['lanes'][0]['attempts'][0]
+        self.assertEqual((first_try['class'],first_try['mode'],first_try['ring'],first_try['custody']),
+                         ('urgent','steer',2,'not-sent'))
+        custody=D.ring_history(M.ledger_events(self.root),L.resolve(L.read_lanes(self.table),'alpha'))
+        self.assertEqual(custody['steered'],set())
+        self.assertEqual([r['ring'] for r in custody['reserved']],[1])
+        self.assertEqual(self.run_dispatch(30)['lanes'][0]['reason'],'not-sent-retry-cooldown')
+        self.adapter.ring=lambda *a:(self.adapter.calls.append(a),{'outcome':'returned-zero','path':'codex-native',
+            'reason':'requested','fallback_count':0,'submission':'submitted'})[1]
+        retry=self.run_dispatch(61)['lanes'][0]['attempts'][0]
+        self.assertEqual((retry['class'],retry['mode'],retry['ring']),('urgent','steer',3))
+        custody=D.ring_history(M.ledger_events(self.root),L.resolve(L.read_lanes(self.table),'alpha'))
+        self.assertEqual(custody['steered'],{u1['id']})
+
+    def test_urgent_steer_honors_waiting_same_target_alias_custody_and_provider_independence(self):
+        self.send();self.run_dispatch()
+        u1=self.send(steer=True)
+        self.adapter.state='waiting'
+        lane=self.run_dispatch(1)['lanes'][0]
+        self.assertEqual((lane['reason'],lane['target_state'],lane['attempts']),('target-waiting','waiting',[]))
+        self.adapter.state='idle'
+        lane=self.run_dispatch(2)['lanes'][0]
+        self.assertEqual([(a['class'],a['mode'],a['ring']) for a in lane['attempts']],[('urgent','steer',2)])
+        # Same native target across generations and case-variant address alias retains exact steered dedup.
+        self.publish(alpha={'active_provider':'claude'})
+        self.publish(alpha={'active_provider':'codex','codex_address':ADDRESS.upper()})
+        custody=D.ring_history(M.ledger_events(self.root),L.resolve(L.read_lanes(self.table),'alpha'),
+                               lanes=L.read_lanes(self.table))
+        self.assertEqual(custody['steered'],{u1['id']})
+        # Different-provider lane (claude) is independent of codex target custody.
+        self.add_lane('gamma','operator','claude','local_33333333-3333-4333-8333-333333333333')
+        self.lane_send('gamma')
+        self.assertEqual([a['ring'] for a in self.lane_dispatch('gamma',3)['attempts']],[1])
+        ug=M.send(self.root,'gamma','sender','topic','urgent',now=NOW,steer=True)
+        os.utime(self.root/'inbox/gamma'/ug['filename'],(NOW.timestamp()+4,NOW.timestamp()+4))
+        self.assertEqual([(a['class'],a['mode'],a['ring']) for a in self.lane_dispatch('gamma',4)['attempts']],
+                         [('urgent','steer',2)])
+        # Unproven transition gap blocks urgent steer fail-closed.
+        other_addr='44444444-4444-4444-8444-444444444444'
+        beta=self.add_lane('beta','operator','codex',other_addr)
+        self.lane_send('beta');self.lane_dispatch('beta',5)
+        # Edit beta route without generation CAS, then move address to delta -> unproven gap.
+        beta['codex_address']='';beta['active_provider']='claude';beta['claude_address']='local_44444444-4444-4444-8444-444444444444'
+        self.add_lane('delta','operator','codex',other_addr.upper(),generation=4)
+        ud=M.send(self.root,'delta','sender','topic','urgent',now=NOW,steer=True)
+        os.utime(self.root/'inbox/delta'/ud['filename'],(NOW.timestamp()+6,NOW.timestamp()+6))
+        self.assertEqual(self.lane_dispatch('delta',6)['reason'],'transition-witness-unproven')
+
+    def test_antigravity_queue_only_later_urgent_coalesces_without_second_queue_ring(self):
+        self.row['active_provider']='antigravity';self.write_table()
+        self.send();self.run_dispatch()
+        self.send(steer=True)
+        self.assertEqual(self.run_dispatch(10)['lanes'][0]['reason'],'ring-lease-active')
+        self.assertEqual(self.run_dispatch(299)['lanes'][0]['reason'],'ring-lease-active')
+        self.assertEqual(self.run_dispatch(300)['lanes'][0]['reason'],'lane-not-consuming-input')
+        self.assertEqual([(c[1],c[-1]) for c in self.adapter.calls],[('queue',1)])
 
 
 if __name__=='__main__': unittest.main()

@@ -220,12 +220,20 @@ file-mail path ([`ops/lib/mail_dispatch.py`](../../ops/lib/mail_dispatch.py),
 [`mail_relay.py`](../../ops/lib/mail_relay.py)) sits beside the Codex watcher
 fence above and composes as follows:
 
-- **One reservation per exact native target.** `ops/mail dispatch` records a
-  `ring-attempt` in the existing ledger before any adapter effect, keyed by a
-  digest of the target's provider and native address, and looks it up across
-  every lane. Ordinary and urgent notes, fetch epochs and restarts share it;
-  urgency only selects `steer` and a shorter alarm lease. Antigravity file
-  transport is queue-only and records the steer request without upgrading it.
+- **One ordinary reservation plus at most one urgent steer per exact native
+  target.** `ops/mail dispatch` records a `ring-attempt` in the existing ledger
+  before any adapter effect, keyed by a digest of the target's provider and
+  native address, and looks it up across every lane. Ordinary notes, fetch
+  epochs and restarts share the one ordinary reservation; an unheld urgent note
+  behind a reserved queue ring on a steer-capable provider may buy at most one
+  distinct `steer` ring (`class` `urgent`) without releasing, replacing or
+  replaying the queue ring, and all later notes of any urgency coalesce while a
+  steer ring is reserved. Each urgent note identity buys at most one such steer
+  ring across restarts, fetch epochs and compaction unless its prior attempt was
+  proved not-sent or not-started; a later distinct urgent note may buy its own
+  only once no steer ring is reserved. Antigravity file transport is queue-only,
+  so urgent notes behind a reserved queue ring coalesce there and shorten the
+  alarm lease without sending a second queue ring.
 - **Explicit settlement.** A reservation is `settled` only by a later
   `ops/mail next --ring N` from the same lane, ring, target, provider and route
   generation; `freed` only by a proven not-sent refusal before any write; and

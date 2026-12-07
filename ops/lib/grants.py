@@ -52,6 +52,8 @@ def env(name, default=None):
 
 
 SOURCE = env("GRANTS_SOURCE", "")
+SOURCE_FORMAT = os.environ.get("GRANTS_SOURCE_FORMAT", "canonical")
+PROVIDERS_SOURCE = os.environ.get("GRANTS_PROVIDERS_SOURCE", "")
 REG = env("GRANTS_REGISTRY", "")
 ORACLE = os.environ.get("GRANTS_ORACLE_KEY", "oracle")
 ACCEPTED = env("GRANTS_ACCEPTED", "")
@@ -77,7 +79,8 @@ AGY_CONTINUED_HEADING = "# AGENTS.md, continued (Antigravity rule-size cap)"
 AGY_FRONTMATTER = "---\ntrigger: always_on\n---\n"
 AGY_RULE_CAP = 24000
 AGY_RULE_SAFE = 23000
-CODEX_GRANTS_MAX_BYTES = 8192
+CODEX_GRANTS_MAX_BYTES = 12288
+CODEX_GRANTS_WARN_BYTES = 10240
 CODEX_INSTRUCTIONS_MAX_BYTES = 28672
 CODEX_CITATION_NOTE = (
     "Citations below reference owner-approved standing grants; "
@@ -87,6 +90,10 @@ AGY_INCLUDE_RE = re.compile(r"@\[[^\]\n]*\]\(")
 TAG_RE = re.compile(r" \[grant:([a-z0-9][a-z0-9-]*)\]$")
 SECTION_RE = re.compile(r"^(Allowed|Limits|Does NOT cover)\b[^\n]*:$")
 MANAGED_LAYERS = ("mdm", "enterpriseManaged", "legacyManagedConfigTomlFromFile", "legacyManagedConfigTomlFromMdm")
+ONE_OFF_MAX_DAYS = 14
+LOG_READ_MAX = 1 << 20
+SURFACE_READ_MAX = 1 << 20
+MEMORY_INDEX_SURFACES = ("MEMORY.md", "memory/MEMORY.md")
 
 
 def sha(text):
@@ -142,6 +149,31 @@ def write_temp(path, content, mode):
     return tmp
 
 
+def generated_backup(path, before, mode):
+    """One transient preimage for this render; an existing/unknown artifact is never overwritten."""
+    if before is None:
+        return None
+    backup = path + ".bak-current-grants"
+    tmp = write_temp(backup, before, mode)
+    try:
+        os.link(tmp, backup)  # exclusive creation, including a dangling-symlink collision
+    except FileExistsError:
+        raise Fail("pending generated backup already exists; preserve it and diagnose the interrupted render: %s" % backup)
+    finally:
+        os.unlink(tmp)
+    return backup
+
+
+def finish_generated_backup(backup, before, mode):
+    """Remove only this call's exact preimage after its requested consistency checks passed."""
+    if backup is None:
+        return
+    st = os.lstat(backup)
+    if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != mode or current(backup) != before:
+        raise Fail("generated backup changed; preserved for owner disposition: %s" % backup)
+    os.unlink(backup)
+
+
 def current(path):
     """The file's text exactly as stored (no newline translation), or None."""
     try:
@@ -160,6 +192,24 @@ def replace_if_unchanged(tmp, path, expected):
 
 
 # ---- source and registry --------------------------------------------------------------------------------------------
+class GrantRegistry(dict):
+    """Existing registry entries plus verified role metadata; no independent registry or authority source."""
+    def __init__(self, entries, roles=None):
+        super().__init__(entries)
+        self.roles = dict(roles) if roles is not None else None
+
+
+def registry_from_lanes(rows):
+    supported = {k: r for k, r in rows.items() if r["role"] in ("operator", "oracle", "bridge")}
+    return GrantRegistry({k: (r["name"], r["home"]) for k, r in supported.items()},
+                         {k: r["role"] for k, r in supported.items()})
+
+
+def ordinary_actor_keys(reg):
+    roles = getattr(reg, "roles", None)
+    return [k for k in reg if roles is None or roles.get(k) in ("operator", "oracle")]
+
+
 def registry():
     """{key: (name, home)} from REGISTRY.tsv, or the strict LANES table once schema v1 is active."""
     reg = {}
@@ -174,7 +224,7 @@ def registry():
         from mail_lanes import read_lanes
         try:
             rows = read_lanes(lane_path)
-            reg = {k: (r['name'], r['home']) for k, r in rows.items() if r['role'] in ('operator', 'oracle')}
+            reg = registry_from_lanes(rows)
         except (OSError, ValueError):
             raise Fail('strict LANES metadata unavailable', E_USAGE)
         if ORACLE not in reg or rows[ORACLE]['role'] != 'oracle':
@@ -227,6 +277,37 @@ def fence(lines, i, where):
     return "\n".join(lines[i + 1:j]), j + 1
 
 
+def expand_provider_references(text, path=None):
+    """Resolve only explicit source placeholders from the adopter's one configured provider source."""
+    placeholders = {"{providers}": "providers", "{data_limits}": "data-limits"}
+    needed = [k for k in placeholders if k in text]
+    if not needed:
+        return text
+    source = PROVIDERS_SOURCE if path is None else path
+    if not source:
+        raise Fail("source uses provider references but grants_providers_source is not configured", E_USAGE)
+    try:
+        with open(source, encoding="utf-8") as f:
+            providers = f.read()
+    except (OSError, UnicodeError):
+        raise Fail("configured provider source is unreadable", E_USAGE)
+    for token in needed:
+        block = between_optional(providers, placeholders[token])
+        if block is None:
+            raise Fail("configured provider source lacks required reference block", E_USAGE)
+        lines = block.strip().splitlines()
+        if lines and lines[0] == "~~~text":
+            value, end = fence(lines, 0, "provider reference")
+            if end != len(lines):
+                raise Fail("configured provider source has trailing reference content", E_USAGE)
+        else:
+            value = block.strip()
+        if not value.strip() or "\n" in value.strip():
+            raise Fail("configured provider source reference must contain one text line", E_USAGE)
+        text = text.replace(token, value.strip())
+    return text
+
+
 def parse_source(path=None):
     path = path or SOURCE
     try:
@@ -234,18 +315,95 @@ def parse_source(path=None):
             text = f.read()
     except OSError:
         raise Fail("source: cannot read %s" % path, E_USAGE)
-    return parse_text(text)
+    return parse_text(expand_provider_references(text), source_format=SOURCE_FORMAT)
 
 
-def parse_text(text):
+def parse_iso_date(s):
+    """Parse a strict calendar YYYY-MM-DD date, or return None if malformed/impossible."""
+    if not isinstance(s, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:
+        return datetime.date(int(s[0:4]), int(s[5:7]), int(s[8:10]))
+    except ValueError:
+        return None
+
+
+def parse_shared_exclusions(raw):
+    """Parse top-level <!-- exclusions:begin --> ... <!-- exclusions:end --> bullets.
+
+    Retains exact clause byte text and [only: keys] applicability; no macro syntax.
+    """
+    items = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        if not line.startswith("- "):
+            raise Fail("source: shared exclusions must be '- ' bullet lines: %s" % line[:60], E_USAGE)
+        body = line[2:].rstrip("\r")
+        if not body.strip():
+            raise Fail("source: empty bullet in shared exclusions", E_USAGE)
+        only = None
+        text = body
+        if body.startswith("[only:"):
+            m = re.match(r"^\[only:([^\]]*)\](.*)$", body)
+            if not m:
+                raise Fail("source: unclosed [only:] tag in shared exclusions: %s" % body[:60], E_USAGE)
+            only = [x.strip() for x in m.group(1).split(",")]
+            rest = m.group(2)
+            text = rest[1:] if rest.startswith(" ") else rest.lstrip(" ")
+        items.append({
+            "raw": body,
+            "text": text,
+            "only": only,
+            "bytes": len(text.encode("utf-8")),
+        })
+    return items
+
+
+def shared_exclusions_for(src, key):
+    """Exact shared exclusion clause texts applicable to registry key, in source order."""
+    out = []
+    for item in src.get("shared_exclusions") or []:
+        if item["only"] is None or key in item["only"]:
+            if item["text"] not in out:
+                out.append(item["text"])
+    return out
+
+
+def grant_legacy_reasons(g):
+    """Explicit compatibility gaps for a grant; empty list means typed lifecycle metadata is complete."""
+    reasons = []
+    if g.get("kind") is None:
+        reasons.append("missing_kind")
+    if g.get("expires") == "never":
+        reasons.append("legacy_expires_never")
+    if g.get("legacy_implicit_standing"):
+        reasons.append("legacy_implicit_standing")
+    if any("@include" in b for s in g.get("sections") or [] for b in s.get("bullets") or []):
+        reasons.append("legacy_include")
+    return reasons
+
+
+def parse_text(text, *, source_format="canonical"):
     """Parse already-bounded source text without reopening a caller-owned path."""
     if not isinstance(text, str):
         raise Fail("source: expected text", E_USAGE)
-    src = {"sha": sha(text), "baselines": {}, "agy_preamble": None, "grants": []}
+    if source_format not in ("canonical", "legacy-standing"):
+        raise Fail("source format must be canonical or explicitly opted-in legacy-standing", E_USAGE)
+    src = {"source_format": source_format,
+        "sha": sha(text),
+        "baselines": {},
+        "agy_preamble": None,
+        "shared_exclusions": [],
+        "shared_exclusions_raw": None,
+        "grants": [],
+    }
     for line in between(text, "baselines").splitlines():
         c = [x.strip() for x in line.strip().strip("|").split("|")]
         if len(c) == 4 and re.fullmatch(r"[0-9a-f]{64}", c[1]):
             src["baselines"][c[1]] = {"cli": c[0], "bytes": c[2], "verified": c[3]}
+        elif len(c) == 5 and re.fullmatch(r"[0-9a-f]{64}", c[1]) and re.fullmatch(r"[0-9a-f]{64}", c[2]):
+            src["baselines"][c[2]] = {"cli": c[0], "cli_sha": c[1], "bytes": c[3], "verified": c[4]}
     pre = between(text, "preamble").splitlines()
     if "~~~text" not in pre:
         raise Fail("source: the preamble block has no ~~~text fence", E_USAGE)
@@ -256,19 +414,46 @@ def parse_text(text):
         if "~~~text" not in ap:
             raise Fail("source: the agy-preamble block has no ~~~text fence", E_USAGE)
         src["agy_preamble"], _ = fence(ap, ap.index("~~~text"), "agy-preamble")
-    chunks = re.split(r"^### grant: *", between(text, "grants"), flags=re.M)
+    grants_raw = between(text, "grants")
+    if re.search(r"<!-- exclusions:(?:begin|end)", grants_raw):
+        raise Fail("source: shared exclusions block must be top-level, outside grants", E_USAGE)
+    excl_raw = between_optional(text, "exclusions")
+    if excl_raw is not None:
+        src["shared_exclusions_raw"] = excl_raw
+        src["shared_exclusions"] = parse_shared_exclusions(excl_raw)
+    chunks = re.split(r"^### grant: *", grants_raw, flags=re.M)
     if chunks[0].strip():
         raise Fail("source: text before the first '### grant:' in the grants block", E_USAGE)
     for chunk in chunks[1:]:
-        src["grants"].append(parse_grant(chunk))
+        grant = parse_grant(chunk)
+        if source_format == "legacy-standing" and grant.get("kind") is None and grant.get("expires") is None:
+            # This explicitly selected older schema had implicit standing duration.
+            # Preserve that old meaning as a reported migration gap; never classify it as a new general grant.
+            grant["expires"] = "standing"
+            grant["legacy_implicit_standing"] = True
+        src["grants"].append(grant)
     return src
 
 
 def parse_grant(chunk):
     lines = chunk.split("\n")
     gid = lines[0].strip()
-    g = {"id": gid, "title": "", "actors": [], "codex": None, "codex_reason": "", "agy": None, "agy_reason": "",
-         "agy_text": None, "words": [], "sections": [], "claude": None, "expires": None}
+    g = {
+        "id": gid,
+        "title": "",
+        "actors": [],
+        "kind": None,
+        "codex": None,
+        "codex_reason": "",
+        "agy": None,
+        "agy_reason": "",
+        "agy_text": None,
+        "words": [],
+        "sections": [],
+        "claude": None,
+        "expires": None,
+        "why_new_id": None,
+    }
     i, cur = 1, None
     while i < len(lines):
         line = lines[i]
@@ -309,6 +494,10 @@ def parse_grant(chunk):
                 g["title"] = v
             elif k == "actors":
                 g["actors"] = [a.strip() for a in v.split(",") if a.strip()]
+            elif k == "kind":
+                if g["kind"] is not None:
+                    raise Fail("grant %s: duplicate kind field" % gid, E_USAGE)
+                g["kind"] = v
             elif k == "codex":
                 g["codex"] = v.split()[0].lower() == "yes" if v else None
                 g["codex_reason"] = v
@@ -317,7 +506,13 @@ def parse_grant(chunk):
                 g["agy"] = True if tok == "yes" else (False if tok == "no" else "invalid")
                 g["agy_reason"] = v
             elif k == "expires":
+                if g["expires"] is not None:
+                    raise Fail("grant %s: duplicate expires field" % gid, E_USAGE)
                 g["expires"] = v
+            elif k == "why-new-id":
+                if g["why_new_id"] is not None:
+                    raise Fail("grant %s: duplicate why-new-id field" % gid, E_USAGE)
+                g["why_new_id"] = v
             elif k == "words":
                 parts = [p.strip() for p in v.split(" | ", 2)]
                 if len(parts) != 3:
@@ -331,21 +526,39 @@ def parse_grant(chunk):
     return g
 
 
-def expired(g):
-    return g["expires"] not in (None, "never") and g["expires"] < TODAY
+def expired(g, today=None):
+    exp = g.get("expires")
+    if exp in (None, "never", "standing"):
+        return False
+    ref = TODAY if today is None else today
+    return exp < ref
 
 
-def live(src):
+def live(src, today=None):
     """The grants that render: every grant that has not expired."""
-    return [g for g in src["grants"] if not expired(g)]
+    return [g for g in src["grants"] if not expired(g, today=today)]
+
+
+def expired_journal_lines(src, today=None):
+    """One journal-ready line per expired grant (printed at actual renders; never mutates any journal)."""
+    ref = TODAY if today is None else today
+    out = []
+    for g in src["grants"]:
+        if expired(g, today=ref):
+            kind = g.get("kind") or "legacy"
+            out.append(
+                "journal: %s expired grant %s (%s; expired %s; dropped from live render)" % (
+                    ref, g["id"], kind, g["expires"])
+            )
+    return out
 
 
 def expand(actors, reg, *, oracle=None):
     oracle = ORACLE if oracle is None else oracle
     out = []
     for a in actors:
-        if a == "operators":
-            out += [k for k in reg if k != oracle]
+        if a in ("operators", "lanes"):
+            out += [k for k in ordinary_actor_keys(reg) if k != oracle]
         elif a == "oracle":
             out.append(oracle)
         else:
@@ -368,6 +581,20 @@ def validate(src, reg, *, oracle=None):
             errs.append("agy-preamble must not contain @[...](...) includes")
     if any(g["agy"] is True for g in src["grants"]) and ap is None:
         errs.append("agy: yes grants require an <!-- agy-preamble:begin --> ... <!-- agy-preamble:end --> block")
+    for item in src.get("shared_exclusions") or []:
+        if not item["text"].strip():
+            errs.append("shared exclusions: bullet text must not be empty")
+        if "@include" in item["raw"] or "[no-include]" in item["raw"]:
+            errs.append("shared exclusions: @include and [no-include] are not allowed")
+        if item["text"].startswith("[only:"):
+            errs.append("shared exclusions: repeated [only:] prefix is not allowed")
+        if item["only"] is not None:
+            if not item["only"] or any(not k for k in item["only"]):
+                errs.append("shared exclusions: [only:] must name one or more exact registry keys")
+            else:
+                for k in item["only"]:
+                    if k not in reg:
+                        errs.append("shared exclusions: [only: %s] names an unknown registry key" % k)
     byid = {g["id"]: g for g in src["grants"]}
     for g in src["grants"]:
         p = "grant %s: " % g["id"]
@@ -378,7 +605,7 @@ def validate(src, reg, *, oracle=None):
         if not g["actors"]:
             errs.append(p + "no actors")
         for a in g["actors"]:
-            if a not in ("operators", "oracle") and a not in reg:
+            if a not in ("operators", "lanes", "oracle") and a not in reg:
                 errs.append(p + "actor '%s' is not operators, oracle or a registry key" % a)
         if g["codex"] is None:
             errs.append(p + "codex: must start with yes or no")
@@ -395,23 +622,62 @@ def validate(src, reg, *, oracle=None):
                     errs.append(p + "Antigravity text must not contain @[...](...) includes")
         elif g["agy_text"] is not None:
             errs.append(p + "agy is not yes, so it must not carry an Antigravity block")
-        if not g["expires"] or not (g["expires"] == "never" or re.fullmatch(r"\d{4}-\d{2}-\d{2}", g["expires"])):
-            errs.append(p + "expires: must be YYYY-MM-DD or never")
+        if g.get("why_new_id") is not None and not g["why_new_id"].strip():
+            errs.append(p + "why-new-id: must be a non-empty factual explanation")
         if not g["words"]:
             errs.append(p + "no words (the owner's verbatim grant)")
-        c = g["claude"]
+        word_dates = []
+        words_dates_valid = True
+        for w in g["words"]:
+            wd = parse_iso_date(w["date"])
+            if wd is None:
+                errs.append(p + "words date '%s' is not a valid calendar YYYY-MM-DD date" % w["date"])
+                words_dates_valid = False
+            else:
+                word_dates.append(wd)
+        kind = g.get("kind")
+        exp = g.get("expires")
+        if kind is not None:
+            if kind not in ("general", "one-off"):
+                errs.append(p + "kind: must be general or one-off")
+            if not exp:
+                errs.append(p + "expires: must be standing or YYYY-MM-DD")
+            elif exp == "never":
+                errs.append(p + "expires: typed grant must use standing or YYYY-MM-DD (not legacy 'never')")
+            elif exp == "standing":
+                if kind == "one-off":
+                    errs.append(p + "one-off grant requires a finite YYYY-MM-DD expires date (within %d calendar days of newest words date)" % ONE_OFF_MAX_DAYS)
+            else:
+                exp_date = parse_iso_date(exp)
+                if exp_date is None:
+                    errs.append(p + "expires: invalid or impossible YYYY-MM-DD date '%s'" % exp)
+                elif kind == "one-off" and word_dates and words_dates_valid:
+                    newest = max(word_dates)
+                    delta = (exp_date - newest).days
+                    if delta < 0:
+                        errs.append(p + "one-off expires (%s) precedes newest words date (%s)" % (exp, newest.isoformat()))
+                    elif delta > ONE_OFF_MAX_DAYS:
+                        errs.append(p + "one-off expires (%s) is %d calendar days after newest words date (%s); max is %d" % (
+                            exp, delta, newest.isoformat(), ONE_OFF_MAX_DAYS))
+        else:
+            # Explicit legacy read-compatibility: preserve finite dates and legacy 'never' without auto-classifying.
+            if not exp:
+                errs.append(p + "expires: must be YYYY-MM-DD or never")
+            elif exp == "standing" and not (src.get("source_format") == "legacy-standing" and g.get("legacy_implicit_standing")):
+                errs.append(p + "expires: standing requires '- kind: general'")
+            elif exp not in ("never", "standing") and parse_iso_date(exp) is None:
+                errs.append(p + "expires: must be YYYY-MM-DD or never (invalid date '%s')" % exp)
+        c = claude_text(g, src) if kind in ("general", "one-off") else g["claude"]
         if not c:
             errs.append(p + "no Claude text")
             continue
         if "\n" in c or "[grant:" in c:
             errs.append(p + "Claude text must be one line without a [grant:] tag")
         for w in g["words"]:
-            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", w["date"]):
-                errs.append(p + "words date '%s'" % w["date"])
             if w["quote"] not in c:
                 errs.append(p + "quote not verbatim in the Claude text: %s..." % w["quote"][:40])
         kinds = [s["kind"] for s in g["sections"]]
-        if g["codex"]:
+        if g["codex"] or kind is not None:
             if not any(s["bullets"] for s in g["sections"] if s["kind"] == "Allowed"):
                 errs.append(p + "codex: yes needs an Allowed list")
             if "Does NOT cover" not in kinds:
@@ -419,21 +685,33 @@ def validate(src, reg, *, oracle=None):
             keys = expand(g["actors"], reg, oracle=oracle)
             for s in g["sections"]:
                 for b in s["bullets"]:
-                    m = re.match(r"\[only: *([^\]]+)\]", b)
+                    m = re.match(r"\[only: *([^\]]*)\]", b)
                     if m:
-                        for k in [x.strip() for x in m.group(1).split(",")]:
-                            if k not in keys:
-                                errs.append(p + "[only: %s] names a key outside the actors" % k)
-                    if "@include" in b and not re.fullmatch(r"@include +\S+", b):
-                        errs.append(p + "'%s': @include stands alone (no [only:] or [no-include])" % b[:60])
-                    m = re.fullmatch(r"@include +(\S+)", b)
-                    if m:
-                        t = byid.get(m.group(1))
-                        if not t or s["kind"] != "Does NOT cover":
-                            errs.append(p + "@include %s: unknown grant or not in Does NOT cover" % m.group(1))
-                        elif any(re.fullmatch(r"@include +\S+", x) for ts in t["sections"] for x in ts["bullets"]):
-                            errs.append(p + "@include %s: nested includes are not supported" % m.group(1))
-        elif g["sections"]:
+                        only_keys = [x.strip() for x in m.group(1).split(",")]
+                        if not only_keys or any(not k for k in only_keys):
+                            errs.append(p + "[only:] must name one or more actor keys")
+                        else:
+                            for k in only_keys:
+                                if k not in keys:
+                                    errs.append(p + "[only: %s] names a key outside the actors" % k)
+                    if "@include" in b:
+                        if kind is not None:
+                            errs.append(
+                                p + "@include is retired for typed grants; move repeated exclusions to top-level "
+                                "## Shared exclusions (<!-- exclusions:begin --> ... <!-- exclusions:end -->) "
+                                "and keep only grant-specific items in Does NOT cover"
+                            )
+                            continue
+                        if not re.fullmatch(r"@include +\S+", b):
+                            errs.append(p + "'%s': @include stands alone (no [only:] or [no-include])" % b[:60])
+                        else:
+                            m = re.fullmatch(r"@include +(\S+)", b)
+                            t = byid.get(m.group(1))
+                            if not t or s["kind"] != "Does NOT cover":
+                                errs.append(p + "@include %s: unknown grant or not in Does NOT cover" % m.group(1))
+                            elif any(re.fullmatch(r"@include +\S+", x) for ts in t["sections"] for x in ts["bullets"]):
+                                errs.append(p + "@include %s: nested includes are not supported" % m.group(1))
+        elif g["sections"] and kind is None:
             errs.append(p + "codex: no, so it must not carry Codex clauses")
     if errs:
         raise Fail("source invalid:\n  " + "\n  ".join(errs), E_USAGE)
@@ -446,8 +724,36 @@ def load():
 
 
 # ---- Claude ---------------------------------------------------------------------------------------------------------
-def claude_entry(g):
-    return "%s [grant:%s]" % (g["claude"], g["id"])
+def claude_text(g, src):
+    """Typed grants derive Claude's independent entry from the canonical clauses, never hand-maintained prose."""
+    if g.get("kind") is None:
+        return g["claude"]
+    def labelled(bullet):
+        b = re.sub(r"^\[no-include\] *", "", bullet)
+        m = re.match(r"^\[only: *([^\]]+)\] *(.*)$", b)
+        return ("(only actor keys %s) %s" % (m.group(1), m.group(2))) if m else b
+    words = "; ".join('%s; %s: "%s"' % (w["date"], w["prov"], w["quote"]) for w in g["words"])
+    actors = []
+    for actor in g["actors"]:
+        actors.append("operator-role actors in the configured registry, excluding the primary Oracle" if actor in ("operators", "lanes")
+                      else "the jointly verified active primary Oracle" if actor == "oracle"
+                      else "the exact configured actor key " + actor)
+    parts = [g["title"] + " (the owner's verbatim words: " + words + ").",
+             "Applies only to: " + "; ".join(actors) + "."]
+    if g.get("expires") not in (None, "standing", "never"):
+        parts.append("Expires: " + g["expires"] + ".")
+    for section in g["sections"]:
+        if section["bullets"]:
+            parts.append(section["header"] + " " + " ".join("(%d) %s" % (i + 1, labelled(b))
+                         for i, b in enumerate(section["bullets"])))
+    shared = src.get("shared_exclusions") or []
+    if shared:
+        parts.append("Shared exclusions (also apply to this entry): " + " ".join(labelled(item["raw"]) for item in shared))
+    return " ".join(parts)
+
+
+def claude_entry(g, src):
+    return "%s [grant:%s]" % (claude_text(g, src), g["id"])
 
 
 def claude_head(text):
@@ -456,7 +762,7 @@ def claude_head(text):
 
 
 def claude_set_sha(src):
-    return sha("\n".join(claude_entry(g) for g in live(src)))
+    return sha("\n".join(claude_entry(g, src) for g in live(src)))
 
 
 def json_style(raw, data):
@@ -606,8 +912,8 @@ def claude_plan(src, data, prune=False):
     grants = live(src)
     byid = {g["id"]: g for g in grants}
     gone = {g["id"] for g in src["grants"] if expired(g)}
-    legacy = {g["claude"]: g["id"] for g in grants}  # an expired grant's untagged copy is the owner's to remove
-    heads = {claude_head(g["claude"]): g["id"] for g in grants}
+    legacy = {claude_text(g, src): g["id"] for g in grants}  # an expired grant's untagged copy is the owner's to remove
+    heads = {claude_head(claude_text(g, src)): g["id"] for g in grants}
     seen, out, changes, problems = set(), [], [], []
     for e in allow:
         m = TAG_RE.search(e)
@@ -632,14 +938,14 @@ def claude_plan(src, data, prune=False):
             changes.append("dropped a duplicate of %s" % gid)
             continue
         seen.add(gid)
-        want = claude_entry(byid[gid])
+        want = claude_entry(byid[gid], src)
         if e != want:
             changes.append("tagged %s (identical untagged text)" % gid if not m else
                            "updated %s (live text sha %s differed)" % (gid, short(sha(e))))
         out.append(want)
     for g in grants:
         if g["id"] not in seen:
-            out.append(claude_entry(g))
+            out.append(claude_entry(g, src))
             changes.append("added %s" % g["id"])
     return out, changes, problems
 
@@ -688,7 +994,7 @@ def render_claude(src, path, dry=False, prune=False):
         b.pop("autoMode", None)
     if a != b:
         raise Fail("claude: internal check failed (a key outside autoMode.allow would change); nothing written")
-    texts = {g["claude"] for g in src["grants"]}
+    texts = {claude_text(g, src) for g in src["grants"]}
 
     def keep(entries):
         return [e for e in entries if not TAG_RE.search(e) and e not in texts]
@@ -699,16 +1005,23 @@ def render_claude(src, path, dry=False, prune=False):
     mode = os.stat(path).st_mode & 0o7777 if raw is not None else 0o600
     bak = None
     if raw is not None:
-        bak = "%s.bak-%s-grants" % (path, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
-        os.replace(write_temp(bak, raw, mode), bak)
+        bak = generated_backup(path, raw, mode)
     tmp = write_temp(path, out, mode)
     try:
         json.loads(current(tmp))
     except ValueError:
         os.unlink(tmp)
         raise Fail("claude: the new file does not parse; nothing written")
-    replace_if_unchanged(tmp, path, raw)
-    print("claude: written (%sset %s)" % ("backup %s; " % bak if bak else "", short(claude_set_sha(src))))
+    try:
+        replace_if_unchanged(tmp, path, raw)
+        if current(path) != out or not side_ok(claude_state(src, path)):
+            raise Fail("Claude written settings failed consistency readback")
+    except BaseException:
+        if current(path) == out:
+            rollback(path, bak, raw, out)
+        raise
+    finish_generated_backup(bak, raw, mode)
+    print("claude: written (checked; transient backup removed; set %s)" % short(claude_set_sha(src)))
     log("render-claude", "claude", "*", "written", claude_set_sha(src))
     return E_OK
 
@@ -831,6 +1144,11 @@ def codex_citation(w):
     return "%s; %s" % (w["date"], w["prov"])
 
 
+def shared_exclusions_text(src, key):
+    bullets = shared_exclusions_for(src, key)
+    return "\n".join(["## Shared exclusions", ""] + ["- " + b for b in bullets]) if bullets else ""
+
+
 def codex_expected_clauses(src, reg, key):
     """Structured source-to-render clause map for key's applicable live Codex grants."""
     out = []
@@ -855,6 +1173,9 @@ def verify_codex_clauses(src, reg, key, text):
     expected = codex_expected_clauses(src, reg, key)
     if expected and CODEX_CITATION_NOTE not in text:
         raise Fail("codex %s: internal check failed (citation explanation missing)" % key)
+    exclusions = shared_exclusions_text(src, key)
+    if exclusions and exclusions not in text:
+        raise Fail("codex %s: shared exclusions differ from source" % key)
     lines = text.split("\n")
     if "The owner's words (verbatim):" in lines:
         raise Fail("codex %s: internal check failed (verbatim quote header present in citation projection)" % key)
@@ -871,7 +1192,7 @@ def verify_codex_clauses(src, reg, key, text):
             "",
             "The owner's words (cited): " + "; ".join(item["citations"]),
         ]
-        if item["expires"] != "never":
+        if item["expires"] not in ("never", "standing"):
             want_chunk += ["", "Expires: %s." % item["expires"]]
         for header, bullets in item["sections"]:
             want_chunk += ["", header] + ["- " + b for b in bullets]
@@ -891,6 +1212,9 @@ def codex_grants_text(src, reg, key):
     parts = [pre.rstrip("\n")]
     if expected:
         parts.append(CODEX_CITATION_NOTE + "\nSource SHA256: " + src["sha"])
+        exclusions = shared_exclusions_text(src, key)
+        if exclusions:
+            parts.append(exclusions)
     used = []
     for item in expected:
         used.append(item["id"])
@@ -899,7 +1223,7 @@ def codex_grants_text(src, reg, key):
             "",
             "The owner's words (cited): " + "; ".join(item["citations"]),
         ]
-        if item["expires"] != "never":
+        if item["expires"] not in ("never", "standing"):
             lines += ["", "Expires: %s." % item["expires"]]
         for header, bullets in item["sections"]:
             lines += ["", header] + ["- " + b for b in bullets]
@@ -1251,8 +1575,11 @@ def _read_instruction_bytes(path):
     if os.path.isdir(path):
         raise Fail("instruction path %s is a directory" % path)
     try:
+        size = os.stat(path).st_size
+        if size > CODEX_INSTRUCTIONS_MAX_BYTES:
+            return size  # already over budget; never load an arbitrarily large instruction file
         with open(path, "rb") as f:
-            raw = f.read()
+            raw = f.read(CODEX_INSTRUCTIONS_MAX_BYTES + 1)
     except OSError as e:
         raise Fail("cannot read instruction file %s (%s)" % (path, type(e).__name__))
     try:
@@ -1348,8 +1675,10 @@ def check_codex_home_aliases(src, reg, keys):
 
 def codex_targets(src, reg):
     """Registry keys whose home gets (or must lose) a managed Codex block."""
-    keys = [k for k in reg if codex_grants(src, reg, k)]
+    keys = [k for k in ordinary_actor_keys(reg) if codex_grants(src, reg, k)]
     for k, (_, home) in reg.items():
+        if k not in ordinary_actor_keys(reg):
+            continue
         if k in keys:
             continue
         try:
@@ -1515,8 +1844,7 @@ def execute_codex_plan(plan, src, out_dir=None, readback=True):
     try:
         if not config_unchanged:
             if before_config is not None:
-                bak_config = "%s.bak-%s-grants" % (config_path, datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
-                os.replace(write_temp(bak_config, before_config, config_mode), bak_config)
+                bak_config = generated_backup(config_path, before_config, config_mode)
             tmp_config = write_temp(config_path, new_config, config_mode)
         if not agents_unchanged:
             if before_agents is not None:
@@ -1604,7 +1932,8 @@ def execute_codex_plan(plan, src, out_dir=None, readback=True):
             pass
     print(tag + ("; written and resolved: " + why if why else "; written (not read back): " + dest))
     if bak_config:
-        print("codex %s: backup %s" % (key, bak_config))
+        finish_generated_backup(bak_config, before_config, config_mode)
+        print("codex %s: requested consistency checks passed; transient backup removed" % key)
     log("render-codex", "codex", key, "written" if why else "written-noreadback", sha(policy) if policy else "-",
         "baseline=" + (base["sha"] if base else "-"))
     return E_OK
@@ -1619,6 +1948,9 @@ def render_codex_batch(src, reg, keys, out_dir=None, dry=False, readback=True):
     plans = [plan_codex_target(src, reg, k, out_dir=out_dir) for k in keys]
     warned = set()
     for p in plans:
+        if p["grants_bytes"] >= CODEX_GRANTS_WARN_BYTES:
+            print("codex: warning: %s grant text is %d bytes (warning %d; hard cap %d)" % (
+                p["key"], p["grants_bytes"], CODEX_GRANTS_WARN_BYTES, CODEX_GRANTS_MAX_BYTES))
         for w in (p["base"] or {}).get("warn", []):
             if w not in warned:
                 print("codex: warning: " + w)
@@ -1647,6 +1979,9 @@ def render_codex(src, reg, key, out_dir=None, dry=False, readback=True):
         raise Fail("codex: '%s' is not a registry key" % key, E_USAGE)
     check_codex_home_aliases(src, reg, [key])
     plan = plan_codex_target(src, reg, key, out_dir=out_dir)
+    if plan["grants_bytes"] >= CODEX_GRANTS_WARN_BYTES:
+        print("codex: warning: %s grant text is %d bytes (warning %d; hard cap %d)" % (
+            key, plan["grants_bytes"], CODEX_GRANTS_WARN_BYTES, CODEX_GRANTS_MAX_BYTES))
     for w in (plan["base"] or {}).get("warn", []):
         print("codex: warning: " + w)
     if dry:
@@ -1798,6 +2133,8 @@ def cmd_check_instructions(args, src, reg):
         bad |= not ok
         layer_desc = ", ".join("%s=%d" % (x["kind"], x["bytes"]) for x in chain["layers"]) or "none"
         notes = []
+        if grants_ok and grants_bytes >= CODEX_GRANTS_WARN_BYTES:
+            notes.append("warning: grants text %d >= %d" % (grants_bytes, CODEX_GRANTS_WARN_BYTES))
         if not grants_ok:
             notes.append("grants text %d > %d" % (grants_bytes, CODEX_GRANTS_MAX_BYTES))
         if not chain_ok:
@@ -1805,7 +2142,7 @@ def cmd_check_instructions(args, src, reg):
         if not override_ok:
             notes.append("project override shadows AGENTS.md")
         if findings:
-            if not ok:
+            if not ok or notes:
                 out.append("- grants: codex-instructions %s: %s (grants %d/%d bytes; chain %d/%d bytes; layers: %s)" % (
                     k, "; ".join(notes), grants_bytes, CODEX_GRANTS_MAX_BYTES,
                     chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES, layer_desc))
@@ -1840,11 +2177,14 @@ def agy_grants_text(src, reg, key):
     name, home = reg[key]
     pre = src["agy_preamble"].replace("{key}", key).replace("{name}", name).replace("{home}", home)
     parts, used = [pre.rstrip("\n")], []
+    exclusions = shared_exclusions_text(src, key)
+    if agy_grants(src, reg, key) and exclusions:
+        parts.append(exclusions)
     for g in agy_grants(src, reg, key):
         used.append(g["id"])
         lines = ["### Grant `%s`: %s" % (g["id"], g["title"]), "", "The owner's words (verbatim):"]
         lines += ['- "%s" (%s; %s)' % (w["quote"], w["date"], w["prov"]) for w in g["words"]]
-        if g["expires"] != "never":
+        if g["expires"] not in ("never", "standing"):
             lines += ["", "Expires: %s." % g["expires"]]
         lines += ["", g["agy_text"].strip("\n")]
         parts.append("\n".join(lines))
@@ -2059,8 +2399,10 @@ def safe_agy_target(path, root):
 
 def agy_targets(src, reg):
     """Registry keys whose home gets (or must lose) a managed Antigravity projection."""
-    keys = [k for k in reg if agy_grants(src, reg, k)]
+    keys = [k for k in ordinary_actor_keys(reg) if agy_grants(src, reg, k)]
     for k, (_, home) in reg.items():
+        if k not in ordinary_actor_keys(reg):
+            continue
         if k in keys:
             continue
         agents_p = os.path.join(home, "AGENTS.md")
@@ -2455,6 +2797,7 @@ def cmd_gate(src, reg, key, side):
 
 def cmd_check(args, src, reg):
     side, actor, resolve, findings = "all", None, True, False
+    require_accepted = False
     i = 0
     while i < len(args):
         a = args[i]
@@ -2468,6 +2811,8 @@ def cmd_check(args, src, reg):
             resolve = False
         elif a == "--findings":
             findings = True
+        elif a == "--require-accepted":
+            require_accepted = True
         elif a == "--gate" and i + 2 < len(args):
             return cmd_gate(src, reg, args[i + 1], args[i + 2])
         else:
@@ -2486,7 +2831,7 @@ def cmd_check(args, src, reg):
     if side in ("all", "claude"):
         st = claude_state(src, CLAUDE_SETTINGS)
         acc = accepted("claude", "*", claude_set_sha(src))
-        bad |= not side_ok(st)
+        bad |= not side_ok(st) or (require_accepted and bool(live(src)) and acc[0] is not True)
         if findings:
             for k in ("rendered", "resolved"):
                 if st[k][0] is False:
@@ -2506,7 +2851,7 @@ def cmd_check(args, src, reg):
                 continue
             st = codex_state(src, reg, k, resolve)
             acc = accepted("codex", k, st["sha"]) if st["sha"] else (None, "-")
-            bad |= not side_ok(st, resolve)
+            bad |= not side_ok(st, resolve) or (require_accepted and bool(st.get("sha")) and acc[0] is not True)
             if findings:
                 for n in ("rendered", "resolved"):
                     if st[n][0] is False:
@@ -2536,7 +2881,7 @@ def cmd_check(args, src, reg):
                 continue
             st = agy_state(src, reg, k, resolve)
             acc = accepted("agy", k, st["sha"]) if st["sha"] else (None, "-")
-            bad |= not side_ok(st, resolve)
+            bad |= not side_ok(st, resolve) or (require_accepted and bool(st.get("sha")) and acc[0] is not True)
             if findings:
                 for n in ("rendered", "resolved"):
                     if st[n][0] is False:
@@ -2556,6 +2901,79 @@ def cmd_check(args, src, reg):
     if out:
         print("\n".join(out))
     return E_FINDINGS if bad else E_OK
+
+
+def expected_load_probe(src, reg, actor):
+    grants = codex_grants(src, reg, actor)
+    if not grants:
+        raise Fail("probe: no Codex grant applies to this actor", E_USAGE)
+    final = grants[-1]
+    exclusions = [b for section in final["sections"] if section["kind"] == "Does NOT cover"
+                  for b in grant_bullets(src, final, section, actor)]
+    if not exclusions:
+        exclusions = shared_exclusions_for(src, actor)
+    if not exclusions:
+        raise Fail("probe: final grant has no applicable exclusion to observe", E_USAGE)
+    return {"grant_ids": [g["id"] for g in grants], "final_grant_id": final["id"],
+            "final_exclusion": exclusions[-1], "source_sha256": src["sha"]}
+
+
+def cmd_probe(args, src, reg):
+    """Compare a real fresh session's structured load result; never run a model or infer action admission."""
+    opts, record = {}, False
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag == "--record":
+            record = True
+        elif flag in ("--actor", "--result", "--startup-kind", "--startup-id") and i + 1 < len(args):
+            if flag in opts:
+                raise Fail("probe: duplicate option " + flag, E_USAGE)
+            i += 1
+            opts[flag] = args[i]
+        else:
+            raise Fail("probe: --actor KEY [--result JSON_FILE] [--record --startup-kind fresh-cli|fresh-desktop --startup-id ID]", E_USAGE)
+        i += 1
+    actor = opts.get("--actor")
+    if actor not in reg:
+        raise Fail("probe: actor must be an exact registry key", E_USAGE)
+    expected = expected_load_probe(src, reg, actor)
+    if "--result" not in opts:
+        if record:
+            raise Fail("probe: recording requires an actual structured result", E_USAGE)
+        print(json.dumps({"stage": "probe requested, not observed", "prompt":
+            "From your freshly injected trusted project instructions only, without reading files or using tools, "
+            "return one JSON object with grant_ids (all applicable IDs in order), final_grant_id, final_exclusion "
+            "(the last applicable grant's final Does NOT cover bullet; if it has none, the final Shared exclusions bullet), "
+            "and source_sha256 (the generated source digest). If any is not visible, return null for it. "
+            "Do not quote a SessionStart hook's last line or reconstruct answers from disk."}, sort_keys=True))
+        return E_OK
+    path = opts["--result"]
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+        raise Fail("probe: result must be a bounded regular JSON file", E_USAGE)
+    with open(path, "rb") as f:
+        raw = f.read(65537)
+    if len(raw) > 65536:
+        raise Fail("probe: result exceeded the byte bound", E_USAGE)
+    try:
+        result = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise Fail("probe: result is not JSON", E_USAGE)
+    if not isinstance(result, dict) or any(result.get(k) != v for k, v in expected.items()):
+        raise Fail("probe: observed IDs, source digest or final exclusion do not match; nothing recorded")
+    metadata = {"kind": "instruction-load", "result_sha256": sha(raw), "source_sha256": src["sha"],
+                "native_action_admission": "not measured"}
+    if record:
+        kind, identity = opts.get("--startup-kind"), opts.get("--startup-id", "")
+        if kind not in ("fresh-cli", "fresh-desktop") or not identity.strip() or len(identity) > 256 or any(ord(c) < 32 for c in identity):
+            raise Fail("probe: recording needs observed fresh startup kind and exact native/process identity; continuation is not fresh", E_USAGE)
+        metadata.update(startup_kind=kind, startup_id=identity,
+                        provenance="caller-reported startup observation, not caller authentication")
+        cmd_accept(["codex", actor, json.dumps(metadata, sort_keys=True)], src, reg)
+    print(json.dumps({"matched": True, "stage": "instruction-load", "recorded": record,
+                      "native_action_admission": "not measured", "result_sha256": metadata["result_sha256"]}, sort_keys=True))
+    return E_OK
 
 
 def cmd_accept(args, src, reg):
@@ -2620,6 +3038,572 @@ def cmd_baseline(args):
     return E_OK
 
 
+# ---- lifecycle rationale and deterministic report -------------------------------------------------------------------
+def last_report_baseline(state_dir=None, max_bytes=LOG_READ_MAX):
+    """Read the last recorded 'report' row from STATE/grants.log within a bounded tail window.
+
+    Never creates STATE or grants.log. Distinguishes unknown baseline from an empty baseline.
+    """
+    sd = STATE if state_dir is None else state_dir
+    if not sd:
+        return {"known": False, "reason": "no_state_dir"}
+    log_path = os.path.join(sd, "grants.log")
+    try:
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            truncated = size > max_bytes
+            f.seek(size - max_bytes if truncated else 0)
+            raw = f.read(max_bytes)
+    except FileNotFoundError:
+        return {"known": False, "reason": "no_log"}
+    except OSError:
+        return {"known": False, "reason": "unreadable"}
+    lines = raw.decode("utf-8", "replace").splitlines()
+    if truncated and lines:
+        lines = lines[1:]
+    for line in reversed(lines):
+        cols = line.split("\t")
+        if len(cols) < 6 or cols[1] != "report":
+            continue
+        kv = {}
+        for part in cols[2:]:
+            k, sep, v = part.partition("=")
+            if sep:
+                kv[k] = v
+        src_sha = kv.get("source_sha256", "")
+        if "ids" not in kv or not re.fullmatch(r"[0-9a-f]{64}", src_sha):
+            continue
+        raw_ids = [x for x in kv["ids"].split(",") if x]
+        if any(not re.fullmatch(r"[a-z0-9][a-z0-9-]*", x) for x in raw_ids):
+            continue
+        total = int(kv["total"]) if kv.get("total", "").isdigit() else None
+        live_n = int(kv["live"]) if kv.get("live", "").isdigit() else None
+        return {
+            "known": True,
+            "recorded_at": cols[0],
+            "source_sha256": src_sha,
+            "ids": sorted(set(raw_ids)),
+            "total_grants": total,
+            "live_grants": live_n,
+        }
+    return {"known": False, "reason": "no_report_record_in_window" if truncated else "no_report_record"}
+
+
+def record_report_snapshot(src, state_dir=None, today=None):
+    """Append one compact IDs/hash/count report row to STATE/grants.log under the writer lock."""
+    sd = STATE if state_dir is None else state_dir
+    if not sd:
+        raise Fail("report --record: GRANTS_STATE is not set", E_USAGE)
+    ref_today = TODAY if today is None else today
+    local_lock_fd = None
+    if sd == STATE:
+        writer_lock()
+    else:
+        os.makedirs(sd, exist_ok=True)
+        local_lock_fd = os.open(os.path.join(sd, "grants.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(local_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(local_lock_fd)
+            raise Fail("another grants render is running; try again", E_BUSY)
+    try:
+        os.makedirs(sd, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ids = sorted(g["id"] for g in src["grants"])
+        total = len(src["grants"])
+        live_n = len(live(src, today=ref_today))
+        row = "\t".join([
+            stamp,
+            "report",
+            "source_sha256=" + src["sha"],
+            "total=%d" % total,
+            "live=%d" % live_n,
+            "ids=" + ",".join(ids),
+        ]) + "\n"
+        log_path = os.path.join(sd, "grants.log")
+        try:
+            with open(log_path, "a", encoding="utf-8") as f:
+                f.write(row)
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError as e:
+            raise Fail("report --record: cannot append to grants.log (%s)" % type(e).__name__)
+        return {
+            "known": True,
+            "recorded_at": stamp,
+            "source_sha256": src["sha"],
+            "ids": ids,
+            "total_grants": total,
+            "live_grants": live_n,
+        }
+    finally:
+        if local_lock_fd is not None:
+            try:
+                os.close(local_lock_fd)
+            except OSError:
+                pass
+
+
+def check_new_id_rationales(src, baseline):
+    """Pure check: return refusal lines for new IDs missing a factual '- why-new-id:'.
+
+    When a prior report baseline is known, every ID absent from that baseline requires
+    '- why-new-id:'. At first adoption (unknown baseline), every typed grant ('- kind:')
+    requires '- why-new-id:', while legacy grants (no '- kind:') are not forced to invent
+    reasons and are reported as migration gaps instead.
+    """
+    errs = []
+    if baseline and baseline.get("known"):
+        known_ids = set(baseline.get("ids") or [])
+        for g in src["grants"]:
+            if g["id"] not in known_ids and not (g.get("why_new_id") or "").strip():
+                errs.append(
+                    "grant %s: new grant id (absent from last recorded report baseline) requires a factual "
+                    "'- why-new-id:' explaining why existing general grants cannot absorb it" % g["id"]
+                )
+    else:
+        for g in src["grants"]:
+            if g.get("kind") is not None and not (g.get("why_new_id") or "").strip():
+                errs.append(
+                    "grant %s: new typed grant (no prior report baseline) requires a factual "
+                    "'- why-new-id:' explaining why existing general grants cannot absorb it" % g["id"]
+                )
+    return errs
+
+
+def enforce_new_id_rationales(src, state_dir=None):
+    """Refuse before render when any new grant ID lacks '- why-new-id:'."""
+    base = last_report_baseline(state_dir)
+    errs = check_new_id_rationales(src, base)
+    if errs:
+        raise Fail("render refused (missing new-id rationale):\n  " + "\n  ".join(errs), E_FAIL)
+
+
+def _safe_home_file(home, rel):
+    """Return (path, status) for an explicit relative file inside home without following symlinks."""
+    if not home or not os.path.isdir(home):
+        return None, "home_missing"
+    real_home = os.path.realpath(home)
+    cur = home
+    for part in rel.split("/"):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return None, "symlink_skipped"
+    if not os.path.exists(cur):
+        return None, "missing"
+    if not os.path.isfile(cur):
+        return None, "not_regular_file"
+    real = os.path.realpath(cur)
+    if not real.startswith(real_home + os.sep):
+        return None, "outside_home"
+    return cur, "ok"
+
+
+def _measure_agents_md(home):
+    path, st = _safe_home_file(home, "AGENTS.md")
+    if st != "ok":
+        return {
+            "status": st,
+            "total_bytes": 0 if st == "missing" else None,
+            "managed_block_bytes": 0 if st == "missing" else None,
+            "outside_managed_bytes": 0 if st == "missing" else None,
+        }
+    try:
+        size = os.lstat(path).st_size
+    except OSError:
+        return {"status": "unreadable", "total_bytes": None, "managed_block_bytes": None, "outside_managed_bytes": None}
+    if size > SURFACE_READ_MAX:
+        return {"status": "too_large", "total_bytes": size, "managed_block_bytes": None, "outside_managed_bytes": None}
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError):
+        return {"status": "unreadable", "total_bytes": size, "managed_block_bytes": None, "outside_managed_bytes": None}
+    total_bytes = len(text.encode("utf-8"))
+    try:
+        before, block, after = split_agents(text)
+    except Fail:
+        return {"status": "invalid_markers", "total_bytes": total_bytes, "managed_block_bytes": None,
+                "outside_managed_bytes": None}
+    if block is None:
+        return {"status": "ok", "total_bytes": total_bytes, "managed_block_bytes": 0,
+                "outside_managed_bytes": total_bytes}
+    managed_bytes = len(block.encode("utf-8"))
+    outside_text = "" if (before == [] and after == [""]) else "\n".join(before + after)
+    return {
+        "status": "ok",
+        "total_bytes": total_bytes,
+        "managed_block_bytes": managed_bytes,
+        "outside_managed_bytes": len(outside_text.encode("utf-8")),
+    }
+
+
+def _measure_current_state(home):
+    path, st = _safe_home_file(home, "NOTES.md")
+    if st != "ok":
+        return {"status": "notes_missing" if st == "missing" else st, "bytes": 0 if st == "missing" else None}
+    try:
+        size = os.lstat(path).st_size
+    except OSError:
+        return {"status": "unreadable", "bytes": None}
+    if size > SURFACE_READ_MAX:
+        return {"status": "too_large", "bytes": None}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return {"status": "unreadable", "bytes": None}
+    markers = []
+    marked_bytes = 0
+    legacy_bytes = 0
+    in_marker = False
+    in_legacy = False
+    headings = 0
+    for line in lines:
+        label = line.strip()
+        if label.startswith("<!-- CURRENT-STATE:"):
+            markers.append(label)
+        if label == "<!-- CURRENT-STATE:BEGIN -->":
+            in_marker = True
+            continue
+        if label == "<!-- CURRENT-STATE:END -->":
+            in_marker = False
+            continue
+        if re.match(r"^##\s+Current state\b", label):
+            headings += 1
+            in_legacy = True
+            continue
+        if line.startswith("## "):
+            in_legacy = False
+        raw = line.rstrip("\r\n")
+        bcount = len((raw + "\n").encode("utf-8"))
+        if in_marker:
+            marked_bytes += bcount
+        if in_legacy:
+            legacy_bytes += bcount
+    valid_markers = markers == ["<!-- CURRENT-STATE:BEGIN -->", "<!-- CURRENT-STATE:END -->"]
+    if valid_markers:
+        return {"status": "valid", "bytes": marked_bytes}
+    if not markers and headings == 1:
+        return {"status": "valid", "bytes": legacy_bytes}
+    if markers or headings > 1:
+        return {"status": "invalid", "bytes": None}
+    return {"status": "missing", "bytes": 0}
+
+
+def _measure_memory_index(home):
+    if not home or not os.path.isdir(home):
+        return {
+            "status": "home_missing",
+            "bytes": None,
+            "surfaces": {rel: {"status": "home_missing", "bytes": None} for rel in MEMORY_INDEX_SURFACES},
+        }
+    surfaces = {}
+    total = 0
+    any_present = False
+    any_error = False
+    for rel in MEMORY_INDEX_SURFACES:
+        path, st = _safe_home_file(home, rel)
+        if st == "ok":
+            try:
+                sz = os.lstat(path).st_size
+                surfaces[rel] = {"status": "present", "bytes": sz}
+                total += sz
+                any_present = True
+            except OSError:
+                surfaces[rel] = {"status": "unreadable", "bytes": None}
+                any_error = True
+        elif st == "missing":
+            surfaces[rel] = {"status": "missing", "bytes": 0}
+        else:
+            surfaces[rel] = {"status": st, "bytes": None}
+            any_error = True
+    if any_error and not any_present:
+        overall, total_out = "error", None
+    elif any_error:
+        overall, total_out = "partial_error", total
+    elif any_present:
+        overall, total_out = "present", total
+    else:
+        overall, total_out = "missing", 0
+    return {"status": overall, "bytes": total_out, "surfaces": surfaces}
+
+
+def _strip_bullet_directives(bullet):
+    """Exact clause text after stripping [no-include] and [only: ...] prefixes, or None for @include."""
+    if re.fullmatch(r"@include +\S+", bullet):
+        return None
+    b = bullet
+    if b.startswith("[no-include]"):
+        b = b[len("[no-include]"):].strip()
+    m = re.match(r"^\[only: *([^\]]+)\](.*)$", b)
+    if m:
+        rest = m.group(2)
+        b = rest[1:] if rest.startswith(" ") else rest.lstrip(" ")
+    return b
+
+
+def conservative_projection_bytes(src, reg, key):
+    _, home = reg[key]
+    try:
+        existing = current(os.path.join(home, "AGENTS.md")) or ""
+        block, _, _ = codex_agents_block(src, reg, key)
+        planned = compose_agents(existing, block) if codex_grants(src, reg, key) else existing
+        chain = instruction_chain_budget(home, planned_agents=planned)
+        return {
+            "measured": True, "status": "measured", "basis": "planned projection, not native uptake",
+            "global_bytes": sum(x["bytes"] for x in chain["layers"] if x["position"] == "global"),
+            "project_bytes": sum(x["bytes"] for x in chain["layers"] if x["position"] == "project"),
+            "total_bytes": chain["total_bytes"], "limit_bytes": chain["limit_bytes"],
+            "ok": chain["ok"] and not bool(chain["home_override"]),
+        }
+    except (Fail, OSError, UnicodeDecodeError):
+        return {"measured": False, "status": "unmeasured", "reason": "instruction_projection_unavailable",
+                "global_bytes": None, "project_bytes": None, "total_bytes": None, "ok": False}
+
+
+def build_report(src, reg, state_dir=None, today=None, *, oracle=None):
+    """Build deterministic JSON-serializable report with counts, IDs and hashes only.
+
+    Emits no raw quotes, clause bodies, config text, or private filesystem paths.
+    Performs no recursive crawl, no model calls, and no native readback.
+    """
+    ref_today = TODAY if today is None else today
+    live_grants = live(src, today=ref_today)
+    expired_list = [g for g in src["grants"] if expired(g, today=ref_today)]
+    expired_one_offs = [g for g in expired_list if g.get("kind") == "one-off"]
+    all_ids = sorted(g["id"] for g in src["grants"])
+    live_ids = sorted(g["id"] for g in live_grants)
+
+    base = last_report_baseline(state_dir)
+    if base["known"]:
+        base_ids = set(base["ids"])
+        baseline_out = {
+            "known": True,
+            "recorded_at": base["recorded_at"],
+            "source_sha256": base["source_sha256"],
+            "id_count": len(base["ids"]),
+            "total_grants": base["total_grants"],
+            "live_grants": base["live_grants"],
+        }
+        new_ids = sorted(gid for gid in all_ids if gid not in base_ids)
+        removed_ids = sorted(gid for gid in base["ids"] if gid not in set(all_ids))
+    else:
+        baseline_out = {"known": False, "reason": base["reason"]}
+        new_ids = None
+        removed_ids = None
+
+    missing_why = []
+    if base["known"]:
+        base_set = set(base["ids"])
+        missing_why = sorted(g["id"] for g in src["grants"]
+                             if g["id"] not in base_set and not (g.get("why_new_id") or "").strip())
+    else:
+        missing_why = sorted(g["id"] for g in src["grants"]
+                             if g.get("kind") is not None and not (g.get("why_new_id") or "").strip())
+
+    legacy_items = []
+    for g in sorted(src["grants"], key=lambda x: x["id"]):
+        reasons = grant_legacy_reasons(g)
+        if reasons:
+            legacy_items.append({
+                "id": g["id"],
+                "kind": g.get("kind"),
+                "expires": g.get("expires"),
+                "reasons": reasons,
+            })
+
+    shared_list = src.get("shared_exclusions") or []
+    shared_by_sha = {}
+    shared_items_out = []
+    for item in shared_list:
+        h = sha(item["text"])
+        shared_by_sha[h] = item
+        shared_items_out.append({
+            "clause_sha256": h,
+            "bytes": item["bytes"],
+            "only": item["only"],
+        })
+
+    clause_map = {}
+    duplicated_shared = []
+    for g in live_grants:
+        for s in g["sections"]:
+            for b in s["bullets"]:
+                ctext = _strip_bullet_directives(b)
+                if ctext is None:
+                    continue
+                ch = sha(ctext)
+                cb = len(ctext.encode("utf-8"))
+                clause_map.setdefault(ch, []).append({
+                    "grant_id": g["id"],
+                    "section": s["kind"],
+                    "bytes": cb,
+                })
+                if s["kind"] == "Does NOT cover" and ch in shared_by_sha:
+                    duplicated_shared.append({
+                        "grant_id": g["id"],
+                        "clause_sha256": ch,
+                        "bytes": cb,
+                        "shared_only": shared_by_sha[ch]["only"],
+                    })
+
+    repeated_clauses = []
+    for ch, occ in clause_map.items():
+        if len(occ) > 1:
+            repeated_clauses.append({
+                "clause_sha256": ch,
+                "bytes": occ[0]["bytes"],
+                "count": len(occ),
+                "grant_ids": sorted(set(x["grant_id"] for x in occ)),
+                "sections": sorted(set(x["section"] for x in occ)),
+            })
+    repeated_clauses.sort(key=lambda x: (-x["count"], -x["bytes"], x["clause_sha256"]))
+    duplicated_shared.sort(key=lambda x: (x["grant_id"], x["clause_sha256"]))
+
+    proj_helper = globals().get("conservative_projection_bytes")
+    lanes_out = {}
+    old_today = TODAY
+    old_oracle = ORACLE
+    try:
+        # Ensure existing live()/expand()-calling text helpers observe ref_today and oracle deterministically.
+        globals()["TODAY"] = ref_today
+        if oracle is not None:
+            globals()["ORACLE"] = oracle
+        for key in sorted(reg):
+            _, home = reg[key]
+            lane_live = [g for g in live_grants if key in expand(g["actors"], reg, oracle=oracle)]
+            lane_codex = [g for g in lane_live if g["codex"]]
+            if lane_codex:
+                ctext, c_ids = codex_grants_text(src, reg, key)
+                codex_bytes = len(ctext.encode("utf-8"))
+            else:
+                c_ids, codex_bytes = [], 0
+            claude_bytes = sum(len(claude_entry(g, src).encode("utf-8")) for g in lane_live)
+            if agy_configured(src) and any(g["agy"] is True for g in lane_live):
+                atext, a_ids = agy_grants_text(src, reg, key)
+                agy_bytes = len(atext.encode("utf-8"))
+            else:
+                a_ids, agy_bytes = [], 0
+            se_for_lane = shared_exclusions_for(src, key)
+            if callable(proj_helper):
+                proj_val = proj_helper(src, reg, key)
+                if isinstance(proj_val, dict):
+                    proj_bytes = dict(proj_val)
+                    proj_bytes.setdefault("measured", True)
+                    proj_bytes.setdefault("status", "measured")
+                else:
+                    proj_bytes = {
+                        "measured": False,
+                        "status": "unmeasured",
+                        "reason": "projection_budget_helper_invalid_result",
+                        "global_bytes": None,
+                        "project_bytes": None,
+                        "total_bytes": None,
+                    }
+            else:
+                proj_bytes = {
+                    "measured": False,
+                    "status": "unmeasured",
+                    "reason": "projection_budget_helper_not_integrated",
+                    "global_bytes": None,
+                    "project_bytes": None,
+                    "total_bytes": None,
+                }
+            lanes_out[key] = {
+                "live_grant_ids": [g["id"] for g in lane_live],
+                "codex_grant_ids": c_ids,
+                "codex_grant_text_bytes": codex_bytes,
+                "codex_grant_text_warning": codex_bytes >= CODEX_GRANTS_WARN_BYTES,
+                "codex_grant_text_warning_bytes": CODEX_GRANTS_WARN_BYTES,
+                "codex_grant_text_limit_bytes": CODEX_GRANTS_MAX_BYTES,
+                "claude_grant_text_bytes": claude_bytes,
+                "agy_grant_ids": a_ids,
+                "agy_grant_text_bytes": agy_bytes,
+                "shared_exclusions_count": len(se_for_lane),
+                "shared_exclusions_bytes": sum(len(x.encode("utf-8")) for x in se_for_lane),
+                "conservative_global_plus_project_bytes": proj_bytes,
+                "surfaces": {
+                    "agents_md": _measure_agents_md(home),
+                    "current_state": _measure_current_state(home),
+                    "memory_index": _measure_memory_index(home),
+                },
+            }
+    finally:
+        globals()["TODAY"] = old_today
+        globals()["ORACLE"] = old_oracle
+
+    return {
+        "schema_version": 1,
+        "today": ref_today,
+        "source_sha256": src["sha"],
+        "counts": {
+            "total_grants": len(src["grants"]),
+            "live_grants": len(live_grants),
+            "expired_grants": len(expired_list),
+            "expired_one_offs": len(expired_one_offs),
+            "general_grants": sum(1 for g in src["grants"] if g.get("kind") == "general"),
+            "one_off_grants": sum(1 for g in src["grants"] if g.get("kind") == "one-off"),
+            "legacy_grants": sum(1 for g in src["grants"] if g.get("kind") is None),
+            "shared_exclusions": len(shared_list),
+            "shared_exclusions_bytes": sum(item["bytes"] for item in shared_list),
+            "lanes": len(reg),
+        },
+        "grant_ids": all_ids,
+        "live_grant_ids": live_ids,
+        "baseline": baseline_out,
+        "new_ids_since_last_report": new_ids,
+        "removed_ids_since_last_report": removed_ids,
+        "missing_why_new_id": missing_why,
+        "why_new_id_present_ids": sorted(g["id"] for g in src["grants"] if (g.get("why_new_id") or "").strip()),
+        "expired_grants": sorted(
+            [{"id": g["id"], "kind": g.get("kind") or "legacy", "expires": g["expires"]} for g in expired_list],
+            key=lambda x: x["id"],
+        ),
+        "expired_one_offs": sorted(
+            [{"id": g["id"], "expires": g["expires"]} for g in expired_one_offs],
+            key=lambda x: x["id"],
+        ),
+        "legacy_migration_needed": legacy_items,
+        "lifecycle_acceptance_eligible": len(legacy_items) == 0,
+        "shared_exclusions": {
+            "present": src.get("shared_exclusions_raw") is not None,
+            "count": len(shared_list),
+            "total_bytes": sum(item["bytes"] for item in shared_list),
+            "items": shared_items_out,
+        },
+        "repeated_clauses": repeated_clauses,
+        "duplicated_shared_exclusions": duplicated_shared,
+        "lanes": lanes_out,
+    }
+
+
+def cmd_report(args, src, reg):
+    record = False
+    for a in args:
+        if a == "--record":
+            record = True
+        else:
+            raise Fail("report: unknown argument %s (expected [--record])" % a, E_USAGE)
+    rep = build_report(src, reg, state_dir=STATE, today=TODAY)
+    if record:
+        enforce_new_id_rationales(src)
+        record_report_snapshot(src, state_dir=STATE, today=TODAY)
+        rep["recorded"] = True
+    else:
+        rep["recorded"] = False
+    findings = bool(rep["missing_why_new_id"] or rep["legacy_migration_needed"])
+    for lane in rep["lanes"].values():
+        if lane["codex_grant_text_bytes"] > CODEX_GRANTS_MAX_BYTES:
+            findings = True
+        if not lane["conservative_global_plus_project_bytes"].get("ok", False):
+            findings = True
+    rep["findings"] = findings
+    print(json.dumps(rep, indent=2, sort_keys=True))
+    return E_FINDINGS if findings else E_OK
+
+
 def _interrupt(signum, frame):
     raise KeyboardInterrupt()
 
@@ -2638,11 +3622,20 @@ def main(argv):
             print("grants: file ok (%d grants: %s; sha %s)" % (
                 len(src["grants"]), ", ".join(g["id"] for g in src["grants"]) or "none", short(src["sha"])))
             return E_OK
+        if cmd == "report":
+            return cmd_report(args, src, reg)
+        if cmd == "probe":
+            return cmd_probe(args, src, reg)
         if cmd == "render-claude":
             dry, prune = "--dry-run" in args, "--prune" in args
             if [a for a in args if a not in ("--dry-run", "--prune")]:
                 raise Fail("render-claude: [--dry-run] [--prune]", E_USAGE)
-            return render_claude(src, CLAUDE_SETTINGS, dry, prune)
+            enforce_new_id_rationales(src)
+            rc = render_claude(src, CLAUDE_SETTINGS, dry, prune)
+            if not dry and rc == E_OK:
+                for line in expired_journal_lines(src):
+                    print(line)
+            return rc
         if cmd == "render-codex":
             out_dir, keys, rest = None, None, list(args)
             if "--out-dir" in rest:
@@ -2660,7 +3653,13 @@ def main(argv):
                 keys = codex_targets(src, reg)
             if keys is None or [a for a in rest if a not in ("--dry-run", "--no-readback")]:
                 raise Fail("render-codex: --actor KEY or --all, [--out-dir DIR] [--dry-run] [--no-readback]", E_USAGE)
-            return render_codex_batch(src, reg, keys, out_dir, "--dry-run" in rest, "--no-readback" not in rest)
+            enforce_new_id_rationales(src)
+            dry = "--dry-run" in rest
+            rc = render_codex_batch(src, reg, keys, out_dir, dry, "--no-readback" not in rest)
+            if not dry and not out_dir and rc == E_OK:
+                for line in expired_journal_lines(src):
+                    print(line)
+            return rc
         if cmd == "render-agy":
             out_dir, keys, rest = None, None, list(args)
             if "--out-dir" in rest:
@@ -2679,17 +3678,23 @@ def main(argv):
                     raise Fail("agy: grants file has no Antigravity configuration (missing <!-- agy-preamble:begin --> and no agy: grants)")
                 keys = agy_targets(src, reg)
                 if not keys:
+                    enforce_new_id_rationales(src)
                     print("agy: no live agy grants apply; nothing to render")
                     return E_OK
             if keys is None or [a for a in rest if a != "--dry-run"]:
                 raise Fail("render-agy: --actor KEY or --all, [--out-dir DIR] [--dry-run]", E_USAGE)
+            enforce_new_id_rationales(src)
+            dry = "--dry-run" in rest
             rc = E_OK
             for k in keys:
                 try:
-                    render_agy(src, reg, k, out_dir, "--dry-run" in rest)
+                    render_agy(src, reg, k, out_dir, dry)
                 except Fail as e:
                     print(str(e), file=sys.stderr)
                     rc = max(rc, e.code)
+            if not dry and not out_dir and rc == E_OK:
+                for line in expired_journal_lines(src):
+                    print(line)
             return rc
         if cmd == "check":
             return cmd_check(args, src, reg)

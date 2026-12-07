@@ -5,16 +5,27 @@
 # three-state check.
 #
 # Usage: grants.sh validate
+#        grants.sh report [--record]
+#        grants.sh probe --actor KEY [--result JSON_FILE] [--record --startup-kind fresh-cli|fresh-desktop --startup-id ID]
 #        grants.sh render-claude [--dry-run] [--prune]
 #        grants.sh render-codex (--actor KEY | --all) [--out-dir DIR] [--dry-run] [--no-readback]
 #        grants.sh render-agy (--actor KEY | --all) [--out-dir DIR] [--dry-run]
-#        grants.sh check [--side claude|codex|agy|all] [--actor KEY] [--no-resolve] [--findings]
+#        grants.sh check-instructions [--actor KEY | --all] [--findings]
+#        grants.sh check [--side claude|codex|agy|all] [--actor KEY] [--no-resolve] [--findings] [--require-accepted]
 #        grants.sh check --gate KEY claude|codex|agy
 #        grants.sh accept claude '*' NOTE | grants.sh accept codex KEY NOTE | grants.sh accept agy KEY NOTE
 #        grants.sh baseline [--write FILE]
 #
 # validate      Parse the grants file and check every rule of its format
-#               (docs/operations/grants.md).
+#               (docs/operations/grants.md), including typed lifecycle fields
+#               (`kind`, `expires`, 14-day one-off window) and top-level
+#               shared exclusions.
+# report        Print deterministic JSON counts, grant IDs, hashes and
+#               bounded per-lane surface sizes (no raw quotes, clause bodies,
+#               config text or private paths; no crawl, model call or native
+#               readback). Read-only by default (creates nothing). `--record`
+#               appends a compact IDs/hash/count snapshot to STATE/grants.log
+#               under the writer lock for new-ID baseline comparison.
 # render-claude Write one autoMode.allow entry per live grant into the
 #               Claude Code settings, each tagged ` [grant:<id>]`. Only
 #               tagged entries change (and an untagged copy that is
@@ -62,6 +73,8 @@
 #               baselines.
 #
 # Profile keys: grants_file (default operators/GRANTS.md in the Oracle home),
+# grants_source_format (canonical; explicit legacy-standing import only),
+# grants_providers_source (optional existing provider reference file),
 # grants_accepted (default operators/GRANTS-ACCEPTED.tsv),
 # grants_claude_settings (default $CLAUDE_CONFIG_DIR or ~/.claude, then
 # settings.json), grants_codex_bin (default: codex on PATH),
@@ -83,6 +96,9 @@ AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 # grants_env  Export the paths grants.py reads from the profile.
 grants_env() {
   GRANTS_SOURCE=$(ao_cfg_path grants_file operators/GRANTS.md)
+  GRANTS_SOURCE_FORMAT=$(ao_cfg grants_source_format canonical)
+  GRANTS_PROVIDERS_SOURCE=$(ao_cfg grants_providers_source '')
+  [ -z "$GRANTS_PROVIDERS_SOURCE" ] || GRANTS_PROVIDERS_SOURCE=$(ao_cfg_path grants_providers_source '')
   GRANTS_ACCEPTED=$(ao_cfg_path grants_accepted operators/GRANTS-ACCEPTED.tsv)
   GRANTS_REGISTRY=$AO_REGISTRY
   GRANTS_ORACLE_KEY=$AO_ORACLE_KEY
@@ -92,7 +108,7 @@ grants_env() {
   else GRANTS_CLAUDE_SETTINGS=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json; fi
   GRANTS_CODEX_BIN=$(ao_cfg grants_codex_bin codex)
   GRANTS_MANAGED_REQUIREMENTS_OK=$(ao_cfg grants_managed_requirements_ok '')
-  export GRANTS_SOURCE GRANTS_ACCEPTED GRANTS_REGISTRY GRANTS_ORACLE_KEY GRANTS_STATE \
+  export GRANTS_SOURCE GRANTS_SOURCE_FORMAT GRANTS_PROVIDERS_SOURCE GRANTS_ACCEPTED GRANTS_REGISTRY GRANTS_ORACLE_KEY GRANTS_STATE \
     GRANTS_CLAUDE_SETTINGS GRANTS_CODEX_BIN GRANTS_MANAGED_REQUIREMENTS_OK
 }
 

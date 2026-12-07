@@ -1,6 +1,8 @@
 """Projection invariants in disposable repositories; no native clients or live homes."""
 import copy
+import contextlib
 import importlib.util
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -63,9 +65,9 @@ class ProjectionTests(unittest.TestCase):
 
     def test_grant_limit_below_at_above_uses_utf8(self):
         original = g.codex_grants_text
-        for size in (8191, 8192, 8193):
+        for size in (12287, 12288, 12289):
             with self.subTest(size=size), patch.object(g, 'codex_grants_text', return_value=('é' * (size // 2) + 'x' * (size % 2), ['test'])):
-                if size > 8192:
+                if size > 12288:
                     with self.assertRaises(g.Fail):
                         g.plan_codex_target(self.src, self.reg, 'alpha')
                 else:
@@ -83,6 +85,15 @@ class ProjectionTests(unittest.TestCase):
         (self.user / 'AGENTS.md').write_text('g' * 28000)
         with self.assertRaises(g.Fail):
             g.plan_codex_target(self.src, self.reg, 'alpha')
+
+    def test_grant_warning_boundary_is_visible_but_not_a_hard_failure(self):
+        for size in (10239, 10240, 10241):
+            with self.subTest(size=size), patch.object(g, 'codex_grants_text', return_value=('x' * size, ['test'])):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(g.render_codex(self.src, self.reg, 'alpha', dry=True), g.E_OK)
+                self.assertEqual('codex: warning:' in output.getvalue(), size >= 10240)
+                self.assertEqual((self.home() / '.codex/config.toml').read_text(), 'model = "fixture"\n')
 
     def test_counts_global_and_project_ancestors_without_parent_crawl(self):
         (self.user / 'AGENTS.md').write_text('global')
@@ -105,6 +116,22 @@ class ProjectionTests(unittest.TestCase):
         snapshot = after
         g.render_codex(self.src, self.reg, 'alpha', readback=False)
         self.assertEqual((self.home() / 'AGENTS.md').read_bytes(), snapshot)
+
+    def test_rerender_preserves_comment_and_table_after_managed_config_block(self):
+        g.render_codex(self.src, self.reg, 'alpha', readback=False)
+        path = self.home() / '.codex/config.toml'
+        suffix = '\n# Owner comment after the block.\r\n[local_preferences]\r\nkeep = "exact"\r\n'
+        original = path.read_bytes() + suffix.encode()
+        path.write_bytes(original)
+        path.chmod(0o640)
+        outside_before = g.split_managed(original.decode())[0]
+        changed = copy.deepcopy(self.src)
+        changed['sha'] = 'b' * 64
+        g.render_codex(changed, self.reg, 'alpha', readback=False)
+        after = path.read_bytes()
+        self.assertTrue(after.endswith(suffix.encode()))
+        self.assertEqual(g.split_managed(after.decode())[0], outside_before)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o640)
 
     def test_agy_no_applicable_grants_does_not_remove_codex_instructions(self):
         g.render_codex(self.src, self.reg, 'alpha', readback=False)

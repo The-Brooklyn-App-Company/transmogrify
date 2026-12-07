@@ -49,6 +49,22 @@ test_validate_refuses_a_grant_without_an_expiry() {
   assert_has "$T/err" "grant own-merges: expires: must be YYYY-MM-DD or never"
 }
 
+test_legacy_reader_profile_is_explicit_and_keeps_source_unchanged() {
+  gsetup
+  awk '!d && /^- expires: never$/ { d = 1; next } { print }' "$T/home/operators/GRANTS.md" >"$T/g" &&
+    mv "$T/g" "$T/home/operators/GRANTS.md"
+  cp "$T/home/operators/GRANTS.md" "$T/grants-before"
+  run grants.sh validate
+  assert_rc 2
+  profile_set grants_source_format legacy-standing
+  run grants.sh validate
+  assert_rc 0
+  cmp -s "$T/grants-before" "$T/home/operators/GRANTS.md" || _fail "reader changed source"
+  profile_set grants_source_format unknown
+  run grants.sh validate
+  assert_rc 2
+}
+
 test_render_claude_tags_entries_and_keeps_everything_else() {
   gsetup
   run grants.sh render-claude
@@ -58,7 +74,7 @@ test_render_claude_tags_entries_and_keeps_everything_else() {
   assert_has "$T/claude/settings.json" '[grant:own-merges]'
   assert_has "$T/claude/settings.json" '[grant:notes-only]'
   assert_has "$T/claude/settings.json" '"model": "x"'
-  [ "$(find "$T/claude" -name 'settings.json.bak-*-grants' | wc -l | tr -d ' ')" = 1 ] || _fail "one backup"
+  [ "$(find "$T/claude" -name 'settings.json.bak-*-grants' | wc -l | tr -d ' ')" = 0 ] || _fail "checked render left a backup"
   run grants.sh render-claude
   assert_rc 0
   assert_has "$T/out" "rendered, no change (3 managed entries"

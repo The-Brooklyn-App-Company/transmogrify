@@ -297,10 +297,12 @@ def approval_snapshot(root, lane, *, ancestry, expected_producer=None, holder_ch
     if keeper.get('session') != holder['address'] or keeper.get('holder', holder['provider']) != holder['provider']:
         raise ValueError('approval route refused')
     grants_raw = read_bytes(config.grants_file(root)) if config.grants_file(root).exists() else b''
-    registry = {k: (r['name'], r['home']) for k, r in rows.items() if r['role'] in ('operator', 'oracle')}
+    registry = gate.grant_registry_from_routes(rows)
     if route['role'] != 'operator' or not gate.relay_granted(
             config.grants_file(root), route['key'], holder['key'], registry,
-            provider=route['provider'], today=today, expected=grants_raw):
+            provider=route['provider'], today=today, expected=grants_raw,
+            source_format=os.environ.get('AO_GRANTS_SOURCE_FORMAT', 'canonical'),
+            providers_source=os.environ.get('AO_GRANTS_PROVIDERS_SOURCE', '')):
         raise ValueError('approval relay not granted')
     try:
         producer = (holder_check or gate.current)(root, holder, ancestry=ancestry, expected=expected_producer)

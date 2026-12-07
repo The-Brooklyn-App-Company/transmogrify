@@ -415,7 +415,7 @@ supported on Claude Code and Codex only; the Node.js 20 minimum and every
 measured compatibility pin are unchanged. No client approval setting, hook or
 schedule is activated by installing or upgrading.
 
-Evidence scope: synthetic fixtures and unit tests only. They exercise the
+Evidence scope for the additions: synthetic fixtures and unit tests only. They exercise the
 source contracts, not native clients, actual model context or a fresh
 machine. Adopter scope: an adopter may enable each addition one at a time;
 none is active until installed and configured, and no adopter installation

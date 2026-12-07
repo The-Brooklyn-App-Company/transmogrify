@@ -69,7 +69,7 @@ A solo user skips the team step.
 | Installer | `install.sh` creates homes, registry rows, worktrees, skill links and the tick unit | [Install](operators-and-repos.md#install-and-bootstrap) |
 | Checks | `check.sh` (links, duplicate rule text, skill shape, privacy) and a weekly drift audit | [Drift](#drift-and-precedence) |
 | Adapters | One small script per integration slot, so the free tick can poll and notify | [ops/adapters/CONTRACT.md](../../ops/adapters/CONTRACT.md) |
-| Optional local modules (local source) | Inactive until enabled: local conversation archive and bounded retrieval (`hist`), local session helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`), and manifest skill sync (`skills-sync.py`). Unreleased awaiting release gates | [History](../../modules/history/README.md), [File delivery](file-delivery.md), [Skill sync](../../ops/README.md#skill-inventory-and-sync) |
+| Optional local modules (local source) | Inactive until enabled: local conversation archive and bounded retrieval (`hist`), local session helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`), and manifest skill sync (`skills-sync.py`). Released in 2.1.0 as opt-in source; native acceptance remains open | [History](../../modules/history/README.md), [File delivery](file-delivery.md), [Skill sync](../../ops/README.md#skill-inventory-and-sync) |
 
 **Delivery, custody and capabilities.** Mail is a notification, never
 authority: anything that can write an inbox can put text in front of a model,

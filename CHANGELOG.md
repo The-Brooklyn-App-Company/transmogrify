@@ -1,5 +1,7 @@
 # Changelog
 
+## Unreleased
+
 ## 2.1.0
 
 Released 2026-12-06 on the release owner's dated exception

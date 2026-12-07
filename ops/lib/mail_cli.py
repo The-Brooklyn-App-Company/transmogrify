@@ -308,10 +308,22 @@ def approval_consume(root, envelope, *, now=None, **checks):
     return {'address': now_snapshot['address'], 'generation': now_snapshot['generation'], 'text': envelope['text']}
 
 
+def refuse_file_approval(root, lane, sender, body):
+    """Keep the documented owner-approval shape off ordinary Oracle file mail.
+
+    This is a routing guard, never sender authentication or a semantic permission classifier.
+    The dedicated holder mode validates authority independently.
+    """
+    from mail_lanes import resolve
+    route = resolve(read_lanes(config.lanes(root)), lane)
+    if (sender.strip().casefold() == config.oracle_key().casefold() and route['provider'] == 'codex'
+            and re.search(r"(?i)(?:the owner's words\s*\(verbatim\)|owner[ ,(]+verbatim)", body)):
+        raise ValueError('owner approvals require --holder-approval; ordinary file mail refused')
+
+
 def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
     key(lane)
-    from mail_lanes import resolve
-    resolve(read_lanes(config.lanes(root)), lane)
+    refuse_file_approval(root, lane, sender, body)
     if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
         raise ValueError('from and topic must be nonempty single lines')
     if reserved_identity is not None and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}', reserved_identity):
@@ -323,8 +335,7 @@ def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_ide
 
 def _send_locked(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
     key(lane)
-    from mail_lanes import resolve
-    resolve(read_lanes(config.lanes(root)), lane)
+    refuse_file_approval(root, lane, sender, body)
     if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
         raise ValueError('from and topic must be nonempty single lines')
     now = now or dt.datetime.now(check.UTC)

@@ -143,6 +143,15 @@ class HolderApproval(unittest.TestCase):
         self.assertEqual(result['outcome'], 'published-once')
         self.assertEqual((grants.ORACLE, grants.TODAY), saved)
 
+    def test_ordinary_oracle_approval_body_is_refused_but_work_note_sends(self):
+        text = mail.approval_text(WORDS, DATE, 'merge', 'widget#12', today=TODAY)
+        for body in (text, 'Owner, verbatim: Yes, do it.'):
+            with self.assertRaisesRegex(ValueError, '--holder-approval'):
+                mail.send(self.root, 'alpha', 'oracle', 'Approval', body)
+        self.assertFalse((self.root/'inbox/alpha').exists())
+        result = mail.send(self.root, 'alpha', 'oracle', 'Work result', 'The fictional widget is ready for review.')
+        self.assertEqual(result['lane'], 'alpha')
+
     def test_exact_five_part_body_and_inverse(self):
         text = mail.approval_text(WORDS, DATE, 'merge', 'widget#12', today=TODAY)
         self.assertEqual(text, "The owner's words (verbatim):\n" + WORDS

@@ -3,7 +3,8 @@
 The kit's moving parts: a scheduled **tick**, an inbox **relay**, safe
 model **runners**, a weekly **cross-review**, a **status** view,
 deterministic **checks** and an **installer**. Plain POSIX sh run by the OS
-scheduler: no daemon, no database, no listener. Every script prints its own
+scheduler. The core scripts need no database or listener; the optional history
+module uses a local SQLite index. Every script prints its own
 help with `--help`; that header is the reference for its usage, environment
 and exit codes.
 
@@ -19,6 +20,7 @@ and exit codes.
 | `relay.sh` | Move new inbox notes to the archive and route a pointer, never the note text: a ring for the app's bridge, or a direct delivery |
 | `mailroom.sh` | **Experimental.** The [mailroom](../docs/operations/mailroom.md): `cycle` (relay unit), `supervise` (timed tiers, unknown-send reconciliation, thread recovery, re-arms, fingerprint and canaries, degradation alarms, tier 4), `wait` and `file` (Claude bridge), `arm-codex` (Codex bridge), `status`, `metrics` (tier shares, p50/p90) |
 | `mailroom-wait.py`, `mailroom-codex-watcher.cjs` | **Experimental.** The tier-1 watchers: kqueue for Claude (opt-in model-free socket send to warm sessions); the Codex app's own tool server for Codex (native send; queue on the target's turn-complete event) |
+| `hist` | Optional local history frontend; code ships inactive. Explicitly install/configure it before indexing selected Claude Code, Codex, Antigravity or canonical mail sources ([history module](../modules/history/README.md)) |
 | `recover-context.sh` | SessionStart hook on either client: a recovery digest capped at 8 KB, with the operator's bounded current-state block ([client capabilities](../docs/operations/client-capabilities.md#recovery-on-both-clients)) |
 | `worker-run.sh` | One cheap read-only worker job; result to an inbox unless `NOTHING` |
 | `review-run.sh` | One independent review pass by a reviewer role |
@@ -26,6 +28,11 @@ and exit codes.
 | `status.sh` | One line per operator: activity, quiet list, inbox depth, switch-in audit; profile warnings; `--drift` reports mismatches between the clients with their fixes |
 | `inbox-put.sh` | Atomic note into an inbox, for hooks and adapters |
 | `jobs.sh` | Validate explicit schedule snapshots and plan safe owning-side job cutovers; no scheduler apply |
+| `skills-sync.py` | Manifest-driven skill `inventory`, symlink `install` (outside-catalog backup for byte-identical copies), and drift `check` (`--help`) |
+| `for-owner` | Stage accessible local files inside an explicit configured session root (`--help`; [file delivery](../docs/operations/file-delivery.md)) |
+| `for-owner-guard` | Fail-open Claude Code `PreToolUse` (`SendUserFile`) / `Stop` guard for the objective file-root invariant only; never approves or grants authority (`--help`) |
+| `clock-stamp.sh` | Print the observed actual system clock in configured `owner_tz` (default `UTC`) and UTC in plain, `--codex`, or `--agy` hook payload shapes (`--help`) |
+| `journal-add` | Safely append a system-timestamped entry to an existing configured regular journal file with bounded UTF-8 input (`--help`) |
 | `worktree.sh` | Create a scoped repo-local worktree after verified macOS churn exclusions; see `--help` |
 | `pr-watch.sh` | Deterministic change-only PR snapshots into the owning inbox; see `--help` |
 | `check.sh` | Links, duplicate rule text, skill shape, home layout, privacy scan, host settings (App Nap, launchd priority) |
@@ -35,7 +42,7 @@ and exit codes.
 | `doorbell-claude.sh`, `doorbell-codex.sh` | **Experimental.** "You have mail", never the mail; a mailroom ring when the mailroom is on |
 | `ask.sh` | **Experimental.** Asks and the approvals ledger, bound to the lease |
 | `units/` | launchd (macOS) and systemd (Linux, untested) templates for the tick and the relay unit |
-| `lib/` | Shared code: `core.sh`, `registry.sh`, `vendor.sh`, `mailroom.sh`, `guide.sh` (the guided scripts), one `vendor-<client>.sh` per harness |
+| `lib/` | Shared code: `core.sh`, `registry.sh`, `vendor.sh`, `mailroom.sh`, `guide.sh` (the guided scripts), `session-helpers.py` (local-session utilities), one `vendor-<client>.sh` per harness |
 
 ## Quickstart
 
@@ -62,7 +69,7 @@ key.
 | `operators/REGISTRY.tsv` | `registry` | One row per session |
 | `operators/WATCHDOG-QUIET.tsv` | `quiet_list` | Dated watchdog exemptions |
 | `inbox/<key>/*.md` | `inbox_dir` | New notes waiting for a session; `.claimed/` holds notes being archived (an atomic rename, so a later note under the same name is untouched); `.relay-pending` lists archived notes whose pointer is not yet confirmed |
-| `inbox/sent/` | `sent_dir` | Archived notes, `<stamp>-<key>-<name>.md`; must be on a filesystem with hard links |
+| `inbox/sent/` | `sent_dir` | Archived notes, `<stamp>-<key>-<name>.md`, and canonical notes as `<key>/<name>`; must be on a filesystem with hard links |
 | `inbox/.mailroom/{claude,codex}/` | `bridge_dir` | Experimental [mailroom](../docs/operations/mailroom.md) rings, their `delivered/` folder and log, and the watchers' `.watcher/` state |
 | `hooks/{every,hourly,daily,weekly}/` | `hooks_dir` | Tick hooks; optional `hooks/gate` |
 | `~/.local/state/agent-operations/` | `state_dir` | Logs, stamps, locks, backoff, cross-review state and registry switch-in audit records (`audit/`) (machine-local; keep out of git and backups) |
@@ -98,6 +105,25 @@ are ignored.
 **Inbox notes** must appear atomically: write elsewhere and `mv`, or use
 `inbox-put.sh`. The relay only reads regular `*.md` files and ignores
 dotfiles, directories and dangling links.
+
+**Canonical notes**: `printf 'body\n' | ops/inbox-put.sh KEY TOPIC --from
+SOURCE` writes `<id>--queue.md`, where the note id is `<UTC stamp>-<hex>`
+(stamp `YYYYMMDDTHHMMSSZ`, hex 32 lowercase), with a fixed envelope: `#
+TOPIC`, a blank line, `From: SOURCE`, `Written:` (the RFC 3339 UTC time of
+the write), `Note-ID:` (the whole id, stamp included, exactly as in the file
+name), a blank line, then the body's exact bytes. `SOURCE` is the writer's
+attribution claim, never an approval, and publishing is not delivery. A
+blank TOPIC or SOURCE, one with a control character or a newline, or an
+unknown key writes nothing (exit 2). The relay archives a canonical note
+under its own name and bytes as `<sent_dir>/<key>/<name>` and lists it as
+`<key>/<name>` in the same `.relay-pending`; if a different file is already
+archived under that name, both are kept, nothing is overwritten or renamed,
+and the relay logs the failure in `relay.log`, naming the claimed copy, and
+exits 1 on every run until a person resolves it. A Codex ring for canonical
+notes is `queue` unless a note's own name ends in `--steer.md`; the key never
+makes it urgent. `switch.sh verify` finds a token quoted in a canonical note
+to the Oracle in its inbox or under `<sent_dir>/<oracle key>/`. The
+two-argument form and notes written any other way are archived as before.
 
 ## Profile
 
@@ -380,3 +406,63 @@ preserved; unknown/mismatched state and active unmirrored old-side jobs block
 before any plan output. A supplied enabled snapshot is not live readback.
 See [the manual](../docs/operations/manual.md#job-registry-and-provider-cutover) for cutover and
 unshipped automation boundaries.
+
+## Skill inventory and sync
+
+Copy [the synthetic manifest template](templates/skills/MANIFEST.tsv) into your
+own repository and point `--manifest` at it explicitly:
+
+```sh
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv inventory
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv install --dry-run
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv install --backup-dir ~/archive/skill-backups
+/usr/bin/python3 -I "$SKILL_ROOT/ops/skills-sync.py" --manifest ./MANIFEST.tsv check --provider claude
+```
+
+`skills-sync.py` is local-only, model-free, standard-library Python with no
+default manifest path and no implicit home scan. Relative source and root paths
+resolve against the manifest's directory; `~` expands to `HOME`. `install`
+creates symlinks for configured canonical `skill` folders, refuses and leaves
+untouched any divergent folder, regular file, or foreign or broken symlink, and
+replaces a real directory only when it is byte-identical to its canonical copy
+and `--backup-dir` points outside every configured skill root (preserving the
+original copy there rather than deleting it). `--dry-run` changes nothing.
+`external` bundles (such as `transmogrify`) are checked for presence,
+cross-root consistency, and checkout version warnings only; `./install.sh` owns
+installing and upgrading the package, never this tool. This slice does not
+query native client catalogs, establish client adoption, or add native provider
+support.
+
+## Session helpers
+
+Optional local-session utilities backed by `ops/lib/session-helpers.py` and the
+existing profile parser in `ops/lib/core.sh` (no hooks, settings, grants, or
+schedules are activated automatically; see
+[file delivery and session helpers](../docs/operations/file-delivery.md)):
+
+- Optional profile keys: `x_session_root` (explicit local session root
+  directory, required before `for-owner` writes unless `--root` is passed),
+  `x_delivery_dir` (staging folder inside `x_session_root`, default
+  `for-owner`), `x_journal_path` (existing regular user-owned journal file,
+  required before `journal-add` writes unless `--file` is passed), and
+  `owner_tz` (IANA timezone, default `UTC`). The configured root is a local
+  path setting, not an authenticated native session root.
+- `for-owner` copies accessible regular files into
+  `<delivery_dir>/<YYYY-MM-DD>/<basename>` (`0700`/`0600`) via an atomic temp
+  file and no-clobber link, prints escaped absolute local Markdown links
+  (`link:`) and canonical `send:` paths, preserves originals, reuses identical
+  regular copies, and refuses conflicting collisions, symlinks, foreign paths,
+  and secrets-looking names (a limited inherited filename heuristic only, not
+  content inspection or authorization). No network, upload, or send occurs.
+- `for-owner-guard` checks only the objective file-root invariant on documented
+  Claude Code `PreToolUse` (`SendUserFile`) and `Stop` hook payloads, fails
+  open on errors or unknown payloads, and never approves operations or grants
+  authority. Codex and Antigravity native file-tool boundaries remain
+  unverified (gap).
+- `clock-stamp.sh` reads the actual system clock in `owner_tz` and UTC and
+  emits generic text in plain, `--codex`, or `--agy` hook shapes with no
+  recovery calls or caller-identity claims.
+- `journal-add` stamps actual system time, bounds UTF-8 heading (240 bytes) and
+  stdin body (65536 bytes), refuses leading flags including `--help` as
+  headings (`--help` exits `0` with no effect), and appends only to an existing
+  regular user-owned file under `flock` with `O_APPEND | O_NOFOLLOW`.

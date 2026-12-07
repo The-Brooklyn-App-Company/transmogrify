@@ -2,3 +2,7 @@ node_modules/
 .worktrees/
 *.log
 .DS_Store
+
+# Python runtime caches are generated, never source.
+__pycache__/
+*.py[cod]

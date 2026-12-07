@@ -7,7 +7,7 @@
 # key      inbox folder name and stable id: [A-Za-z0-9._-]+
 # name     the session's display name (what the relay addresses)
 # session  session id, or `pending` / `-` when not known yet
-# client   claude | codex | custom | file-only; empty = profile relay_default
+# client   claude | codex | agy | custom | file-only; empty = profile relay_default
 # Empty fields are not allowed (tabs collapse); use `-`.
 
 # EXPERIMENTAL provider handoff: a lease in <project-dir>/.operator/lease
@@ -15,11 +15,48 @@
 # shellcheck disable=SC1091 # lib/lease.sh is followed from the scripts and checked itself
 . "$AO_SCRIPTS/lib/lease.sh"
 
+# _ao_v1_resolve KEY NAME DIR SID PROVIDER  Populate OP_* from one strict
+# v1 LANES.tsv row, preserving the client vs. model-family split (agy/antigravity
+# never implies a review family without verified owner evidence).
+_ao_v1_resolve() {
+  OP_KEY=$1 OP_NAME=$2 OP_DIR=$3 OP_SID=$4
+  case $5 in
+    antigravity) OP_CLIENT=agy ;;
+    *) OP_CLIENT=$5 ;;
+  esac
+  OP_PROVIDER=$OP_CLIENT
+  OP_LEASE=none OP_AUDIT_LEASE=- OP_LEASE_TRANS='' OP_LEASE_HEADER='' OP_LEASE_TAG='' OP_LEASE_PREV=- OP_EPOCH=-
+  if [ "$OP_CLIENT" = agy ]; then
+    if ao_model_evidence "$OP_DIR" agy "$OP_SID"; then
+      OP_FAMILY=$(ao_client_family "$OP_DIR" agy) || OP_FAMILY=unknown
+    else
+      OP_FAMILY=unknown
+    fi
+  else
+    OP_FAMILY=$(ao_client_family "$OP_DIR" "$OP_CLIENT") || OP_FAMILY=unknown
+  fi
+  ao_audit_resolve
+}
+
 # ao_registry_each CALLBACK  Call CALLBACK once per registry row with
 # OP_KEY, OP_NAME, OP_DIR, OP_SID and OP_CLIENT set (see ao_operator_resolve).
 # The registry is read on fd 3 and the callback runs with fd 3 closed and
 # stdin from /dev/null, so nothing it runs can swallow the remaining rows.
 ao_registry_each() {
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    _ao_snapshot=$(mktemp "$AO_TMPDIR/lanes-view.XXXXXX") || ao_die "$AO_E_FAIL" "cannot create strict route snapshot"
+    if ! sh "$AO_SCRIPTS/mail" lanes compat >"$_ao_snapshot"; then
+      rm -f "$_ao_snapshot"
+      ao_die "$AO_E_USAGE" "strict LANES metadata unavailable"
+    fi
+    while IFS="$AO_TAB" read -r _ao_k _ao_nm _ao_d _ao_s _ao_p <&3 || [ -n "${_ao_k-}" ]; do
+      [ -n "${_ao_k-}" ] || continue
+      _ao_v1_resolve "$_ao_k" "${_ao_nm-}" "${_ao_d-}" "${_ao_s-}" "${_ao_p-}"
+      "$1" 3<&- </dev/null
+    done 3<"$_ao_snapshot"
+    rm -f "$_ao_snapshot"
+    return 0
+  fi
   [ -r "$AO_REGISTRY" ] || ao_die "$AO_E_USAGE" "registry not readable: $AO_REGISTRY"
   _ao_rn=0
   while IFS="$AO_TAB" read -r _ao_k _ao_nm _ao_d _ao_s _ao_c _ao_rest <&3 || [ -n "${_ao_k-}" ]; do
@@ -37,12 +74,16 @@ ao_registry_each() {
 # ao_is_bridge_key KEY  True for the reserved mailroom bridge keys
 # (EXPERIMENTAL, lib/mailroom.sh): never relayed to, watched or reviewed.
 ao_is_bridge_key() {
-  case $1 in mailroom-claude | mailroom-codex) return 0 ;; esac
+  case $1 in mailroom-claude | mailroom-codex | bridge-claude | bridge-codex | bridge-antigravity) return 0 ;; esac
   return 1
 }
 
 # ao_registry_has KEY  True when KEY has a registry row.
 ao_registry_has() {
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    sh "$AO_SCRIPTS/mail" lanes resolve -- "$1" >/dev/null 2>&1
+    return $?
+  fi
   [ -r "$AO_REGISTRY" ] || return 1
   awk -F'\t' -v k="$1" '$1 == k { found = 1; exit } END { exit !found }' "$AO_REGISTRY"
 }
@@ -51,10 +92,20 @@ ao_registry_has() {
 # one operator. This is the single place that decides which provider and
 # session currently own an operator: the registry row, overridden by a lease
 # in the operator home (OP_LEASE: none, held, released, assigned or invalid;
-# OP_PROVIDER: the owning model family, also under a file-only transport;
+# OP_PROVIDER: legacy owning-client alias; OP_FAMILY: resolved model family;
 # EXPERIMENTAL, see ao_lease_route), and its switch-in audit state
 # (OP_AUDIT and friends, see ao_audit_resolve).
 ao_operator_resolve() {
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    _ao_compat=$(sh "$AO_SCRIPTS/mail" lanes compat) || ao_die "$AO_E_USAGE" "strict route unavailable"
+    _ao_row=$(printf '%s\n' "$_ao_compat" | awk -F'\t' -v k="$1" '$1 == k { print; exit }')
+    [ -n "$_ao_row" ] || ao_die "$AO_E_USAGE" "strict route unavailable"
+    IFS="$AO_TAB" read -r _ao_rk _ao_rnm _ao_rd _ao_rs _ao_rp <<EOF
+$_ao_row
+EOF
+    _ao_v1_resolve "$_ao_rk" "${_ao_rnm-}" "${_ao_rd-}" "${_ao_rs-}" "${_ao_rp-}"
+    return 0
+  fi
   OP_KEY=$1 OP_NAME=$2 OP_SID=$4
   OP_DIR=$(ao_expand_path "$3" /)
   OP_CLIENT=$(ao_cfg relay_default claude)
@@ -88,9 +139,11 @@ ao_operator_resolve() {
 # A registry audit is pending while change= is set and differs from the
 # .done file's change=. Both files are flat key=value, parsed literally.
 
-# ao_is_family CLIENT  True for a model family (claude, codex).
+# ao_is_family FAMILY  True for a model family (claude, codex, gemini).
+# Client != model family: agy can host several model families and does not
+# satisfy cross-family review policy on its own.
 ao_is_family() {
-  case $1 in claude | codex) return 0 ;; esac
+  case $1 in claude | codex | gemini) return 0 ;; esac
   return 1
 }
 
@@ -206,9 +259,9 @@ ao_audit_resolve() {
     1)
       # No record yet: a 0.2.0 marker still gives a baseline to compare.
       _ao_c=$(ao_audit_legacy "$OP_KEY")
-      if [ "$OP_LEASE" = none ] && [ -n "$_ao_c" ] && ao_is_family "$OP_PROVIDER" &&
-        [ "$_ao_c" != "$OP_PROVIDER" ]; then
-        OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$_ao_c -> $OP_PROVIDER"
+      if [ "$OP_LEASE" = none ] && [ -n "$_ao_c" ] && ao_is_family "$OP_FAMILY" &&
+        [ "$_ao_c" != "$OP_FAMILY" ]; then
+        OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$_ao_c -> $OP_FAMILY"
       fi
       return 0 ;;
     *) OP_AUDIT=invalid OP_AUDIT_FROM=registry; return 0 ;;
@@ -217,10 +270,10 @@ ao_audit_resolve() {
     OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$A_from -> $A_to"
     OP_AUDIT_HEADER=$(ao_audit_registry_header "$OP_KEY")
     OP_AUDIT_TAG=$(ao_audit_registry_tag)
-  elif [ "$OP_LEASE" = none ] && ao_is_family "$A_provider" && ao_is_family "$OP_PROVIDER" &&
-    [ "$A_provider" != "$OP_PROVIDER" ]; then
+  elif [ "$OP_LEASE" = none ] && ao_is_family "$A_provider" && ao_is_family "$OP_FAMILY" &&
+    [ "$A_provider" != "$OP_FAMILY" ]; then
     # Seen here first: cross-review.sh records it at its next run.
-    OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$A_provider -> $OP_PROVIDER"
+    OP_AUDIT=pending OP_AUDIT_FROM=registry OP_AUDIT_TRANS="$A_provider -> $OP_FAMILY"
   elif [ "$OP_AUDIT" = - ] && [ -n "$A_change" ]; then
     OP_AUDIT="done"
   fi
@@ -242,17 +295,18 @@ ao_audit_observe() {
     0) ;;
     1)
       A_provider=$(ao_audit_legacy "$OP_KEY")
-      [ -n "$A_provider" ] || ! ao_is_family "$OP_PROVIDER" || A_provider=$OP_PROVIDER
+      [ -n "$A_provider" ] || ! ao_is_family "$OP_FAMILY" || A_provider=$OP_FAMILY
       _ao_audit_put "$_ao_af" || return 1 ;;
     *) ao_audit_resolve; return 1 ;;
   esac
   rm -f "$_ao_old" "$AO_STATE/cross-review/$OP_KEY.switch-held"
-  if ao_is_family "$OP_PROVIDER" && [ "$OP_LEASE" != invalid ] && [ "$A_provider" != "$OP_PROVIDER" ]; then
+  if [ -n "$A_change" ] && [ "$A_change" != "$A_done" ]; then ao_audit_resolve; return 0; fi
+  if ao_is_family "$OP_FAMILY" && [ "$OP_LEASE" != invalid ] && [ "$A_provider" != "$OP_FAMILY" ]; then
     if ao_is_family "$A_provider" && [ "$OP_LEASE_PREV" != "$A_provider" ]; then
-      A_from=$A_provider A_to=$OP_PROVIDER A_since=$(ao_utc "$AO_T_EPOCH")
+      A_from=$A_provider A_to=$OP_FAMILY A_since=$(ao_utc "$AO_T_EPOCH")
       A_change=$((${A_change:-0} + 1))
     fi
-    A_provider=$OP_PROVIDER
+    A_provider=$OP_FAMILY
     _ao_audit_put "$_ao_af" || return 1
   fi
   ao_audit_resolve
@@ -323,7 +377,15 @@ ao_quiet_until() {
 # partial note and concurrent writers never overwrite each other. Prints the
 # path written.
 ao_inbox_put() {
-  ao_is_name "$1" || ao_die "$AO_E_USAGE" "invalid inbox key '$1'"
+  ao_is_name "${1-}" || ao_die "$AO_E_USAGE" "invalid inbox key '${1-}'"
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    # Generic hooks/workers reuse the one publisher; no private routing parser.
+    _ao_topic=${2:-note}
+    ao_note_meta_ok "$_ao_topic" || _ao_topic=$(ao_slug "$_ao_topic")
+    [ -n "$_ao_topic" ] || _ao_topic=note
+    sh "$AO_SCRIPTS/mail" send --from=automation --topic="$_ao_topic" -- "$1"
+    return $?
+  fi
   _ao_slug=$(ao_slug "$2")
   _ao_dir=$AO_INBOX/$1
   mkdir -p "$_ao_dir" || ao_die "$AO_E_FAIL" "cannot create $_ao_dir"
@@ -332,6 +394,64 @@ ao_inbox_put() {
     rm -f "$_ao_tmp"
     ao_die "$AO_E_FAIL" "cannot write a note in $_ao_dir"
   fi
+}
+
+# ao_note_meta_ok VALUE  True for one line of note metadata: not blank (in
+# ASCII or Unicode whitespace: U+0020, U+00A0, U+1680, U+2000-U+200A,
+# U+2028-U+2029, U+202F, U+205F, U+3000; C0/C1 whitespace is rejected below),
+# no leading or trailing ASCII space, and no control characters (C0, DEL, or
+# C1 in UTF-8), so it can never add a line or a field to a note's envelope.
+ao_note_meta_ok() {
+  case $1 in '' | ' '* | *' ') return 1 ;; esac
+  [ "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')" = "$1" ] || return 1
+  ! printf '%s\n' "$1" | LC_ALL=C grep -Eq -e "$(printf '\302[\200-\237]|^( |\302\240|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200)+$')"
+}
+
+# ao_inbox_put_canonical KEY TOPIC SOURCE  Publish stdin as a canonical note
+# in KEY's inbox, named <note id>--queue.md, where the note id is
+# <UTC stamp>-<hex> (stamp YYYYMMDDTHHMMSSZ, hex 32 lowercase from ao_hex).
+# The file is this envelope, then the body's exact bytes:
+#   # TOPIC
+#
+#   From: SOURCE
+#   Written: <the same clock reading as the stamp, RFC 3339 UTC>
+#   Note-ID: <note id, the whole <UTC stamp>-<hex>, as in the name>
+#
+# SOURCE is the writer's attribution claim, never an approval. Callers check
+# TOPIC and SOURCE (ao_note_meta_ok) and KEY before reading the body. The
+# note is written to a hidden temp file and hard-linked to its exact name:
+# never a numbered suffix, never an overwrite. Publication is not delivery.
+# Prints the path written.
+ao_inbox_put_canonical() {
+  ao_is_name "${1-}" || ao_die "$AO_E_USAGE" "invalid inbox key '${1-}'"
+  if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
+    ao_note_meta_ok "${2-}" || ao_die "$AO_E_USAGE" "TOPIC must be one non-blank line without control characters; nothing written"
+    ao_note_meta_ok "${3-}" || ao_die "$AO_E_USAGE" "SOURCE must be one non-blank line without control characters; nothing written"
+    sh "$AO_SCRIPTS/mail" send --from="$3" --topic="$2" -- "$1"
+    return $?
+  fi
+  _ao_id=$(ao_hex 16)
+  case $_ao_id in *[!0-9a-f]* | '') _ao_id= ;; esac
+  [ "${#_ao_id}" -eq 32 ] || ao_die "$AO_E_FAIL" "cannot read random bytes for a note id"
+  _ao_fmt='+%Y%m%dT%H%M%SZ %Y-%m-%dT%H:%M:%SZ'
+  if date -u -d "@$AO_T_EPOCH" +%s >/dev/null 2>&1; then
+    _ao_utc=$(date -u -d "@$AO_T_EPOCH" "$_ao_fmt")
+  else
+    _ao_utc=$(date -u -r "$AO_T_EPOCH" "$_ao_fmt")
+  fi || ao_die "$AO_E_FAIL" "cannot format the clock"
+  # One identity, <stamp>-<hex>, names the file and fills Note-ID.
+  _ao_nid=${_ao_utc% *}-$_ao_id
+  _ao_dir=$AO_INBOX/$1
+  _ao_dest=$_ao_dir/$_ao_nid--queue.md
+  mkdir -p "$_ao_dir" || ao_die "$AO_E_FAIL" "cannot create $_ao_dir"
+  _ao_tmp=$(mktemp "$_ao_dir/.tmp.XXXXXX") || ao_die "$AO_E_FAIL" "cannot write in $_ao_dir"
+  if ! { printf '# %s\n\nFrom: %s\nWritten: %s\nNote-ID: %s\n\n' "$2" "$3" "${_ao_utc#* }" "$_ao_nid" && cat; } >"$_ao_tmp" ||
+    ! ln "$_ao_tmp" "$_ao_dest" 2>/dev/null; then
+    rm -f "$_ao_tmp"
+    ao_die "$AO_E_FAIL" "cannot publish a note in $_ao_dir"
+  fi
+  rm -f "$_ao_tmp" || ao_warn "cannot remove $_ao_tmp"
+  printf '%s\n' "$_ao_dest"
 }
 
 # ao_note_oracle SLUG TEXT...  One-paragraph note to the Oracle's inbox.

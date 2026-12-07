@@ -8,6 +8,48 @@ Commands: `ops/mailroom.sh --help`. Conventions (titles, pins, one
 active side): [conventions](conventions.md). Which tool does what on each
 client: [client capabilities](client-capabilities.md).
 
+The default Claude duty template in local source uses the existing canonical
+v1 own-lane commission flow [below](#canonical-mail-dispatch-and-claude-relay),
+not the legacy ring-directory waiter described in the released ladders here.
+It requires the configured v1 profile and admitted `bridge-claude` route;
+installing the template alone neither configures nor proves that path. The
+legacy waiter remains a legacy mechanism, not an automatic fallback. An
+explicit/current v0 profile (including the default version 0) selects the
+unchanged `claude-legacy-AGENTS.md`; configured version 1 selects the v1 duty.
+Installer and host duty comparison use the same selection. This changes no
+profile, legacy supervisor/job or activation automatically.
+
+For configured v1, `install.sh host --apply` does not provision legacy ring
+folders, load/reload legacy tick/relay units, manage the legacy supervisor or
+remove probe state. Existing legacy jobs are left untouched, not retired.
+It reports `TODO: manual-v1-unit-adoption` and a separate native-helper gap.
+The existing `install.sh mail-units --out-dir DIR [--label-prefix LABEL]`
+renders profile-bound v1 dispatch/watchdog units offline only. The authorized
+owner must compare/adopt those units and retire any legacy producers under
+their own scope, then prove canonical delivery. Neither a rendered duty nor
+the host checklist claims v1 jobs are loaded or ready.
+
+For v1 the owner must review/migrate routing with the existing
+`ops/mail migrate plan --lanes FILE` and
+`ops/mail migrate apply --plan FILE --quiesced` flow, honoring its exact
+preimages, quiescence and legacy-lease refusals. It is not a session-creation
+or authorization command. Required configured state: `mailroom_version=1`,
+explicit `bridge_claude_t1=socket` opt-in, a provisioned `inbox/bridge-claude`,
+and the reviewed LANES.tsv `bridge-claude` row (role `bridge`, provider
+`claude`, exact native session address, home and generation). Keep that native
+Mailroom warm and admit its native SendMessage tool: the current adapter
+cannot wake a cold bridge without a supported path. The installed duty binds
+its absolute profile path and requires the native tool environment's
+`CLAUDE_CODE_HOST_SESSION_ID`; absence is a typed identity gap, never a reason
+to trust message/claim routing as authentication. Native metadata is not a grant.
+
+The default v1 Claude role only relays canonical transport commissions. Other
+fetched capability/lifecycle requests receive bounded BLOCKED results naming
+their Note-IDs on the existing owner return path; they are not silently dropped
+or executed beyond this role. Existing legacy setup/re-arm descriptions below
+apply only to v0; v1's canonical fetch/claim/native-send/result proof remains
+separate from legacy ring-directory checks and native acceptance is unproved.
+
 ## One rule
 
 **The relay routes, the bridges deliver, and one model-free supervisor
@@ -55,6 +97,9 @@ stable for receiver deduplication. A Codex transport result is not recipient
 receipt; ambiguous outcomes may remain unconfirmed and require owner diagnosis.
 
 **Codex queued handoffs share one durable fence per recipient** ([K-28](../../kit/KIT.md)).
+This section covers the doorbell watcher only; canonical `ops/mail` rings use
+one reservation per exact native target
+([below](#canonical-mail-dispatch-and-claude-relay)).
 Both paths claim every ring before dispatch. Native queue and CLI fallback
 share the queued reservation; CLI fallback is queued even when the original
 ring name said steer. Urgent native steer does not wait for or modify that
@@ -167,6 +212,42 @@ receipt files a ring, a readable transcript without a receipt returns it to
 the next tier, and an unreadable transcript alarms once and preserves it.
 An alarm counts as received only when the ring listing its note is delivered
 (`ok`, not bare CLI acceptance).
+
+## Canonical mail dispatch and Claude relay
+
+Unreleased source; synthetic tests only, no native acceptance. The canonical
+file-mail path ([`ops/lib/mail_dispatch.py`](../../ops/lib/mail_dispatch.py),
+[`mail_relay.py`](../../ops/lib/mail_relay.py)) sits beside the Codex watcher
+fence above and composes as follows:
+
+- **One reservation per exact native target.** `ops/mail dispatch` records a
+  `ring-attempt` in the existing ledger before any adapter effect, keyed by a
+  digest of the target's provider and native address, and looks it up across
+  every lane. Ordinary and urgent notes, fetch epochs and restarts share it;
+  urgency only selects `steer` and a shorter alarm lease. Antigravity file
+  transport is queue-only and records the steer request without upgrading it.
+- **Explicit settlement.** A reservation is `settled` only by a later
+  `ops/mail next --ring N` from the same lane, ring, target, provider and route
+  generation; `freed` only by a proven not-sent refusal before any write; and
+  `released-by-transition` only by a committed `LANES.tsv` generation change.
+  Release never claims the old input was consumed or absent. An elapsed lease
+  alarms the Oracle once and frees nothing; a target-less legacy attempt stays
+  parked unknown. The exact cooperative fetch is not a provider-consumed
+  receipt.
+- **Claude relay (G1).** Warm delivery retains the direct native socket path.
+  The cold bridge fallback stages a fixed-schema commission in the same ledger;
+  the dispatcher publishes it to `bridge-claude` after releasing the recipient
+  lock; that lane is
+  rung through its own reservation. The bridge runs `ops/mail relay claim
+  <COMMISSION>` before its one native `SendMessage` (the claim reconstructs
+  target and fetch text from live routes, never from the note), then
+  `ops/mail relay result <COMMISSION> --result sent|not-sent|unknown` once.
+  A recorded result frees nothing; the target ring stays reserved until the
+  settlement rules above. There is no direct unreserved bridge wake.
+- **Primary admission.** An Oracle-role lane whose `LANES.tsv` route and
+  keeper do not jointly match parks dispatch, relay and fetch
+  (`primary-holder-unpaired`) with mail left unread
+  ([lifecycle](mailroom-lifecycle.md#crash-gap-custody-and-stated-limitation)).
 
 ## Moving parts
 

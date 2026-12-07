@@ -40,7 +40,7 @@ const OPTIONAL_FILES = [
 ];
 // ops/, kit/ and skills/ are the operations layer (2.0): its sh tools, rules and
 // thin skills travel with the worker-lane skill so one install carries both.
-const REQUIRED_DIRS = ['scripts', 'docs', 'examples', 'ops', 'kit', 'skills'];
+const REQUIRED_DIRS = ['scripts', 'docs', 'examples', 'ops', 'kit', 'skills', 'modules'];
 
 function fail(message) {
   throw new Error(message);
@@ -202,6 +202,16 @@ function resolveWsRoot(sourceRoot = SOURCE_ROOT) {
   return { wsRoot, version: metadata.version };
 }
 
+// Code installs exclude generated/private history output just as npm packing does.
+// The existing full source symlink check still runs before this copy filter.
+function includeHistoryCode(source) {
+  const relative = path.relative(path.join(SOURCE_ROOT, 'modules', 'history'), source);
+  if (relative.startsWith(`..${path.sep}`) || relative === '..' || path.isAbsolute(relative)) return true;
+  return !relative.split(path.sep).some((name) =>
+    ['__pycache__', '.continuity', 'raw', 'raw.noindex', 'index.noindex', 'artifacts'].includes(name) ||
+    name === 'config.toml' || /\.py[cod]$|\.jsonl(?:\..*)?$|\.db(?:-.*)?$|\.sqlite.*$/.test(name));
+}
+
 // Copies one packaged entry into the stage, re-checking source safety and
 // refusing to overwrite anything already at the destination.
 function copyEntry(relativePath, destination) {
@@ -209,6 +219,7 @@ function copyEntry(relativePath, destination) {
   assertSourceTreeSafe(source);
   fs.cpSync(source, path.join(destination, relativePath), {
     recursive: fs.statSync(source).isDirectory(),
+    filter: includeHistoryCode,
     errorOnExist: true,
     force: false,
   });

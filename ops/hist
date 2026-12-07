@@ -1,0 +1,10 @@
+#!/bin/sh
+# hist - optional consolidated Continuity history interface; no transcript fallback.
+set -eu
+AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$AO_SCRIPTS/lib/core.sh"
+ao_load --no-state
+hist_cli=$(ao_cfg_path hist_cli '')
+[ -n "$hist_cli" ] || hist_cli=$AO_SCRIPTS/../modules/history/bin/hist
+[ -n "$hist_cli" ] && [ -x "$hist_cli" ] || ao_die "$AO_E_ROLE" "history backend unavailable; no transcript fallback"
+exec "$hist_cli" "$@"

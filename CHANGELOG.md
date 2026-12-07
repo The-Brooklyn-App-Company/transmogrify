@@ -6,6 +6,26 @@ Source changes only; native hook delivery, actual model context, clean-machine
 execution and client adoption remain unproved. Installing or upgrading this
 source does not change client settings, grant policy or running hooks.
 
+- **Portable skill inventory and sync** (K-10, K-14, K-15): add
+  `ops/skills-sync.py` and the synthetic
+  [manifest template](ops/templates/skills/MANIFEST.tsv) for local-only,
+  model-free `check`, `install`, and `inventory` against an explicit TSV
+  manifest. Relative paths resolve against the manifest directory with `~`
+  expansion and `--provider` filtering; `install` symlinks configured canonical
+  skills, preserves byte-identical real copies only into a configured
+  outside-catalog `--backup-dir`, leaves divergent folders, files, and foreign
+  or broken links untouched, and warns on external bundle version drift without
+  copying or upgrading it. Verified against isolated fixture directories only;
+  native client catalog acceptance and new native provider support remain out
+  of scope.
+
+- **Portable catch-up skill name** (K-14, K-15): rename the bundled
+  `return-to-desk` skill to `transmogrify-catch-up` so a host-specific skill
+  can retain the former name. Package upgrades remove the nested old copy;
+  rerunning the skills-link installer removes only this package's exact
+  legacy symlink and leaves unrelated skills intact. See the
+  [skill upgrade steps](skills/README.md#upgrading-the-catch-up-skill).
+
 - **Recovery context budgets** (K-10, K-11, K-15): add client-neutral
   `--measure` byte accounting, a 4096-byte UTF-8 current-state preview and
   complete mandatory read-first references. Invalid state emits a repair
@@ -29,12 +49,48 @@ source does not change client settings, grant policy or running hooks.
   changes; installer output does not prove automatic adoption by existing
   chats.
 
-## 2.0.2 (in progress)
+- **One reservation per exact native target** (K-28, K-37): canonical
+  `ops/mail dispatch` reserves each ring in the existing ledger before any
+  adapter effect, keyed by the target's provider and native address across
+  lanes, ordinary/urgent notes, fetch epochs and restarts; urgency selects
+  steer where supported and a shorter alarm lease, without another slot. Settlement is explicit: the exact
+  `ops/mail next --ring N` fetch, a proven not-sent refusal before any write,
+  or a committed route transition (released, never consumed). Exact
+  cooperative fetch is not a provider-consumed receipt; native queue/UI
+  absence remains unproved and unknown sends are never replayed
+  ([Mailroom](docs/operations/mailroom.md#canonical-mail-dispatch-and-claude-relay)).
+- **Claude relay commissions** (K-28): warm delivery retains the
+  native socket path. The cold bridge fallback stages a `bridge-claude`
+  commission in the same ledger; the dispatcher publishes it after releasing
+  the recipient lock. The bridge claims (`ops/mail relay claim`) before its one native `SendMessage`
+  and records one result that frees nothing. No direct unreserved bridge wake.
+- **Mailroom lifecycle `version 4`/`version 5`** (K-01, K-08, K-26): operator
+  and paired primary switches with Mailroom commissions, a designated creation
+  executor whose call ends at `creation-returned`, separate owner continuation
+  that checks observed role/model/home, joint `LANES.tsv`+keeper admission
+  before primary fetch, dispatch, relay and commissions, and an exact incoming
+  task claim before pins and retirement. Four read-only profile seams
+  (`x_mail_grant_reader`, `x_mail_primary_gate`, `x_mail_primary_docs`,
+  `x_mail_keeper`) grant nothing. Unconfigured grant-reader/primary-gate hooks
+  block; documents have a bounded built-in list and keeper defaults beside
+  the configured lane table.
+  Claude creation stays per-operation user-origin gated; Antigravity primary
+  remains unsupported ([lifecycle](docs/operations/mailroom-lifecycle.md)).
+- **Native capability request/result** (K-37): `ops/mail capability
+  describe|request|result` serializes cross-app requests over file mail.
+  Actual artifact or Sites publication is unproved; the publisher full-file-read
+  contract applies, with no checksum or summary substitute
+  ([native capabilities](docs/operations/native-capabilities.md)).
+- **History and effort forwarding:** the opt-in
+  [history module](modules/history/README.md) indexes canonical mail as
+  evidence, never authority; explicit model/effort choices are forwarded
+  without substitution ([execution profiles](docs/EXECUTION-PROFILES.md)).
 
-- **Per-recipient Codex queued-handoff fence** (K-28, K-37): native queue
-  and CLI fallback share a durable slot; urgent native steer remains immediate
-  with its per-ring no-replay guard. Re-arm requires exact target input and a
-  later same-turn completion or abort. Stable snapshots and pre-effect lineage
+- **Codex doorbell watcher queued-handoff fence** (K-28, K-37): for the
+  doorbell watcher path only, native queue and CLI fallback share a durable
+  per-recipient slot and urgent native steer keeps its per-ring no-replay
+  guard (canonical `ops/mail` uses the per-target reservation above). Re-arm
+  requires exact target input and a later same-turn completion or abort. Stable snapshots and pre-effect lineage
   prevent old input clearing a new attempt. Migration adopts actual active
   queued custody, without inventing holds over settled history or adding a
   reconciliation ledger. Synthetic tests follow the native input contract;

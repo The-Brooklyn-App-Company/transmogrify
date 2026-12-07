@@ -1,4 +1,62 @@
-# v0.3.1 validation
+# Validation and native acceptance
+
+Validate the exact candidate you plan to install. Source fixtures, installation,
+native delivery and user acceptance are separate results. The
+[product contract](../PRODUCT.md) defines the experience; the
+[support matrix](../../README.md#support-matrix) records released support.
+
+## Current automated checks
+
+From the repository root, with Node.js 20 or newer and supported Python 3:
+
+```sh
+npm ci --ignore-scripts
+npm test
+AO_TEST_SHELLS="sh dash" sh test/ops/run.sh
+sh ops/check.sh kit
+sh ops/check.sh leaks --no-denylist
+```
+
+The operations runner executes each shell fixture under the available selected
+shells, each canonical-mail Python suite in a separate isolated process, and
+the history module fixtures (the installed module itself remains opt-in). Provider commands are fakes; these checks
+do not create native chats, authenticate, load host jobs or prove delivery.
+A maintainer also runs the private-denylist check before publication. CI defines
+the required platform/version matrix and additional syntax, shellcheck and
+package checks; a local pass does not replace those jobs. On macOS, CI splits
+the operations suite by `AO_TEST_SHELLS` into an `sh` job and a `dash` job; each
+fails if its shell is missing and each still runs the Python suites.
+
+Use a temporary fixture directory outside every Git worktree. Set `TMPDIR` on
+the actual test child if a job wrapper supplies its own environment. Installation
+fixtures must own their Git roots; an enclosing source checkout is not an
+adopter home. Keep failed and timed-out results distinct from later passes.
+
+## Current native acceptance
+
+Prepare one consolidated session after unattended preflight. Use exact approved
+test targets and harmless payloads. Record the app/build, mechanism, source
+version, target identity and separate write, native observation, fetch and useful
+handling times; unavailable clocks remain unknown. Test direct and cross-app
+messages, busy recipients and coalescing, controlled failure plus automatic
+restoration, history lookup, capability results and complete lifecycle moves.
+The relevant interfaces and limits are in [Mailroom](mailroom.md),
+[lifecycle](mailroom-lifecycle.md) and [native capabilities](native-capabilities.md).
+
+Do not infer native startup or permission admission from rendered instructions,
+a successful CLI submission or a matching configuration hash. Confirm the
+incoming role/model/home, useful work and sidebar state before retiring the old
+seat. Report unsupported cold-wake, creation or publication paths before booking;
+do not substitute an unapproved UI action or replay an unknown operation.
+
+## Historical validation records
+
+The records below describe earlier versions and experiments. Their commands,
+counts, provider behavior and live-test proposals are historical evidence, not
+the current installation or acceptance procedure. Consult the current guides
+above before any host or native-app effect.
+
+### Historical v0.3.1 validation
 
 Release remains maintainer-owned. This release adds the experimental
 mailroom with per-side degradation ladders, tier telemetry, version
@@ -43,7 +101,7 @@ versions, the delivered-log rows and the times (in your local timezone).
 
 ---
 
-# v0.3.0 validation
+### Historical v0.3.0 validation
 
 Release remains maintainer-owned. Evidence below separates deterministic tests,
 actual installed CLI use, an existing-account live recipient, and unrun paths.
@@ -105,7 +163,7 @@ identifies the returned review artifact; maintainer approval gates publication.
 
 ---
 
-# Testing the experimental handoff layer
+### Historical experimental handoff-layer testing
 
 The lease, mailboxes, approvals ledger and takeover
 ([docs/operations/handoff.md](handoff.md)) are **experimental**. This page
@@ -117,9 +175,13 @@ doorbell fallback notification through it.
 
 ## 1. Automated suite (no models, no network)
 
+The worker-layer Node suite uses the host scratch-directory and child-umask
+setup in [Contributing: Verification](../../CONTRIBUTING.md#verification).
+The commands below exercise the operations layer with isolated fakes.
+
 ```sh
 test/ops/run.sh                       # every test, under sh and dash
-test/ops/run.sh test/ops/t_lease.sh test/ops/t_ask.sh test/ops/t_mail.sh   # this layer only
+test/ops/run.sh test/ops/t_lease.sh test/ops/t_ask.sh test/ops/t_mail.sh   # selected shell files; Python suites also run
 shellcheck -x ops/*.sh ops/lib/*.sh test/ops/*.sh
 ```
 

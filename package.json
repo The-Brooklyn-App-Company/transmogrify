@@ -36,6 +36,7 @@
     "examples/",
     "scripts/",
     "ops/",
+    "modules/",
     "kit/",
     "skills/",
     "LICENSE-agent-operations",
@@ -45,7 +46,7 @@
     "node": ">=20"
   },
   "dependencies": {
-    "ws": "^8.18.0"
+    "ws": "^8.23.0"
   },
   "scripts": {
     "runtime:up": "./scripts/runtime-up.sh",

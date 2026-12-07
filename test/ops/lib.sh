@@ -36,7 +36,8 @@ ao_test_setup() {
   chmod +x "$T/bin/lsappinfo" "$T/bin/open"
   PATH="$T/bin:$PATH" HOME=$T/user CLAUDE_CONFIG_DIR=$T/claude CODEX_HOME=$T/codex
   AO_PROFILE=$T/profile FAKE_LOG=$T/fake.log
-  export PATH HOME CLAUDE_CONFIG_DIR CODEX_HOME AO_PROFILE FAKE_LOG
+  PYTHONDONTWRITEBYTECODE=1
+  export PATH HOME CLAUDE_CONFIG_DIR CODEX_HOME AO_PROFILE FAKE_LOG PYTHONDONTWRITEBYTECODE
   # A suite run from inside an agent session must not inherit its identity
   # (bootstrap.sh, for one, takes the Codex thread as the Oracle's session).
   unset XDG_CONFIG_HOME XDG_STATE_HOME AO_NOW FAKE_MODE FAKE_OUTPUT FAKE_MCP AO_TIMEOUT_BIN \

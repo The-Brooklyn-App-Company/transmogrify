@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""grants.py - one client-neutral grants file, two native renderers, one three-state check.
+"""grants.py - one client-neutral grants file, native projections, one three-state check.
 
 Run through ops/grants.sh, which loads the profile and passes every path in the environment:
   GRANTS_SOURCE           the grants file (Markdown; format in docs/operations/grants.md)
@@ -13,7 +13,9 @@ Run through ops/grants.sh, which loads the profile and passes every path in the 
 
 Never prints a config file, a policy or the model catalog: hashes, lengths and origins only. No network, no
 Keychain, no Apple Events. Codex readback is a local `codex app-server` over stdio (initialize, config/read,
-configRequirements/read). Standard library only.
+configRequirements/read). Antigravity projection is experimental/target: structural native-loadability within the
+24000-byte always-on rule cap is checked locally; no live runtime readback or switch gate passes in this slice.
+Standard library only.
 """
 import datetime
 import fcntl
@@ -23,6 +25,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -65,6 +68,16 @@ REQUIREMENTS_OK = [k.strip() for k in os.environ.get("GRANTS_MANAGED_REQUIREMENT
 
 BEGIN = "# >>> transmogrify grants: managed by ops/grants.sh from the grants file; do not edit by hand >>>"
 END = "# <<< transmogrify grants <<<"
+AGENTS_BEGIN = "<!-- GRANTS:BEGIN managed by ops/grants.sh from the grants file; do not edit by hand -->"
+AGENTS_END = "<!-- GRANTS:END -->"
+AGY_CONTINUED = os.path.join(".agents", "rules", "AGENTS-continued.md")
+AGY_CONTINUED_BEGIN = "<!-- AGENTS-CONTINUED:BEGIN managed by ops/grants.sh from the grants file; do not edit by hand -->"
+AGY_CONTINUED_END = "<!-- AGENTS-CONTINUED:END -->"
+AGY_CONTINUED_HEADING = "# AGENTS.md, continued (Antigravity rule-size cap)"
+AGY_FRONTMATTER = "---\ntrigger: always_on\n---\n"
+AGY_RULE_CAP = 24000
+AGY_RULE_SAFE = 23000
+AGY_INCLUDE_RE = re.compile(r"@\[[^\]\n]*\]\(")
 TAG_RE = re.compile(r" \[grant:([a-z0-9][a-z0-9-]*)\]$")
 SECTION_RE = re.compile(r"^(Allowed|Limits|Does NOT cover)\b[^\n]*:$")
 MANAGED_LAYERS = ("mdm", "enterpriseManaged", "legacyManagedConfigTomlFromFile", "legacyManagedConfigTomlFromMdm")
@@ -142,8 +155,25 @@ def replace_if_unchanged(tmp, path, expected):
 
 # ---- source and registry --------------------------------------------------------------------------------------------
 def registry():
-    """{key: (name, home)} from REGISTRY.tsv."""
+    """{key: (name, home)} from REGISTRY.tsv, or the strict LANES table once schema v1 is active."""
     reg = {}
+    lane_path = os.environ.get('GRANTS_LANES') or (
+        os.environ.get('AO_LANES', '') if os.environ.get('AO_MAILROOM_VERSION') == '1' else '')
+    if lane_path:
+        # Isolated mode drops the script folder from sys.path; import the sibling
+        # strict reader explicitly, never from PYTHONPATH or the working directory.
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        from mail_lanes import read_lanes
+        try:
+            rows = read_lanes(lane_path)
+            reg = {k: (r['name'], r['home']) for k, r in rows.items() if r['role'] in ('operator', 'oracle')}
+        except (OSError, ValueError):
+            raise Fail('strict LANES metadata unavailable', E_USAGE)
+        if ORACLE not in reg or rows[ORACLE]['role'] != 'oracle':
+            raise Fail('configured Oracle role mismatch', E_USAGE)
+        return reg
     try:
         with open(REG, encoding="utf-8") as f:
             for line in f:
@@ -171,6 +201,16 @@ def between(text, name):
     return m.group(1)
 
 
+def between_optional(text, name):
+    nb = len(re.findall(r"<!-- %s:begin[^>]*-->" % name, text))
+    ne = len(re.findall(r"<!-- %s:end -->" % name, text))
+    if nb == 0 and ne == 0:
+        return None
+    if nb != 1 or ne != 1:
+        raise Fail("source: <!-- %s:begin --> and <!-- %s:end --> must appear once as a pair" % (name, name), E_USAGE)
+    return between(text, name)
+
+
 def fence(lines, i, where):
     """lines[i] is '~~~text'; returns (content, index after the closing fence)."""
     j = i + 1
@@ -188,7 +228,7 @@ def parse_source(path=None):
             text = f.read()
     except OSError:
         raise Fail("source: cannot read %s" % path, E_USAGE)
-    src = {"sha": sha(text), "baselines": {}, "grants": []}
+    src = {"sha": sha(text), "baselines": {}, "agy_preamble": None, "grants": []}
     for line in between(text, "baselines").splitlines():
         c = [x.strip() for x in line.strip().strip("|").split("|")]
         if len(c) == 4 and re.fullmatch(r"[0-9a-f]{64}", c[1]):
@@ -197,6 +237,12 @@ def parse_source(path=None):
     if "~~~text" not in pre:
         raise Fail("source: the preamble block has no ~~~text fence", E_USAGE)
     src["preamble"], _ = fence(pre, pre.index("~~~text"), "preamble")
+    agy_pre_raw = between_optional(text, "agy-preamble")
+    if agy_pre_raw is not None:
+        ap = agy_pre_raw.splitlines()
+        if "~~~text" not in ap:
+            raise Fail("source: the agy-preamble block has no ~~~text fence", E_USAGE)
+        src["agy_preamble"], _ = fence(ap, ap.index("~~~text"), "agy-preamble")
     chunks = re.split(r"^### grant: *", between(text, "grants"), flags=re.M)
     if chunks[0].strip():
         raise Fail("source: text before the first '### grant:' in the grants block", E_USAGE)
@@ -208,8 +254,8 @@ def parse_source(path=None):
 def parse_grant(chunk):
     lines = chunk.split("\n")
     gid = lines[0].strip()
-    g = {"id": gid, "title": "", "actors": [], "codex": None, "codex_reason": "", "words": [], "sections": [],
-         "claude": None, "expires": None}
+    g = {"id": gid, "title": "", "actors": [], "codex": None, "codex_reason": "", "agy": None, "agy_reason": "",
+         "agy_text": None, "words": [], "sections": [], "claude": None, "expires": None}
     i, cur = 1, None
     while i < len(lines):
         line = lines[i]
@@ -223,6 +269,17 @@ def parse_grant(chunk):
             if i >= len(lines) or lines[i] != "~~~text":
                 raise Fail("grant %s: 'Claude:' must be followed by a ~~~text fence" % gid, E_USAGE)
             g["claude"], i = fence(lines, i, "grant " + gid)
+            cur = None
+            continue
+        if line == "Antigravity:":
+            if g["agy_text"] is not None:
+                raise Fail("grant %s: duplicate 'Antigravity:' block" % gid, E_USAGE)
+            i += 1
+            while i < len(lines) and not lines[i].strip():
+                i += 1
+            if i >= len(lines) or lines[i] != "~~~text":
+                raise Fail("grant %s: 'Antigravity:' must be followed by a ~~~text fence" % gid, E_USAGE)
+            g["agy_text"], i = fence(lines, i, "grant " + gid)
             cur = None
             continue
         if SECTION_RE.match(line):
@@ -242,6 +299,10 @@ def parse_grant(chunk):
             elif k == "codex":
                 g["codex"] = v.split()[0].lower() == "yes" if v else None
                 g["codex_reason"] = v
+            elif k == "agy":
+                tok = v.split()[0].lower() if v else ""
+                g["agy"] = True if tok == "yes" else (False if tok == "no" else "invalid")
+                g["agy_reason"] = v
             elif k == "expires":
                 g["expires"] = v
             elif k == "words":
@@ -283,6 +344,16 @@ def validate(src, reg):
     errs = []
     if len(set(ids)) != len(ids):
         errs.append("duplicate grant ids")
+    ap = src.get("agy_preamble")
+    if ap is not None:
+        if not ap.strip():
+            errs.append("agy-preamble must not be empty")
+        if any(m in ap for m in (AGENTS_BEGIN, AGENTS_END, AGY_CONTINUED_BEGIN, AGY_CONTINUED_END)):
+            errs.append("agy-preamble must not contain managed grants markers")
+        if AGY_INCLUDE_RE.search(ap):
+            errs.append("agy-preamble must not contain @[...](...) includes")
+    if any(g["agy"] is True for g in src["grants"]) and ap is None:
+        errs.append("agy: yes grants require an <!-- agy-preamble:begin --> ... <!-- agy-preamble:end --> block")
     byid = {g["id"]: g for g in src["grants"]}
     for g in src["grants"]:
         p = "grant %s: " % g["id"]
@@ -297,6 +368,19 @@ def validate(src, reg):
                 errs.append(p + "actor '%s' is not operators, oracle or a registry key" % a)
         if g["codex"] is None:
             errs.append(p + "codex: must start with yes or no")
+        if g["agy"] == "invalid":
+            errs.append(p + "agy: must start with yes or no")
+        elif g["agy"] is True:
+            at = g["agy_text"]
+            if not at or not at.strip():
+                errs.append(p + "agy: yes needs an explicit non-empty Antigravity: ~~~text block")
+            else:
+                if any(m in at for m in (AGENTS_BEGIN, AGENTS_END, AGY_CONTINUED_BEGIN, AGY_CONTINUED_END)):
+                    errs.append(p + "Antigravity text must not contain managed grants markers")
+                if AGY_INCLUDE_RE.search(at):
+                    errs.append(p + "Antigravity text must not contain @[...](...) includes")
+        elif g["agy_text"] is not None:
+            errs.append(p + "agy is not yes, so it must not carry an Antigravity block")
         if not g["expires"] or not (g["expires"] == "never" or re.fullmatch(r"\d{4}-\d{2}-\d{2}", g["expires"])):
             errs.append(p + "expires: must be YYYY-MM-DD or never")
         if not g["words"]:
@@ -1142,6 +1226,586 @@ def codex_state(src, reg, key, resolve=True):
     return st
 
 
+# ---- Antigravity: native always-on instruction projection (experimental/target) -------------------------------------
+# Antigravity caps each rule file (AGENTS.md, .agents/rules/*.md) at 24,000 bytes after @[label](path) includes,
+# truncated on line boundaries. AGENTS.md keeps its unmanaged bytes and mode; when the text through GRANTS:END crosses
+# the 23,000-byte safe budget, the unloaded lines through GRANTS:END are carried verbatim in one always-on rule file
+# (.agents/rules/AGENTS-continued.md). Plain text is instruction context, not native permission enforcement, a
+# command-string classifier, or caller authentication.
+def agy_configured(src):
+    """True when the grants file carries explicit Antigravity configuration."""
+    return src.get("agy_preamble") is not None or any(g["agy"] is not None for g in src["grants"])
+
+
+def agy_grants(src, reg, key):
+    return [g for g in live(src) if g["agy"] is True and key in expand(g["actors"], reg)]
+
+
+def agy_grants_text(src, reg, key):
+    if src.get("agy_preamble") is None:
+        raise Fail("agy: grants file has no <!-- agy-preamble:begin --> block")
+    name, home = reg[key]
+    pre = src["agy_preamble"].replace("{key}", key).replace("{name}", name).replace("{home}", home)
+    parts, used = [pre.rstrip("\n")], []
+    for g in agy_grants(src, reg, key):
+        used.append(g["id"])
+        lines = ["### Grant `%s`: %s" % (g["id"], g["title"]), "", "The owner's words (verbatim):"]
+        lines += ['- "%s" (%s; %s)' % (w["quote"], w["date"], w["prov"]) for w in g["words"]]
+        if g["expires"] != "never":
+            lines += ["", "Expires: %s." % g["expires"]]
+        lines += ["", g["agy_text"].strip("\n")]
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts) + "\n", used
+
+
+def agy_managed_block(src, reg, key):
+    body, used = agy_grants_text(src, reg, key)
+    block = "\n".join([
+        AGENTS_BEGIN,
+        "<!-- actor=%s grants_sha256=%s source_sha256=%s -->" % (key, sha(body), src["sha"]),
+        body.rstrip("\n"),
+        AGENTS_END,
+    ])
+    return block, body, used
+
+
+def md_toplevel_lines(text):
+    """For each line of Markdown text, whether it is outside fenced code blocks."""
+    out, fence_char, fence_len = [], None, 0
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip("\r")
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if fence_char is None:
+            out.append(True)
+            if m:
+                ch = m.group(1)[0]
+                if ch == "~" or "`" not in line[m.end():]:
+                    fence_char, fence_len = ch, len(m.group(1))
+        else:
+            out.append(False)
+            if m and m.group(1)[0] == fence_char and len(m.group(1)) >= fence_len and not line[m.end():].strip():
+                fence_char, fence_len = None, 0
+    return out
+
+
+def split_agents(text):
+    """(lines_before, block_or_None, lines_after) for AGENTS.md; markers count only outside fenced code blocks."""
+    lines = text.split("\n")
+    top = md_toplevel_lines(text)
+    begins = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGENTS_BEGIN and top[i]]
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGENTS_END and top[i]]
+    if len(begins) > 1 or len(ends) > 1 or bool(begins) != bool(ends):
+        raise Fail("AGENTS.md managed grants markers are missing a pair or repeated")
+    if not begins:
+        return lines, None, []
+    b, e = begins[0], ends[0]
+    if e < b:
+        raise Fail("AGENTS.md managed grants markers are out of order")
+    return lines[:b], "\n".join(lines[b:e + 1]), lines[e + 1:]
+
+
+def compose_agents(existing, block):
+    """Replace the managed block in place (or insert after the first H1 paragraph / at top), keeping every
+    unmanaged byte intact. Verified by splitting the result again."""
+    before, old, after = split_agents(existing)
+    if old is not None:
+        if block is None:
+            new = "\n".join(before + after)
+            if before == [] and after == [""]:
+                new = ""
+            expect_b, expect_blk, expect_a = (new.split("\n"), None, [])
+        else:
+            new = "\n".join(before + block.split("\n") + after)
+            expect_b, expect_blk, expect_a = before, block, after
+    elif block is None:
+        return existing
+    elif existing == "":
+        new = block + "\n"
+        expect_b, expect_blk, expect_a = [], block, [""]
+    else:
+        lines = existing.split("\n")
+        top = md_toplevel_lines(existing)
+        h1 = [i for i, line in enumerate(lines) if top[i] and line.rstrip("\r").startswith("# ")]
+        at = 0
+        if h1:
+            at = h1[0] + 1
+            while at < len(lines) and lines[at].rstrip("\r").strip():
+                at += 1
+        head, tail = lines[:at], lines[at:]
+        sep = "\r" if head and head[-1].endswith("\r") else ""
+        prefix = head + [sep] if head else []
+        if not tail or tail == [""]:
+            suffix = [""]
+        elif tail[0].rstrip("\r").strip() == "":
+            suffix = tail
+        else:
+            suffix = [sep] + tail
+        new = "\n".join(prefix + block.split("\n") + suffix)
+        expect_b, expect_blk, expect_a = prefix, block, suffix
+    got_b, got_blk, got_a = split_agents(new)
+    if got_b != expect_b or got_blk != expect_blk or got_a != expect_a:
+        raise Fail("internal check failed: AGENTS.md text outside the managed block would change")
+    return new
+
+
+def is_managed_continued(text):
+    """True only for a structurally renderer-owned continuation file (never fenced examples or foreign outer text)."""
+    lines = text.split("\n")
+    top = md_toplevel_lines(text)
+    begins = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGY_CONTINUED_BEGIN and top[i]]
+    if len(begins) != 1:
+        return False
+    b = begins[0]
+    before = [line.rstrip("\r") for line in lines[:b]]
+    if before:
+        if len(before) == 2:
+            if before != ["---", "---"]:
+                return False
+        elif len(before) == 3:
+            if before[0] != "---" or before[2] != "---" or not re.fullmatch(r"trigger:[ \t]*\S*", before[1]):
+                return False
+        else:
+            return False
+    end_idx = len(lines) - 2 if len(lines) >= 2 and lines[-1] == "" else len(lines) - 1
+    if end_idx <= b + 1 or lines[end_idx].rstrip("\r") != AGY_CONTINUED_END:
+        return False
+    if lines[b + 1].rstrip("\r") != AGY_CONTINUED_HEADING:
+        return False
+    ends = [i for i, line in enumerate(lines) if line.rstrip("\r") == AGY_CONTINUED_END and top[i]]
+    if any(i != end_idx for i in ends):
+        return False
+    if top[end_idx] and ends != [end_idx]:
+        return False
+    return True
+
+
+def agy_continuation(home, agents_text):
+    """(continued_text_or_None, info) for Antigravity's 24,000-byte per-file cap (23,000-byte safe budget).
+
+    Reads AGENTS.md only through GRANTS:END, so edits after the block never stale the continuation.
+    Refuses @[...](...) includes through GRANTS:END or any continuation exceeding AGY_RULE_SAFE.
+    """
+    before, block, _ = split_agents(agents_text)
+    if block is None:
+        raise Fail("AGENTS.md has no managed grants block")
+    end = len(before) + block.count("\n")
+    lines = agents_text.split("\n")[:end + 1]
+    if AGY_INCLUDE_RE.search("\n".join(lines)):
+        raise Fail("AGENTS.md contains an @[...](...) include before GRANTS:END; refusing (unpredictable %d-byte cap)"
+                   % AGY_RULE_CAP)
+    prefix_bytes, keep, exceeded = 0, 0, False
+    for line in lines:
+        prefix_bytes += len(line.encode("utf-8")) + 1
+        if not exceeded:
+            if prefix_bytes > AGY_RULE_SAFE:
+                exceeded = True
+            else:
+                keep += 1
+    info = {"prefix_bytes": prefix_bytes, "keep": keep, "end_line": end + 1, "cont_bytes": 0}
+    if keep == len(lines):
+        return None, info
+    cont_lines = [
+        "---",
+        "trigger: always_on",
+        "---",
+        AGY_CONTINUED_BEGIN,
+        AGY_CONTINUED_HEADING,
+        "",
+        "Antigravity loads at most %d bytes per always-on rule file (`AGENTS.md`, `.agents/rules/*.md`), "
+        "truncated on line boundaries. Lines %d-%d of `%s/AGENTS.md`, ending with the managed standing-grants "
+        "block, are projected verbatim below (within the %d-byte safe budget). Plain text here is instruction "
+        "context, not native permission enforcement or caller authentication; it adds no authority beyond "
+        "`AGENTS.md` and the grants file. Lines after %d are not copied here: read `%s/AGENTS.md` "
+        "from line %d onward with your file-read tool before acting." % (
+            AGY_RULE_CAP, keep + 1, end + 1, home, AGY_RULE_SAFE, end + 1, home, end + 2),
+        "",
+    ] + lines[keep:] + [AGY_CONTINUED_END]
+    cont_text = "\n".join(cont_lines) + "\n"
+    cont_bytes = len(cont_text.encode("utf-8"))
+    if cont_bytes > AGY_RULE_SAFE:
+        raise Fail("continuation exceeds %d-byte safe budget (%d bytes; native cap %d bytes): shorten AGENTS.md "
+                   "before GRANTS:END or shorten this actor's Antigravity grants" % (
+                       AGY_RULE_SAFE, cont_bytes, AGY_RULE_CAP))
+    info["cont_bytes"] = cont_bytes
+    return cont_text, info
+
+
+def agy_projection_sha(key, src, block, cont_text):
+    return sha(json.dumps({
+        "actor": key,
+        "source_sha256": src["sha"],
+        "block_sha256": sha(block),
+        "continued_sha256": sha(cont_text) if cont_text is not None else None,
+    }, sort_keys=True))
+
+
+def safe_agy_target(path, root):
+    """Target must be a plain file inside root, with no symlinked components inside root and never under $HOME/.agents."""
+    real_root = os.path.realpath(root)
+    rel = os.path.relpath(path, root)
+    if rel.startswith("..") or os.path.isabs(rel):
+        raise Fail("refusing: %s is outside %s" % (path, root))
+    cur = root
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            raise Fail("refusing: %s is a symlink" % cur)
+    real = os.path.realpath(path)
+    if not real.startswith(real_root + os.sep):
+        raise Fail("refusing: %s resolves outside %s (%s)" % (path, root, real))
+    user_agents = os.path.realpath(os.path.join(os.environ.get("HOME", "/nonexistent"), ".agents"))
+    if real == user_agents or real.startswith(user_agents + os.sep):
+        raise Fail("refusing: %s resolves inside user %s" % (path, user_agents))
+
+
+def agy_targets(src, reg):
+    """Registry keys whose home gets (or must lose) a managed Antigravity projection."""
+    keys = [k for k in reg if agy_grants(src, reg, k)]
+    for k, (_, home) in reg.items():
+        if k in keys:
+            continue
+        agents_p = os.path.join(home, "AGENTS.md")
+        cont_p = os.path.join(home, AGY_CONTINUED)
+        try:
+            if not os.path.islink(agents_p):
+                txt = current(agents_p)
+                if txt is not None:
+                    try:
+                        has_blk = split_agents(txt)[1] is not None
+                    except Fail:
+                        has_blk = True
+                    if has_blk:
+                        keys.append(k)
+                        continue
+        except (OSError, UnicodeDecodeError):
+            pass
+        try:
+            if not os.path.islink(cont_p):
+                ctxt = current(cont_p)
+                if ctxt is not None and is_managed_continued(ctxt):
+                    keys.append(k)
+        except (OSError, UnicodeDecodeError):
+            pass
+    return sorted(keys)
+
+
+def _custody_note(before, pre_path):
+    if before is None:
+        return "file was newly created"
+    if not pre_path:
+        return "no preimage artifact retained"
+    try:
+        st = os.lstat(pre_path)
+    except FileNotFoundError:
+        return "no preimage artifact retained"
+    except OSError as err:
+        return "preimage staged at %s (unverifiable: %s)" % (pre_path, type(err).__name__)
+    if stat.S_ISREG(st.st_mode):
+        return "preimage retained at %s" % pre_path
+    return "no preimage artifact retained"
+
+
+def _restore_file(path, before, mode, written, pre_path=None):
+    """Restore path to before only if path still holds written; returns (ok, note)."""
+    if os.path.islink(path):
+        return False, "NOT rolled back %s: replaced by a symlink (%s)" % (path, _custody_note(before, pre_path))
+    try:
+        now = current(path)
+    except (OSError, UnicodeDecodeError) as err:
+        detail = "%s: %s" % (type(err).__name__, err) if str(err) else type(err).__name__
+        return False, "FAILED to roll back %s (%s; %s)" % (path, detail, _custody_note(before, pre_path))
+    if now != written:
+        return False, "NOT rolled back %s: changed after the write (%s)" % (path, _custody_note(before, pre_path))
+    if before is not None:
+        src_tmp = pre_path
+        try:
+            if src_tmp is None:
+                src_tmp = write_temp(path, before, mode)
+            os.replace(src_tmp, path)
+        except OSError as err:
+            detail = "%s: %s" % (type(err).__name__, err) if str(err) else type(err).__name__
+            return False, "FAILED to roll back %s (%s; %s)" % (path, detail, _custody_note(before, src_tmp))
+    else:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            detail = "%s: %s" % (type(err).__name__, err) if str(err) else type(err).__name__
+            return False, "FAILED to roll back %s (%s; file was newly created)" % (path, detail)
+    return True, "rolled back %s" % path
+
+
+def render_agy(src, reg, key, out_dir=None, dry=False):
+    if key not in reg:
+        raise Fail("agy: '%s' is not a registry key" % key, E_USAGE)
+    if not agy_configured(src):
+        raise Fail("agy %s: grants file has no Antigravity configuration (missing <!-- agy-preamble:begin --> and no agy: grants)" % key)
+    _, home = reg[key]
+    root = os.path.join(out_dir, key) if out_dir else home
+    live_agents = os.path.join(home, "AGENTS.md")
+    agents_path = os.path.join(root, "AGENTS.md")
+    cont_path = os.path.join(root, AGY_CONTINUED)
+    safe_agy_target(agents_path, root)
+    safe_agy_target(cont_path, root)
+    agents_snap = current(agents_path)
+    cont_snap = current(cont_path)
+    if cont_snap is not None and not is_managed_continued(cont_snap):
+        raise Fail("agy %s: unmanaged %s exists; refusing to overwrite or remove" % (key, cont_path))
+    existing_agents = agents_snap if agents_snap is not None else ((current(live_agents) or "") if out_dir else "")
+    try:
+        split_agents(existing_agents)
+    except Fail as e:
+        raise Fail("agy %s: not rendered: %s (%s)" % (key, e, agents_path))
+    used_grants = agy_grants(src, reg, key)
+    if used_grants:
+        block, _, used = agy_managed_block(src, reg, key)
+        new_agents = compose_agents(existing_agents, block)
+        try:
+            cont_text, info = agy_continuation(home, new_agents)
+        except Fail as e:
+            raise Fail("agy %s: not rendered: %s" % (key, e))
+        proj_sha = agy_projection_sha(key, src, block, cont_text)
+        cont_desc = ("continuation %d/%d bytes (lines %d-%d)" % (
+            info["cont_bytes"], AGY_RULE_SAFE, info["keep"] + 1, info["end_line"])
+            if cont_text is not None else "no continuation needed")
+        tag = "agy %s: projection %s (%d/%d bytes through GRANTS:END; %s; grants %s)" % (
+            key, short(proj_sha), info["prefix_bytes"], AGY_RULE_SAFE, cont_desc, ",".join(used))
+    else:
+        block, cont_text, proj_sha = None, None, None
+        had_managed = (split_agents(existing_agents)[1] is not None) or (cont_snap is not None)
+        new_agents = compose_agents(existing_agents, None)
+        tag = ("agy %s: no grant applies; managed projection removed" if had_managed else
+               "agy %s: no grant applies") % key
+    agents_unchanged = (agents_snap == new_agents) or (agents_snap is None and new_agents == "")
+    cont_unchanged = (cont_snap == cont_text)
+    if agents_unchanged and cont_unchanged:
+        print(tag + "; rendered, no change: " + agents_path)
+        return E_OK
+    if dry:
+        dest = agents_path + (" + " + cont_path if cont_text is not None else "")
+        print(tag + "; dry run, nothing written: " + dest)
+        return E_OK
+    writer_lock()
+    if not agents_unchanged:
+        os.makedirs(os.path.dirname(agents_path), exist_ok=True)
+    if cont_text is not None and not cont_unchanged:
+        os.makedirs(os.path.dirname(cont_path), exist_ok=True)
+    safe_agy_target(agents_path, root)
+    safe_agy_target(cont_path, root)
+    before_agents = current(agents_path)
+    before_cont = current(cont_path)
+    if before_agents != agents_snap:
+        raise Fail("agy %s: %s changed during the render; nothing written, run it again" % (key, agents_path))
+    if before_cont != cont_snap:
+        raise Fail("agy %s: %s changed during the render; nothing written, run it again" % (key, cont_path))
+    if before_cont is not None and not is_managed_continued(before_cont):
+        raise Fail("agy %s: unmanaged %s exists; refusing to overwrite or remove" % (key, cont_path))
+    agents_mode = (os.stat(agents_path).st_mode & 0o7777) if before_agents is not None else 0o644
+    cont_mode = (os.stat(cont_path).st_mode & 0o7777) if before_cont is not None else 0o644
+    pre_agents, pre_cont = None, None
+    tmp_agents, tmp_cont = None, None
+    wrote_agents, wrote_cont = False, False
+    try:
+        if not agents_unchanged:
+            if before_agents is not None:
+                pre_agents = write_temp(agents_path, before_agents, agents_mode)
+            tmp_agents = write_temp(agents_path, new_agents, agents_mode)
+        if not cont_unchanged:
+            if before_cont is not None:
+                pre_cont = write_temp(cont_path, before_cont, cont_mode)
+            if cont_text is not None:
+                tmp_cont = write_temp(cont_path, cont_text, cont_mode)
+        if tmp_agents is not None:
+            # From this boundary an interruption may follow a committed mutation.
+            # Keep its preimage; restoration still checks the expected postimage.
+            wrote_agents = True
+            replace_if_unchanged(tmp_agents, agents_path, before_agents)
+            tmp_agents = None
+        if tmp_cont is not None:
+            wrote_cont = True
+            replace_if_unchanged(tmp_cont, cont_path, before_cont)
+            tmp_cont = None
+        elif not cont_unchanged and cont_text is None:
+            if current(cont_path) != before_cont:
+                raise Fail("%s changed during the render; nothing written, run it again" % cont_path)
+            wrote_cont = True
+            os.unlink(cont_path)
+        disk_agents = current(agents_path) or ""
+        _, disk_blk, _ = split_agents(disk_agents)
+        if block is not None:
+            if disk_blk != block:
+                raise Fail("written AGENTS.md managed block does not match projection")
+            check_cont, _ = agy_continuation(home, disk_agents)
+            if current(cont_path) != check_cont:
+                raise Fail("written continuation file does not match projection")
+        elif disk_blk is not None or current(cont_path) is not None:
+            raise Fail("managed projection was not cleanly removed")
+    except BaseException as e:
+        for t in (tmp_agents, tmp_cont):
+            if t is not None:
+                try:
+                    os.unlink(t)
+                except OSError:
+                    pass
+        if not wrote_cont and pre_cont is not None:
+            try:
+                os.unlink(pre_cont)
+            except OSError:
+                pass
+        if not wrote_agents and pre_agents is not None:
+            try:
+                os.unlink(pre_agents)
+            except OSError:
+                pass
+        notes = []
+        rollback_ok = True
+        if wrote_cont:
+            ok, note = _restore_file(cont_path, before_cont, cont_mode, cont_text, pre_cont)
+            rollback_ok = rollback_ok and ok
+            notes.append(note)
+        if wrote_agents:
+            ok, note = _restore_file(agents_path, before_agents, agents_mode, new_agents, pre_agents)
+            rollback_ok = rollback_ok and ok
+            notes.append(note)
+        msg = "; ".join(notes) if notes else "nothing written"
+        if not isinstance(e, Exception):
+            print("agy %s: interrupted; %s" % (key, msg), file=sys.stderr)
+            raise
+        status = "failed" if not notes else ("rolled-back" if rollback_ok else "rollback-incomplete")
+        if status == "rollback-incomplete":
+            log("render-agy", "agy", key, status, proj_sha or "-", "detail=" + re.sub(r"[\t\r\n]+", " ", msg))
+        else:
+            log("render-agy", "agy", key, status, proj_sha or "-")
+        if isinstance(e, Fail):
+            initial = str(e)
+        elif isinstance(e, OSError) and str(e):
+            initial = "write failed: %s: %s" % (type(e).__name__, e)
+        else:
+            initial = "write failed: %s" % type(e).__name__
+        raise Fail("agy %s: %s; %s" % (key, initial, msg))
+    for p in (pre_agents, pre_cont):
+        if p is not None:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+    dest = agents_path + (" + " + cont_path if cont_text is not None else "")
+    print(tag + "; written (structural projection only; no live runtime readback): " + dest)
+    log("render-agy", "agy", key, "written", proj_sha or "-")
+    return E_OK
+
+
+def agy_structural_verdict(home, agents_text, cont_disk, want_cont, info):
+    """Verify native-loadable structural invariants (distinct from byte-match and from live runtime acceptance)."""
+    if AGY_INCLUDE_RE.search("\n".join(agents_text.split("\n")[:info["end_line"]])):
+        return False, "AGENTS.md has an @[...](...) include before GRANTS:END (cap unpredictable)"
+    if info["prefix_bytes"] <= AGY_RULE_SAFE:
+        if cont_disk is not None:
+            return False, "stale continuation file present though AGENTS.md fits within %d-byte safe budget" % AGY_RULE_SAFE
+        return True, ("structurally native-loadable (%d bytes through GRANTS:END <= %d-byte safe / %d-byte native cap; "
+                      "no live Antigravity runtime readback, not native auth/permission proof)" % (
+                          info["prefix_bytes"], AGY_RULE_SAFE, AGY_RULE_CAP))
+    if cont_disk is None:
+        return False, ("not native-loadable: AGENTS.md through GRANTS:END is %d bytes (> %d-byte safe budget / "
+                       "%d-byte native cap) without %s" % (info["prefix_bytes"], AGY_RULE_SAFE, AGY_RULE_CAP, AGY_CONTINUED))
+    if not cont_disk.startswith(AGY_FRONTMATTER):
+        return False, "%s lacks always_on frontmatter" % AGY_CONTINUED
+    if AGY_INCLUDE_RE.search(cont_disk):
+        return False, "%s contains an @[...](...) include" % AGY_CONTINUED
+    cbytes = len(cont_disk.encode("utf-8"))
+    if cbytes > AGY_RULE_SAFE:
+        return False, "%s is %d bytes (> %d-byte safe / %d-byte native cap)" % (
+            AGY_CONTINUED, cbytes, AGY_RULE_SAFE, AGY_RULE_CAP)
+    if cont_disk != want_cont:
+        return False, "%s does not match exact unloaded lines through GRANTS:END" % AGY_CONTINUED
+    return True, ("structurally native-loadable (%d bytes through GRANTS:END + %d-byte always_on continuation <= "
+                  "%d-byte safe / %d-byte native cap; no live Antigravity runtime readback, not native "
+                  "auth/permission proof)" % (info["prefix_bytes"], cbytes, AGY_RULE_SAFE, AGY_RULE_CAP))
+
+
+def agy_state(src, reg, key, resolve=True):
+    st = {"rendered": (False, ""), "resolved": (None, "not checked"), "sha": None}
+    if not agy_configured(src):
+        st["rendered"] = (False, "grants file has no Antigravity configuration (missing <!-- agy-preamble:begin --> or agy: grants)")
+        st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
+        return st
+    _, home = reg[key]
+    agents_path = os.path.join(home, "AGENTS.md")
+    cont_path = os.path.join(home, AGY_CONTINUED)
+    try:
+        safe_agy_target(agents_path, home)
+        safe_agy_target(cont_path, home)
+        agents_disk = current(agents_path)
+        cont_disk = current(cont_path)
+        _, blk, _ = split_agents(agents_disk or "")
+    except (Fail, UnicodeDecodeError) as e:
+        st["rendered"] = (False, "%s: %s" % (agents_path, e))
+        st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
+        return st
+    if not agy_grants(src, reg, key):
+        clean = blk is None and cont_disk is None
+        if clean:
+            st["rendered"] = (True, "no grant applies")
+            st["resolved"] = (None, "nothing to resolve")
+        else:
+            why = "managed AGY projection remains but no grant applies (render-agy to remove it)"
+            if cont_disk is not None and not is_managed_continued(cont_disk):
+                why = "unmanaged %s exists; reconcile by hand" % cont_path
+            st["rendered"] = (False, why)
+            st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
+        return st
+    want_block, _, _ = agy_managed_block(src, reg, key)
+    try:
+        plan_agents = compose_agents(agents_disk or "", want_block)
+        plan_cont, _ = agy_continuation(home, plan_agents)
+        st["sha"] = agy_projection_sha(key, src, want_block, plan_cont)
+    except Fail:
+        st["sha"] = None
+    if agents_disk is None:
+        st["rendered"] = (False, "no %s" % agents_path)
+        st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
+        return st
+    if blk is None:
+        st["rendered"] = (False, "no managed GRANTS block in %s" % agents_path)
+        st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
+        return st
+    if blk != want_block:
+        st["rendered"] = (False, "disk AGENTS.md block %s differs from rendering %s (grants file changed?)" % (
+            short(sha(blk)), short(sha(want_block))))
+        st["resolved"] = (False, "not rendered") if resolve else st["resolved"]
+        return st
+    try:
+        want_cont, info = agy_continuation(home, agents_disk)
+    except Fail as e:
+        st["rendered"] = (False, str(e))
+        st["resolved"] = (False, str(e)) if resolve else st["resolved"]
+        return st
+    st["sha"] = agy_projection_sha(key, src, want_block, want_cont)
+    if want_cont is not None:
+        if cont_disk is None:
+            st["rendered"] = (False, "missing continuation %s (%d bytes through GRANTS:END > %d-byte safe budget)" % (
+                cont_path, info["prefix_bytes"], AGY_RULE_SAFE))
+        elif not is_managed_continued(cont_disk):
+            st["rendered"] = (False, "unmanaged %s exists; reconcile by hand" % cont_path)
+        elif cont_disk != want_cont:
+            st["rendered"] = (False, "continuation %s sha %s differs from rendering %s" % (
+                cont_path, short(sha(cont_disk)), short(sha(want_cont))))
+        else:
+            st["rendered"] = (True, "AGENTS.md block %s + continuation %s match grants file (%d bytes through GRANTS:END)" % (
+                short(sha(want_block)), short(sha(want_cont)), info["prefix_bytes"]))
+    elif cont_disk is not None:
+        why = ("stale managed %s exists (render-agy to remove it)" if is_managed_continued(cont_disk)
+               else "unmanaged %s exists; reconcile by hand") % cont_path
+        st["rendered"] = (False, why)
+    else:
+        st["rendered"] = (True, "AGENTS.md block %s matches grants file (%d bytes through GRANTS:END; no continuation needed)" % (
+            short(sha(want_block)), info["prefix_bytes"]))
+    if resolve:
+        st["resolved"] = agy_structural_verdict(home, agents_disk, cont_disk, want_cont, info)
+    return st
+
+
 # ---- accepted state -------------------------------------------------------------------------------------------------
 def accepted(side, actor, h):
     try:
@@ -1173,8 +1837,14 @@ def cmd_gate(src, reg, key, side):
     elif side == "codex":
         st = codex_state(src, reg, key, True)
         label = "codex " + key
+    elif side in ("agy", "antigravity"):
+        st = agy_state(src, reg, key, True)
+        print("grants gate agy %s: REFUSED (experimental structural projection only; no concrete supported native "
+              "Antigravity readback gate; rendered %s: %s; resolved %s: %s)" % (
+                  key, word(st["rendered"][0]), st["rendered"][1], word(st["resolved"][0]), st["resolved"][1]))
+        return E_FINDINGS
     else:
-        raise Fail("gate: the side must be claude or codex", E_USAGE)
+        raise Fail("gate: the side must be claude, codex or agy", E_USAGE)
     ok = side_ok(st)
     print("grants gate %s: %s (rendered %s: %s; resolved %s: %s)" % (
         label, "ok" if ok else "REFUSED", word(st["rendered"][0]), st["rendered"][1], word(st["resolved"][0]),
@@ -1202,8 +1872,8 @@ def cmd_check(args, src, reg):
         else:
             raise Fail("check: unknown or incomplete argument %s" % a, E_USAGE)
         i += 1
-    if side not in ("all", "claude", "codex"):
-        raise Fail("check: --side must be claude, codex or all", E_USAGE)
+    if side not in ("all", "claude", "codex", "agy"):
+        raise Fail("check: --side must be claude, codex, agy or all", E_USAGE)
     bad, out = False, []
     if not findings:
         out.append("grants: file ok (%d grants, %d live; sha %s)" % (len(src["grants"]), len(live(src)),
@@ -1246,6 +1916,42 @@ def cmd_check(args, src, reg):
                 out.append("codex %s: rendered %s (%s) | resolved %s (%s) | accepted %s (%s)" % (
                     k, word(st["rendered"][0]), st["rendered"][1], word(st["resolved"][0]), st["resolved"][1],
                     word(acc[0]), acc[1]))
+    if side == "agy":
+        keys = [actor] if actor else agy_targets(src, reg)
+        if not keys:
+            if not agy_configured(src):
+                bad = True
+                why = "grants file has no Antigravity configuration (missing <!-- agy-preamble:begin --> or agy: grants)"
+                if findings:
+                    out.append("- grants: agy not configured: " + why)
+                else:
+                    out.append("agy: rendered NO (%s) | resolved NO (not rendered) | accepted - (-)" % why)
+            elif not findings:
+                out.append("agy: rendered OK (no live agy grants apply) | resolved - (nothing to resolve) | accepted - (-)")
+        for k in keys:
+            if k not in reg:
+                out.append("%sagy %s: not a registry key" % ("- grants: " if findings else "", k))
+                bad = True
+                continue
+            st = agy_state(src, reg, k, resolve)
+            acc = accepted("agy", k, st["sha"]) if st["sha"] else (None, "-")
+            bad |= not side_ok(st, resolve)
+            if findings:
+                for n in ("rendered", "resolved"):
+                    if st[n][0] is False:
+                        out.append("- grants: agy %s not %s: %s" % (k, n, st[n][1]))
+                if st["sha"] and st["rendered"][0] and not acc[0]:
+                    out.append("- grants: agy %s accepted-state probe pending (%s)" % (k, acc[1]))
+            else:
+                if acc[0] is True:
+                    acc_msg = acc[1] + "; recorded probe only, not native auth/permission proof"
+                elif acc[0] is False:
+                    acc_msg = acc[1] + "; hash equality is not native behavior proof"
+                else:
+                    acc_msg = acc[1]
+                out.append("agy %s: rendered %s (%s) | resolved %s (%s) | accepted %s (%s)" % (
+                    k, word(st["rendered"][0]), st["rendered"][1], word(st["resolved"][0]), st["resolved"][1],
+                    word(acc[0]), acc_msg))
     if out:
         print("\n".join(out))
     return E_FINDINGS if bad else E_OK
@@ -1268,8 +1974,17 @@ def cmd_accept(args, src, reg):
         h = st["sha"]
         if not h:
             raise Fail("accept: no grant renders for %s on Codex" % actor, E_USAGE)
+    elif side == "agy":
+        if actor not in reg:
+            raise Fail("accept: '%s' is not a registry key" % actor, E_USAGE)
+        if not agy_configured(src):
+            raise Fail("accept: grants file has no Antigravity configuration", E_FINDINGS)
+        if not agy_grants(src, reg, actor):
+            raise Fail("accept: no grant renders for %s on AGY" % actor, E_USAGE)
+        st = agy_state(src, reg, actor, True)
+        h = st["sha"]
     else:
-        raise Fail("accept: the side must be claude or codex", E_USAGE)
+        raise Fail("accept: the side must be claude, codex or agy", E_USAGE)
     if not side_ok(st):
         raise Fail("accept: %s %s is not rendered and resolved; a probe can't be recorded" % (side, actor), E_FINDINGS)
     os.makedirs(os.path.dirname(ACCEPTED) or ".", exist_ok=True)
@@ -1278,7 +1993,11 @@ def cmd_accept(args, src, reg):
         if f.tell() == 0:
             f.write("# utc\tside\tactor\tsha256\tprobe\n")
         f.write("\t".join([stamp, side, actor, h, note]) + "\n")
-    print("grants: accepted %s %s at %s" % (side, actor, short(h)))
+    if side == "agy":
+        print("grants: accepted agy %s at %s (recorded fresh-session probe only; not native auth/permission proof)" % (
+            actor, short(h)))
+    else:
+        print("grants: accepted %s %s at %s" % (side, actor, short(h)))
     return E_OK
 
 
@@ -1342,6 +2061,36 @@ def main(argv):
             for k in keys:
                 try:
                     render_codex(src, reg, k, out_dir, "--dry-run" in rest, "--no-readback" not in rest)
+                except Fail as e:
+                    print(str(e), file=sys.stderr)
+                    rc = max(rc, e.code)
+            return rc
+        if cmd == "render-agy":
+            out_dir, keys, rest = None, None, list(args)
+            if "--out-dir" in rest:
+                j = rest.index("--out-dir")
+                out_dir = rest[j + 1]
+                del rest[j:j + 2]
+            if "--actor" in rest and "--all" in rest:
+                raise Fail("render-agy: pass either --actor KEY or --all, not both", E_USAGE)
+            if "--actor" in rest:
+                j = rest.index("--actor")
+                keys = [rest[j + 1]]
+                del rest[j:j + 2]
+            elif "--all" in rest:
+                rest.remove("--all")
+                if not agy_configured(src):
+                    raise Fail("agy: grants file has no Antigravity configuration (missing <!-- agy-preamble:begin --> and no agy: grants)")
+                keys = agy_targets(src, reg)
+                if not keys:
+                    print("agy: no live agy grants apply; nothing to render")
+                    return E_OK
+            if keys is None or [a for a in rest if a != "--dry-run"]:
+                raise Fail("render-agy: --actor KEY or --all, [--out-dir DIR] [--dry-run]", E_USAGE)
+            rc = E_OK
+            for k in keys:
+                try:
+                    render_agy(src, reg, k, out_dir, "--dry-run" in rest)
                 except Fail as e:
                     print(str(e), file=sys.stderr)
                     rc = max(rc, e.code)

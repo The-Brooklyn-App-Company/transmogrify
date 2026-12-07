@@ -1,19 +1,28 @@
 # Transmogrify operations layer
 
-The operations layer of Transmogrify is an operating kit for running coding
-agents across several repositories from your own always-on machine: rules
-with stable IDs, short docs, templates, thin skills, and POSIX sh scripts
-run by the OS scheduler. It
-works with Claude Code and Codex in any seat. It is not a framework, a
-daemon or an agent runtime.
+The operations layer of Transmogrify runs your persistent **Oracle**,
+long-running **project operators** (each with a repo-backed home that can
+switch between first-party apps via `ops/switch.sh`), inexpensive native
+**Mailrooms**, approvals, recovery digests and scheduled checks on your own
+always-on machine. It is plain files—rules with stable IDs, short docs,
+templates, thin skills and POSIX `sh` scripts run by the OS scheduler—and is
+distinct from short-lived, exact-owned **worker lanes**
+(`scripts/lane.js`, [SKILL.md](../../SKILL.md)). It is not a framework, a
+hosted service, a daemon or an agent runtime.
 
-Part of Transmogrify 2.0 (kit 0.3.1 imported). [Changelog](../../CHANGELOG.md).
+Public `v2.0.1` covers Claude Code and Codex in any seat (kit 0.3.1 imported;
+[Changelog](../../CHANGELOG.md)). Optional modules let an adopter enable only
+what they need.
 
-The [design target](../../README.md#design-target-and-release-boundary)
-extends the same interfaces to Antigravity. The released package and the
-proof table below remain narrower. Additional history, recovery or adapter
-work belongs to the design target until reviewed and released; the proof
-table still records the shipped recovery digest and its measured limits.
+The [product contract](../PRODUCT.md) and
+[release boundary](../../README.md#design-target-and-release-boundary) define
+the broader design target across Claude Code, Codex and Antigravity (including
+cross-app native capabilities and fourth-adapter seams). Unreleased local
+source in this checkout also carries registry `agy`/model-family separation,
+canonical mail envelopes, the opt-in [history module](../../modules/history/README.md),
+local [session helpers](file-delivery.md), portable skill sync
+(`ops/skills-sync.py`) and experimental Antigravity grants projection; all
+remain synthetic/unit-tested only until release gates and live acceptance pass.
 
 ## Capability routing and replacement target
 
@@ -38,7 +47,11 @@ want them to behave like a small, accountable team:
   priorities, approvals and follow-through;
 - one persistent **operator** per outcome, each with a home repository that
   holds everything needed to resume it;
-- cheap disposable **workers** for polling, and an independent
+- inexpensive native **Mailrooms** that handle cross-app delivery (and, as a
+  design target, commissioned native capabilities) without becoming another
+  project operator;
+- disposable **workers** (cheap read-only headless runs via `ops/worker-run.sh`
+  or isolated coding lanes via `scripts/lane.js`), plus an independent
   **reviewer** from another model family;
 - a free scheduled **tick** that notices stalls and delivers notes, so no
   expensive session ever polls.
@@ -70,12 +83,21 @@ Overlays hold deltas only: a parameter, an added rule, or
   operator; a digest goes to the Oracle.
 - **Mail is a notification, never authority.** The relay tells a session
   where its new notes are; it never puts note text in front of a model.
-- **Mailroom, experimental:** the released two-client implementation uses
-  a relay, in-app bridges, a supervisor and fallback paths
-  ([K-37](../../kit/KIT.md)). Headless or CLI fallback is distinct from
-  native delivery. Live restart recovery and universal recipient delivery
-  are not established; preserve unknown outcomes and use the measured
-  limits in [mailroom](mailroom.md).
+- **Mailroom, experimental:** same-app messages can use native channels
+  directly; cross-app and script notes prefer the cheapest verified
+  model-free watcher, supported CLI queue or cheap bridge turn
+  ([K-37](../../kit/KIT.md)). Headless or CLI queue submission is permitted
+  where verified and remains distinct from native observation, fetch and
+  recipient acceptance. Live restart recovery, automatic fast-path restoration
+  and universal recipient delivery remain unverified. Unreleased canonical
+  `ops/mail` keeps one ring reservation per exact native target with explicit
+  settlement, preserves unknown outcomes and never replays an unknown send
+  ([mailroom](mailroom.md#canonical-mail-dispatch-and-claude-relay),
+  [product contract](../PRODUCT.md#the-experience)).
+- **Opt-in local modules:** local conversation history
+  ([modules/history](../../modules/history/README.md)) and session helpers
+  ([file delivery](file-delivery.md)) ship inactive in local source; origin
+  and lane labels in history are evidence about records, not fresh authority.
 - **Turnkey host:** `install.sh host --apply` sets App Nap, folders, both
   launchd units and both bridge homes, then lists the few in-app steps a
   person must do ([hosts](hosts-and-ci.md#always-on-host)).
@@ -135,23 +157,27 @@ full walkthrough is
 worked example is [two operators](../../ops/examples/two-operators/README.md);
 a second person on their own machine follows [adopting](adopting.md).
 
-Start-to-finish setup: [docs/operations/manual.md](manual.md).
+Start-to-finish setup: [docs/operations/manual.md](manual.md). Guided
+cross-host onboarding for both layers: [docs/ONBOARDING.md](../ONBOARDING.md).
 
 ## Reading order
 
-1. [kit/KIT.md](../../kit/KIT.md): the rules, about ten minutes.
-2. [docs/operations/architecture.md](architecture.md): roles, layers, moving
+1. [docs/PRODUCT.md](../PRODUCT.md): the product design and acceptance contract.
+2. [kit/KIT.md](../../kit/KIT.md): the rules, about ten minutes.
+3. [docs/operations/architecture.md](architecture.md): roles, layers, moving
    parts, teams, upgrading from 0.1.x.
-3. [docs/operations/operators-and-repos.md](operators-and-repos.md): homes,
+4. [docs/operations/operators-and-repos.md](operators-and-repos.md): homes,
    shared repositories, install, backup.
-4. As needed: [profiles and integrations](profiles-and-integrations.md),
+5. As needed: [profiles and integrations](profiles-and-integrations.md),
    [review and release](review-and-release.md),
    [hosts and CI](hosts-and-ci.md),
    [conventions](conventions.md) (two apps, one active side),
    [mailroom](mailroom.md),
    [grants](grants.md) (approvals that follow an operator),
    [adopting](adopting.md) (a second person, their own machine),
-   [continuity](continuity.md), and the
+   [continuity](continuity.md),
+   [file delivery and session helpers](file-delivery.md),
+   [history module](../../modules/history/README.md), and the
    [scripts reference](../../ops/README.md).
 
 ## What is proven
@@ -185,21 +211,26 @@ Highest stage reached for each piece, with the client, version and date.
 | **Experimental:** Codex doorbell | Fakes only; live unrun | Separate `doorbell_codex=queue` opt-in, default `off`; see [handoff](handoff.md) |
 | **New in 2.0:** `grants.sh` (grants file, Claude and Codex renderers, three-state check, switch gate) | Test suite with a fixture settings file and a fake Codex CLI only; never run against a real client config. The Codex mechanism (`[auto_review].policy` replaces the default; `config/read` readback) is from Codex 0.169.1 source and docs, not a live probe | 2026-11-20 |
 | `ops/examples/tracker-linear` | **Untested** sketch | |
+| **Local source (unreleased):** registry `agy`/model-family separation, canonical mail envelopes, opt-in `history` module, local session helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`), `skills-sync.py`, `grants.sh render-agy` | Synthetic fixtures and unit tests only; not in `v2.0.1` | Live native format, hook uptake, restart recovery and all-three acceptance **unverified** ([history](../../modules/history/README.md), [file delivery](file-delivery.md), [grants](grants.md)) |
+| **Design target:** all-three (Claude Code, Codex, Antigravity) messaging, lifecycle, recovery and cross-app native-capability publication | **Open** | [Product contract](../PRODUCT.md); not claimed from configuration or tests |
 
 ## Repository layout
 
 ```
 kit/KIT.md         the rules, stable IDs
 docs/operations/   the operations guides (this folder)
-ops/               install, tick, relay, mailroom, worker-run, review-run,
-                   cross-review, status, inbox-put, check, drift-check,
-                   recover-context, grants, lib/, units/
-ops/templates/     home/, oracle/, team/, packets/
+ops/               bootstrap, install, operator, switch, tick, relay, mailroom,
+                   worker-run, review-run, cross-review, status, inbox-put,
+                   check, drift-check, recover-context, grants, hist,
+                   skills-sync.py, for-owner, clock-stamp.sh, journal-add,
+                   lib/, units/
+ops/templates/     home/, oracle/, team/, packets/, skills/
 ops/profiles/      claude-only, codex-only, both, custom
 ops/adapters/      CONTRACT.md, none.sh, git-gh.sh
 ops/examples/      two-operators/, tracker-linear/, security-auto-ship.md, hooks/
+modules/history/   opt-in local archive, SQLite FTS5 index and `hist` CLI
 skills/            operator-setup, review-handoff, release-closeout,
-                   return-to-desk, model-bakeoff
+                   transmogrify-catch-up, model-bakeoff
 test/ops/          sh test suite with fake agent CLIs
 ```
 

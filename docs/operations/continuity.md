@@ -77,6 +77,22 @@ human's own words since the last check (requests, feedback, corrections)
 against the backlog and journal: anything without a row gets one, so the
 human never has to say it twice.
 
+## Optional conversation history
+
+The [history module](../../modules/history/README.md) ships as inactive code.
+`ops/install.sh history` installs the local `hist` frontend; it does not select
+sources, index conversations, enable a scheduler or change a native app.
+Configure explicit local source roots using the module's example before an
+ingest. An optional `hist_cli` profile key points recovery tools at that frontend.
+
+The adapters cover Claude Code, Codex, Antigravity transcript files and canonical
+mail envelopes. Archives retain source bytes; the searchable SQLite index can be
+rebuilt from those archives. Explicit conversation-to-lane bindings provide labels,
+not authenticated identities. Retrieved text can establish what was recorded;
+it cannot grant an action or override the current approval rules. Native source
+completeness, hook uptake and real message-delivery latency require separate
+acceptance evidence. The module's synthetic tests do not establish those claims.
+
 ## Experimental records
 
 Useful in practice, but their formats may change.
@@ -84,7 +100,7 @@ Useful in practice, but their formats may change.
 | Record | Holds |
 | --- | --- |
 | `MISSES.md` | Continuity incidents: a re-ask, a replayed point, a stale fact, a rediscovery. Input to systemic fixes, not to new one-off rules |
-| Return list | What the human must do or decide when back at their desk; feeds the [return-to-desk skill](../../skills/return-to-desk/SKILL.md) and the [catch-up packet](../../ops/templates/packets/catch-up.md) |
+| Return list | What the human must do or decide when back at their desk; feeds the [transmogrify-catch-up skill](../../skills/transmogrify-catch-up/SKILL.md) and the [catch-up packet](../../ops/templates/packets/catch-up.md) |
 
 ## Lease and takeover
 

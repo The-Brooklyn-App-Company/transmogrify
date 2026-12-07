@@ -156,7 +156,7 @@ main() {
   hy_grants_file
   _seen="$AO_HOME" _codex=''
   hy_home "$AO_HOME"
-  [ ! -r "$AO_REGISTRY" ] || ao_registry_each _hy_row
+  if [ "$AO_MAILROOM_VERSION" = 1 ] || [ -r "$AO_REGISTRY" ]; then ao_registry_each _hy_row; fi
   if [ -r "$AO_QUIET" ]; then
     awk -F'\t' -v t="$AO_T_DATE" '!/^#/ && $2 ~ /^[0-9-]+$/ && $2 < t { print $1 " (until " $2 ")" }' "$AO_QUIET" |
       while IFS= read -r _q; do printf -- '- quiet: expired quiet-list row: %s\n' "$_q"; done >>"$out"

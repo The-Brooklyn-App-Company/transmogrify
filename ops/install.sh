@@ -10,18 +10,22 @@
 #        install.sh [--dry-run] sync CLIENT
 #        install.sh [--dry-run] skills --target DIR
 #        install.sh [--dry-run] timers [--launchd | --systemd]
+#        install.sh [--dry-run] history [--target DIR]
 #        install.sh [--dry-run] bridge claude|codex [--home DIR] [--name NAME]
 #        install.sh [--dry-run] host [--apply]
+#        install.sh [--dry-run] mail-units --out-dir DIR [--label-prefix LABEL]
 #        install.sh [--dry-run] precommit [--denylist FILE] [--require-denylist | --no-denylist] [REPO]
 #
 # --dry-run lists every directory, file, link, worktree and timer the
-# command would create, and changes nothing. Without it the same list is
-# printed as the work is done. The installer only ever creates what is
-# missing: an existing file is kept as it is and reported. It never uses
+# command would create or unlink, and changes nothing. Without it the same
+# list is printed as the work is done. Apart from the exceptions below,
+# the installer only creates what is missing: an existing file is kept
+# as it is and reported. It never uses
 # sudo, never edits a client's settings, never loads a timer and never
 # clones over the network; it prints those steps for you instead. The
-# exceptions are all in `host`: the per-app App Nap default, and, with
-# `host --apply`, writing and loading the kit's own two launchd units.
+# exceptions are `host`: the per-app App Nap default and, with
+# `host --apply`, writing and loading the kit's own two launchd units; and
+# `skills`: unlinking this kit's exact former return-to-desk link.
 #
 # oracle    Creates the Oracle home: AGENTS.md, CLAUDE.md, MANDATE.md,
 #           NOTES.md, BACKLOG.md, JOURNAL.md, FACTS.md, SCHEDULES.md,
@@ -48,7 +52,10 @@
 #           home is reported, never created. Check with status.sh --drift.
 # skills    Links each kit skill into DIR (a client's skills folder); an
 #           existing entry that is not this kit's link is reported, never
-#           replaced.
+#           replaced. The exact former return-to-desk link to this kit
+#           is removed, leaving that name available for a host skill.
+# history   Opt in to a hist frontend link (default ~/.local/bin); never
+#           creates history config/data, ingests, loads jobs or changes backups.
 # timers    Needs the profile. Renders the tick unit and the relay unit
 #           (the mailroom's trigger: every inbox folder watched, plus a run
 #           every minute) for this machine (launchd on macOS, systemd user
@@ -78,6 +85,17 @@
 #           and expiry), the Oracle lock, and `check.sh host` (App Nap,
 #           launchd ProcessType Background or Adaptive). It never uses sudo
 #           and never opens an app.
+#           For configured mailroom_version=1, legacy folders/units/supervisor
+#           and probes are untouched. V1 unit/helper adoption is an explicit
+#           TODO, not a readiness claim; mail-units only renders offline.
+# mail-units Needs the profile. Renders, offline, the two generic v1 mail
+#           launchd units (LABEL.mail-dispatch runs `mail tick`,
+#           LABEL.mail-watchdog runs `mail check`, both bound to this exact
+#           profile) into DIR, owner-only (0600). LABEL defaults to
+#           org.example.agent-operations and must be reverse-DNS. Values are
+#           XML-escaped; an existing unit is refused, never replaced. It never
+#           loads launchd or changes the profile, a client or a running
+#           service; compare and load the units yourself.
 #
 # Options:
 #   --name NAME              session display name (default: Oracle, or KEY)
@@ -94,7 +112,7 @@ set -u
 AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$AO_SCRIPTS/lib/core.sh"
 
-KIT=$(CDPATH='' cd -- "$AO_SCRIPTS/.." && pwd)
+KIT=$(CDPATH='' cd -- "$AO_SCRIPTS/.." && pwd -P)
 TPL=$KIT/ops/templates
 dry_run=
 failures=0
@@ -167,10 +185,18 @@ inst_publish() {
 
 # inst_fill SRC  Print a template with its @NAME@ placeholders filled in.
 inst_fill() {
+  _if_profile=
+  if grep -qF '@PROFILE@' "$1"; then
+    ao_python
+    [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable; cannot bind profile"
+    _if_profile=$("$AO_PYTHON" -I -B -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).expanduser().resolve(strict=True))' "$(ao_profile_path)") ||
+      ao_die "$AO_E_FAIL" "profile cannot be resolved; duty not rendered"
+  fi
   sed -e "s|@KEY@|$(inst_sed_value "${v_key-}")|g" \
     -e "s|@NAME@|$(inst_sed_value "${v_name-}")|g" \
     -e "s|@CLIENT@|$(inst_sed_value "${v_client-}")|g" \
     -e "s|@KIT_DIR@|$(inst_sed_value "$KIT")|g" \
+    -e "s|@PROFILE@|$(inst_sed_value "$_if_profile")|g" \
     -e "s|@KIT_VERSION@|$(inst_sed_value "${kit_version-}")|g" \
     -e "s|@KIT_COMMIT@|$(inst_sed_value "${kit_commit-}")|g" \
     -e "s|@TEAM@|$(inst_sed_value "${v_team-}")|g" \
@@ -206,18 +232,39 @@ inst_append() {
   fi
 }
 
+# inst_top DIR  The physical root of DIR's work tree; nothing outside one.
+inst_top() {
+  _it=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) && CDPATH='' cd -- "$_it" && pwd -P
+}
+
 # inst_commit DIR MESSAGE  Commit the files this run created under DIR in
-# DIR's repository (created with git init if needed).
+# DIR's own repository: DIR must be its work tree's root (created with git
+# init if needed, also below another repository, which is never touched).
+# The root is checked on every run, a rerun that created nothing included:
+# a home another repository tracks is refused again, never passed as done.
 inst_commit() {
   [ -z "$dry_run" ] || { inst_say "commit  $1: $2"; return 0; }
-  _mine=$(ao_tmp mine)
-  while IFS= read -r _f; do
-    case $_f in "$1"/*) printf '%s\n' "$_f" >>"$_mine" ;; esac
-  done <"$created"
-  [ -s "$_mine" ] || return 0
-  if ! git -C "$1" rev-parse --git-dir >/dev/null 2>&1; then
+  _here=$(CDPATH='' cd -- "$1" && pwd -P) || { ao_warn "cannot open $1"; failures=$((failures + 1)); return 0; }
+  _top=$(inst_top "$1")
+  if [ "$_top" != "$_here" ]; then
+    # Inside another repository: refuse if it already tracks files here.
+    if git -C "$1" rev-parse --git-dir >/dev/null 2>&1 &&
+      { [ -z "$_top" ] || [ -n "$(git -C "$1" ls-files -- . 2>/dev/null)" ]; }; then
+      ao_warn "$1 is not its own repository and ${_top:-the repository around it} tracks files there; nothing committed (commit it yourself)"
+      failures=$((failures + 1))
+      return 0
+    fi
     git -C "$1" init -q || { ao_warn "git init failed in $1"; failures=$((failures + 1)); return 0; }
   fi
+  # Only files of this repository, not of one nested in it; none (an
+  # unchanged rerun) means nothing to stage or commit.
+  _mine=$(ao_tmp mine)
+  while IFS= read -r _f; do
+    case $_f in "$1"/*)
+      [ "$(inst_top "$(dirname -- "$_f")")" != "$_here" ] || printf '%s\n' "$_f" >>"$_mine" ;;
+    esac
+  done <"$created"
+  [ -s "$_mine" ] || return 0
   # Only these paths: anything else already staged stays out of the commit.
   if git -C "$1" add --pathspec-from-file="$_mine" >/dev/null 2>&1 &&
     git -C "$1" commit -q -m "$2" --pathspec-from-file="$_mine" >/dev/null 2>&1; then
@@ -532,12 +579,14 @@ inst_sync() {
   ao_load --no-state
   # shellcheck disable=SC1091 # followed from the scripts and checked itself
   . "$AO_SCRIPTS/lib/registry.sh"
+  oracle_top=$(inst_top "$AO_HOME") || oracle_top=
+  [ -n "$oracle_top" ] && [ "$oracle_top" = "$(CDPATH='' cd -- "$AO_HOME" && pwd -P)" ] ||
+    ao_die "$AO_E_USAGE" "sync needs the Oracle home to be its own Git worktree root; establish it with install.sh oracle before syncing"
   if [ -z "$dry_run" ]; then
     mkdir -p "$AO_STATE" || ao_die "$AO_E_FAIL" "cannot create $AO_STATE"
     ao_lock registry || ao_die "$AO_E_USAGE" "the registry is being changed by another command; try again"
   fi
   inst_kit_facts
-  oracle_top=$(git -C "$AO_HOME" rev-parse --show-toplevel 2>/dev/null) && oracle_top=$(CDPATH='' cd -- "$oracle_top" && pwd -P) || oracle_top=
   sync_steps=$(ao_tmp steps)
   ao_registry_each inst_sync_row
   inst_commit "$AO_HOME" "Sync operator homes for $v_sync"
@@ -562,6 +611,12 @@ inst_skills() {
   [ "${1-}" = --target ] && [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "usage: install.sh skills --target DIR"
   target=$(inst_abs "$2")
   inst_dir "$target"
+  # The namespaced catch-up skill leaves the old name to host-owned skills.
+  _legacy=$target/return-to-desk
+  if [ -L "$_legacy" ] && [ "$(readlink "$_legacy")" = "$KIT/skills/return-to-desk" ]; then
+    inst_say "unlink  $_legacy (renamed to transmogrify-catch-up)"
+    [ -n "$dry_run" ] || rm "$_legacy" || { ao_warn "cannot unlink $_legacy"; failures=$((failures + 1)); }
+  fi
   for _s in "$KIT"/skills/*/; do
     _s=${_s%/}
     _n=${_s##*/}
@@ -706,6 +761,15 @@ inst_watch_paths() {
 
 # ---------------------------------------------------------------- bridge
 
+inst_bridge_template() {
+  case "$1:$(ao_cfg mailroom_version 0)" in
+    claude:0) printf '%s\n' "$TPL/mailroom/claude-legacy-AGENTS.md" ;;
+    claude:1) printf '%s\n' "$TPL/mailroom/claude-AGENTS.md" ;;
+    codex:*) printf '%s\n' "$TPL/mailroom/codex-AGENTS.md" ;;
+    *) ao_die "$AO_E_USAGE" "unsupported Mailroom duty version" ;;
+  esac
+}
+
 inst_bridge() {
   case ${1-} in claude | codex) v_client=$1 ;; *) ao_die "$AO_E_USAGE" "usage: install.sh bridge claude|codex [--home DIR] [--name NAME]" ;; esac
   shift
@@ -736,7 +800,7 @@ inst_bridge() {
   fi
   inst_kit_facts
   inst_dir "$home"
-  inst_render "$TPL/mailroom/$v_client-AGENTS.md" "$home/AGENTS.md"
+  inst_render "$(inst_bridge_template "$v_client")" "$home/AGENTS.md"
   [ "$v_client" != claude ] || inst_render "$TPL/home/CLAUDE.md" "$home/CLAUDE.md"
   [ -n "$row" ] || inst_append "$AO_REGISTRY" "$v_key$AO_TAB$v_name$AO_TAB$(inst_tilde "$home")${AO_TAB}pending$AO_TAB$v_client"
   inst_commit "$home" "Create the $v_client mailroom bridge home from Transmogrify $kit_version"
@@ -751,6 +815,16 @@ EOT
 # inst_bridge_steps CLIENT HOME NAME  The in-app steps for one bridge.
 inst_bridge_steps() {
   if [ "$1" = claude ]; then
+    if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+      cat <<EOT
+  - Start the inexpensive Claude Mailroom in $2; keep it warm and admit its
+    own native SendMessage tool. Its v1 duty is bound to $(inst_abs "$AO_PROFILE").
+  - Configure the reviewed bridge-claude LANES.tsv row and own inbox, verify
+    CLAUDE_CODE_HOST_SESSION_ID, and explicitly opt in bridge_claude_t1=socket.
+    No legacy re-arm: prove canonical own-lane fetch -> relay claim -> native send -> result.
+EOT
+      return
+    fi
     cat <<EOT
   - Start a Claude Code session in $2 on the cheapest model, title it
     "$3", allow it to run $AO_SCRIPTS/mailroom.sh without asking, and send
@@ -852,7 +926,7 @@ host_bridge() {
   fi
   _bh=$(ao_expand_path "$(printf '%s\n' "$_row" | cut -f 3)" /)
   _duty=$(ao_tmp "duty-$1")
-  inst_fill "$TPL/mailroom/$1-AGENTS.md" >"$_duty"
+  inst_fill "$(inst_bridge_template "$1")" >"$_duty"
   if cmp -s "$_duty" "$_bh/AGENTS.md"; then host_row "bridge $1 duty file" "ok ($(wc -c <"$_duty" | tr -d ' ') bytes)"
   elif [ -n "$_apply" ] && [ -z "$dry_run" ] && mkdir -p "$_bh" && host_backup "$_bh/AGENTS.md" &&
     cp "$_duty" "$_bh/AGENTS.md.tmp.$$" && mv -f "$_bh/AGENTS.md.tmp.$$" "$_bh/AGENTS.md"; then
@@ -912,7 +986,9 @@ inst_host() {
     . "$AO_SCRIPTS/lib/registry.sh"
     logs=$AO_STATE/logs
     v_key='' v_name='' v_client='' v_team='' kit_version='' kit_commit=''
-    # 3. Folders.
+    _host_mail_version=$(ao_cfg mailroom_version 0)
+    if [ "$_host_mail_version" = 0 ]; then
+    # 3. Legacy folders: v1 adoption never provisions the ring-directory path.
     ao_mr_dir=$(ao_cfg_path bridge_dir "$AO_INBOX/.mailroom")
     for _d in "$ao_mr_dir/claude/delivered" "$ao_mr_dir/codex/delivered"; do
       if [ -d "$_d" ]; then host_row "folder ${_d#"$AO_HOME"/}" ok
@@ -920,12 +996,19 @@ inst_host() {
       elif mkdir -p "$_d"; then host_row "folder ${_d#"$AO_HOME"/}" created
       else host_row "folder ${_d#"$AO_HOME"/}" FAILED; failures=$((failures + 1)); fi
     done
+    fi
     # 4. Bridges: homes, lean duty files, ids in the registry (one file);
     #    first, so the relay unit below watches their inboxes too.
     host_bridge claude
-    host_bridge codex
+    if [ "$_host_mail_version" = 0 ]; then
+      host_bridge codex
+    else
+      host_row "v1 native helper" "TODO: manual-v1-helper-adoption" "existing Codex helper/duty is not managed or restarted here"
+    fi
     # 5. Units, generated from the templates and the registry.
-    if [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
+    if [ "$_host_mail_version" = 1 ]; then
+      host_row "v1 units" "TODO: manual-v1-unit-adoption" "install.sh mail-units --out-dir DIR renders offline; owner compares/adopts units and proves canonical delivery separately"
+    elif [ "$(uname -s)" = Darwin ] && command -v launchctl >/dev/null 2>&1; then
       host_unit tick
       host_unit relay
     else
@@ -933,25 +1016,31 @@ inst_host() {
     fi
     # 6. Switches and holds: each is off unless someone turned it on, and
     #    one that is on names its owner and expiry (K-07).
-    if [ "$(ao_cfg bridge_claude_t1 off)" = socket ]; then
+    if [ "$_host_mail_version" = 1 ]; then
+      host_row "v1 socket" "TODO: native-admission-proof" "configured opt-in is not warm bridge/socket acceptance; legacy supervisor state is untouched"
+    elif [ "$(ao_cfg bridge_claude_t1 off)" = socket ]; then
       if [ -e "$ao_mr_dir/claude/.watcher/t1-off" ]; then host_row "claude tier 1" "ON in the profile, kill switch set" "rm $ao_mr_dir/claude/.watcher/t1-off"
       else host_row "claude tier 1" "ok (socket)"; fi
     else
       host_row "claude tier 1" "off (opt-in: bridge_claude_t1=socket)"
     fi
+    if [ "$_host_mail_version" = 0 ]; then
     if [ -f "$AO_STATE/mailroom-pause" ]; then
       if ao_hold_active "$AO_STATE/mailroom-pause"; then host_row "supervisor" "PAUSED until $AO_H_UNTIL by $AO_H_OWNER" "switch.sh unhold mailroom"
       else host_row "supervisor" "pause file expired or without owner" "switch.sh unhold mailroom"; fi
     else
       host_row "supervisor" "ok (not paused)"
     fi
+    fi
     _nh=0
     for _h in "$AO_STATE/holds"/*; do [ -f "$_h" ] && _nh=$((_nh + 1)); done
     if [ "$_nh" -eq 0 ]; then host_row "operator holds" "ok (none)"; else host_row "operator holds" "$_nh held" "switch.sh check"; fi
     # 7. The retired hourly probes' state.
+    if [ "$_host_mail_version" = 0 ]; then
     if [ ! -d "$AO_STATE/mailroom-probe" ]; then host_row "retired hourly probes" "ok (none left)"
     elif [ -n "$_apply" ] && [ -z "$dry_run" ] && rm -rf "$AO_STATE/mailroom-probe"; then host_row "retired hourly probes" "removed"
     else host_row "retired hourly probes" "state left in $AO_STATE/mailroom-probe" "install.sh host --apply"; fi
+    fi
     # 8. One active Oracle (K-13).
     if [ -f "$AO_HOME/operators/ORACLE-LOCK" ]; then
       host_row "oracle lock" "ok ($(sed -n 's/^holder=//p' "$AO_HOME/operators/ORACLE-LOCK" | head -n 1))"
@@ -976,8 +1065,16 @@ inst_host() {
   case $_r in '' | - | pending) ;; *) _xs=1 ;; esac
   printf '\nIn the apps (once; a person does these):\n'
   [ -z "$_napset" ] || host_step 0 "Quit and reopen both desktop apps (App Nap takes effect)."
-  host_step "$_cs" "Claude: the Mailroom session in the bridge home, cheapest model, titled \"Mailroom\", sent \"Re-arm\"; its id in the registry."
-  host_step "$_xs" "Codex: the Mailroom thread in the bridge home, cheapest model, titled \"Mailroom\", pinned, sent \"Re-arm doorbell watcher\"; its id in the registry."
+  if [ "$(ao_cfg mailroom_version 0)" = 1 ]; then
+    host_step 0 "Claude v1: warm admitted Mailroom; profile $(inst_abs "$AO_PROFILE"); bridge-claude LANES.tsv identity and own inbox; socket opt-in; canonical fetch/claim/send/result proof still required."
+  else
+    host_step "$_cs" "Claude: the Mailroom session in the bridge home, cheapest model, titled \"Mailroom\", sent \"Re-arm\"; its id in the registry."
+  fi
+  if [ "$(ao_cfg mailroom_version 0)" = 0 ]; then
+    host_step "$_xs" "Codex: the Mailroom thread in the bridge home, cheapest model, titled \"Mailroom\", pinned, sent \"Re-arm doorbell watcher\"; its id in the registry."
+  else
+    host_step 0 "Codex v1: owner-scoped native helper adoption/acceptance is separate; no legacy watcher is armed here."
+  fi
   host_step 0 "Claude sidebar: pin the active operators; keep inactive operators in a section named \"Inactive Operators\"; the Mailroom may sit nested under the Oracle."
   host_step 0 "Codex sidebar: pin the threads of the operators active on Codex, and the Mailroom."
   [ -n "$_apply" ] || printf '  (Rows that say "install.sh host --apply" are done by: %s/install.sh host --apply)\n' "$AO_SCRIPTS"
@@ -1007,6 +1104,98 @@ inst_unit() {
   fi
 }
 
+# Reuse the skills-link installer contract: exact link is idempotent; conflicts stay.
+inst_history() {
+  _ih_dir=$HOME/.local/bin
+  if [ "$#" -gt 0 ]; then
+    [ "$#" -eq 2 ] && [ "$1" = --target ] || ao_die "$AO_E_USAGE" "usage: install.sh history [--target DIR]"
+    _ih_dir=$(inst_abs "$2")
+  fi
+  inst_outside_kit "$_ih_dir" "history frontend"
+  _ih_source=$(inst_physical "$KIT")/modules/history/bin/hist
+  _ih_before=$failures
+  [ -x "$_ih_source" ] || ao_die "$AO_E_USAGE" "bundled history module is unavailable"
+  inst_dir "$_ih_dir"
+  _ih_dest=$_ih_dir/hist
+  if [ -L "$_ih_dest" ] && [ "$(readlink "$_ih_dest")" = "$_ih_source" ]; then
+    printf 'keep    %s (already linked)\n' "$_ih_dest"
+  elif inst_exists "$_ih_dest"; then
+    ao_warn "$_ih_dest exists and is not this kit's link; left alone"
+    failures=$((failures + 1))
+  else
+    inst_say "link    $_ih_dest -> $_ih_source"
+    [ -n "$dry_run" ] || ln -s "$_ih_source" "$_ih_dest" || { ao_warn "cannot link $_ih_dest"; failures=$((failures + 1)); }
+  fi
+  if [ "$failures" -eq "$_ih_before" ] && [ -z "$dry_run" ]; then
+    printf '\nHistory frontend is linked; backend stays inactive until invoked. Configure roots before ingest.\n'
+    case :$PATH: in *:"$_ih_dir":*) ;; *) printf 'hint: add %s to PATH to invoke hist by name.\n' "$_ih_dir" ;; esac
+  fi
+}
+
+# ---------------------------------------------------------------- mail units
+
+# inst_mail_units --out-dir DIR [--label-prefix LABEL]  Render only: never
+# load launchd, edit the profile or reconfigure a running service.
+inst_mail_units() {
+  _mu_out='' _mu_prefix=org.example.agent-operations
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --out-dir) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--out-dir needs a directory"; _mu_out=$2; shift ;;
+      --label-prefix) [ $# -ge 2 ] || ao_die "$AO_E_USAGE" "--label-prefix needs a label"; _mu_prefix=$2; shift ;;
+      *) ao_die "$AO_E_USAGE" "mail-units accepts --out-dir and --label-prefix only" ;;
+    esac
+    shift
+  done
+  if [ -z "$_mu_out" ] || ! ao_is_name "$_mu_prefix"; then
+    ao_die "$AO_E_USAGE" "usage: install.sh mail-units --out-dir DIR [--label-prefix LABEL]"
+  fi
+  ao_load --no-state
+  inst_outside_kit "$(inst_abs "$_mu_out")" "unit output"
+  ao_python
+  [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable; no units rendered"
+  "$AO_PYTHON" -I -B - "$KIT" "$AO_PROFILE" "$(inst_abs "$_mu_out")" "$_mu_prefix" "${dry_run:-}" <<'PYUNIT'
+import os,re,stat,sys
+from pathlib import Path
+from xml.sax.saxutils import escape
+kit,profile,out,prefix,dry=sys.argv[1:]
+def refuse(why):
+    print('install.sh: mail-units: '+why,file=sys.stderr);raise SystemExit(2)
+if not re.fullmatch(r'[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+',prefix):refuse('label prefix must be reverse-DNS (letters, digits, hyphens, dots)')
+for value in (kit,profile,out):
+    if any(ord(c)<32 or ord(c)==127 for c in value):refuse('control characters are not allowed in unit paths')
+mail=Path(kit)/'ops/mail'
+if not os.access(mail,os.X_OK):refuse('ops/mail is not executable in this checkout')
+profile=Path(profile).absolute()
+try:st=os.lstat(profile)
+except OSError:refuse('profile not readable')
+if not stat.S_ISREG(st.st_mode):refuse('profile must be a regular file, not a link')
+if st.st_uid!=os.getuid() or st.st_mode&0o022:refuse('profile must be private: owned by you, not group/world-writable')
+out=Path(out)
+if out.is_symlink():refuse('unit destination is a link')
+if out.exists() and not out.is_dir():refuse('unit destination is not a directory')
+if not dry:out.mkdir(mode=0o700,parents=True,exist_ok=True)
+rendered=[]
+for name in ('mail-dispatch','mail-watchdog'):
+    target=out/(prefix+'.'+name+'.plist')
+    if os.path.lexists(target):refuse('unit exists; compare it before replacing: '+str(target))
+    text=(Path(kit)/'ops/units'/(name+'.plist.in')).read_text(encoding='utf-8')
+    values={'KIT_DIR':kit,'PROFILE':str(profile),'LABEL':prefix+'.'+name}
+    if set(re.findall(r'@([A-Z_]+)@',text))-set(values):refuse('unknown placeholder in '+name+' template')
+    for key,value in values.items():
+        text=text.replace('@'+key+'@',escape(value,{'"':'&quot;',"'":'&apos;'}))
+    rendered.append((target,text))
+for target,text in rendered:
+    if not dry:
+        fd=os.open(target,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,'w',encoding='utf-8') as stream:stream.write(text)
+        os.chmod(target,0o600)
+    print(('would render ' if dry else 'rendered ')+str(target))
+print('Not loaded: compare the units, then load them yourself (launchctl bootstrap gui/$(id -u) FILE).')
+PYUNIT
+  _mu_rc=$?
+  [ "$_mu_rc" -eq 0 ] || exit "$_mu_rc"
+}
+
 # ---------------------------------------------------------------- main
 
 main() {
@@ -1021,6 +1210,8 @@ main() {
     operator) inst_operator "$@" ;;
     sync) inst_sync "$@" ;;
     skills) inst_skills "$@" ;;
+    history) inst_history "$@" ;;
+    mail-units) inst_mail_units "$@" ;;
     timers) inst_timers "$@" ;;
     host) inst_host "$@" ;;
     bridge) inst_bridge "$@" ;;

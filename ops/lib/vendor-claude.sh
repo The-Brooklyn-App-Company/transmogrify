@@ -52,6 +52,7 @@ vendor_claude_run() {
   set -- "$R_CMD" -p "$(ao_prompt_text "$2")" --no-session-persistence \
     --restricted --strict-mcp-config --settings "$_VC_SETTINGS"
   [ -z "$R_MODEL" ] || set -- "$@" --model "$R_MODEL"
+  [ -z "${R_EFFORT:-}" ] || set -- "$@" --effort "$R_EFFORT"
   [ -z "$R_MAX_TURNS" ] || set -- "$@" --max-turns "$R_MAX_TURNS"
   set -- "$@" --tools "$_vc_tools"
   [ -z "$R_DISALLOWED" ] || set -- "$@" --disallowedTools "$R_DISALLOWED"
@@ -80,6 +81,7 @@ After sending, print SENT. If SendMessage fails, print FAILED and the error."
   set -- "$R_CMD" -p "$_vc_prompt" --output-format stream-json --verbose \
     --restricted --strict-mcp-config --settings "$_VC_SETTINGS"
   [ -z "$R_MODEL" ] || set -- "$@" --model "$R_MODEL"
+  [ -z "${R_EFFORT:-}" ] || set -- "$@" --effort "$R_EFFORT"
   [ -z "$R_MAX_TURNS" ] || set -- "$@" --max-turns "$R_MAX_TURNS"
   _vc_tools=${R_TOOLS:-$_VC_RELAY_TOOLS}
   [ "$_vc_tools" = default ] || set -- "$@" --tools "$_vc_tools"

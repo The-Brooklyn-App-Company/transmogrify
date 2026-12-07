@@ -1,0 +1,484 @@
+"""File mail API. Files prove sent/read; rings and handling are separate stages."""
+import mail_config as config
+import argparse
+from contextlib import contextmanager
+import datetime as dt
+import ctypes
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import uuid
+
+import mail_check as check
+from mail_lanes import read_lanes, validate_caller, fetch_admitted, PROVIDERS, directory_lock
+
+BUDGET = 24 * 1024
+READ_CHUNK = 16 * 1024
+MODES = ('queue', 'steer')
+LEGACY_SUFFIXES = ('approve','inline')  # immutable filename compatibility, never authority
+
+
+def key(value):
+    if not check.KEY.fullmatch(value) or value in check.RESERVED:
+        raise ValueError('invalid lane')
+    return value
+
+
+def folder(path, *, create=False):
+    # Refuse symlink components even when the final component is absent.
+    path = Path(path).absolute()
+    for part in reversed([path, *path.parents]):
+        if part.exists() or part.is_symlink():
+            if part.is_symlink() or not part.is_dir():
+                raise ValueError('unsafe mail folder')
+        elif create:
+            part.mkdir(mode=0o700)
+        else:
+            raise FileNotFoundError('mail folder missing')
+    return path
+
+
+@contextmanager
+def lane_lock(root, lane, *, create=False):
+    directory = folder(config.inbox(root) / key(lane), create=create)
+    with directory_lock(directory):
+        yield directory
+
+
+def identity(name):
+    if not check.basename(name):
+        raise ValueError('invalid note name')
+    stem = name[:-3]
+    for mode in MODES + LEGACY_SUFFIXES:
+        if stem.endswith('--' + mode):
+            return stem[:-len(mode)-2]
+    return stem
+
+
+def mode(name):
+    return next((m for m in MODES if name.endswith('--' + m + '.md')), 'queue')
+
+
+def display_mode(name):
+    return 'untrusted-legacy-suffix' if any(name.endswith('--'+suffix+'.md') for suffix in LEGACY_SUFFIXES) else mode(name)
+
+
+def notes(directory):
+    return sorted((p for p in directory.iterdir() if check.basename(p.name)), key=lambda p: (p.lstat().st_mtime_ns, p.name))
+
+
+def find(directory, value):
+    if not value or '/' in value or '\x00' in value:
+        raise ValueError('invalid note identity')
+    if config.is_archive_lane(directory):
+        # v1 receipts: flat compatibility plus deterministic retained bucket.
+        names = {value, value+'.md', *(value+'--'+m+'.md' for m in MODES + LEGACY_SUFFIXES)}
+        names = {n for n in names if check.basename(n) and (n == value or identity(n) == value)}
+        retained_root=directory/'.receipts-v1'
+        if os.path.lexists(retained_root):folder(retained_root)
+        matches = []
+        for name in names:
+            token = identity(name)
+            bucket = __import__('hashlib').sha256(token.encode()).hexdigest()[:2]
+            for path in (directory/name, directory/'.receipts-v1'/bucket/name):
+                if os.path.lexists(path):
+                    folder(path.parent)
+                    check.regular(path)
+                    matches.append(path)
+    else:
+        matches = [p for p in notes(directory) if p.name == value or identity(p.name) == value]
+    if len(matches) > 1:
+        raise ValueError('duplicate note identity')
+    return matches[0] if matches else None
+
+
+def holds(root, lane, name):
+    result = []
+    for path in config.legacy_hold_paths(root,lane):
+        if os.path.lexists(path):
+            result.append({'path':str(path),'valid':False,'owner':None,'review_at':None})
+    for directory, suffix in ((config.inbox(root) / 'state', '.json'), (config.inbox(root) / 'logs', '')):
+        for held_name in (None, name):
+            path = directory / (('hold-' + lane) if held_name is None else ('note-hold-' + lane + '--' + held_name))
+            path = path.with_name(path.name + suffix)
+            if os.path.lexists(path):
+                data = check.hold_metadata(path)
+                if held_name is None and name in data['except']:
+                    continue
+                owner = review = None
+                if data['valid']:
+                    review = check.iso(data['review'])
+                    # Only valid metadata is exposed, never held payload.
+                    if suffix:
+                        owner = check.json_file(path).get('owner')
+                result.append({'path': str(path.relative_to(root)), 'valid': data['valid'],
+                               'owner': owner, 'review_at': review})
+    return result
+
+
+def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
+    key(lane)
+    from mail_lanes import resolve
+    resolve(read_lanes(config.lanes(root)), lane)
+    if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
+        raise ValueError('from and topic must be nonempty single lines')
+    if reserved_identity is not None and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}', reserved_identity):
+        raise ValueError('invalid reserved note identity')
+    with lane_lock(root, lane, create=True):
+        return _send_locked(root, lane, sender, topic, body, steer=steer, now=now,
+                            reserved_identity=reserved_identity, route_claim=route_claim)
+
+
+def _send_locked(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
+    key(lane)
+    from mail_lanes import resolve
+    resolve(read_lanes(config.lanes(root)), lane)
+    if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
+        raise ValueError('from and topic must be nonempty single lines')
+    now = now or dt.datetime.now(check.UTC)
+    token = reserved_identity or now.strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex
+    if reserved_identity is not None and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}', reserved_identity):
+        raise ValueError('invalid reserved note identity')
+    urgency = 'steer' if steer else 'queue'
+    name = token + '--' + urgency + '.md'
+    text = ('# ' + topic + '\n\nFrom: ' + sender + '\nWritten: ' + check.iso(now) + '\nNote-ID: ' + token + '\n\n' + body)
+    directory = folder(config.inbox(root) / lane)
+    if route_claim is not None and not validate_caller(read_lanes(config.lanes(root)), lane,
+            route_claim['generation'], route_claim['provider'], route_claim['address']):
+        raise ValueError('route changed before publication')
+    archive = config.sent(root) / lane
+    if archive.exists():
+        folder(archive)
+    existing = [p for p in (find(directory, token), find(archive, token) if archive.exists() else None) if p]
+    if existing:
+        if reserved_identity is None:
+            raise FileExistsError('note identity already exists')
+        # An existing reserved publication, including a fetched archive, is
+        # idempotent only for the exact envelope; never resurrect it unread.
+        for path in existing:
+            if path.parent == directory and holds(root, lane, path.name):
+                raise ValueError('reserved publication held')
+            if path.name != name or check.regular(path).st_size != len(text.encode()):
+                raise ValueError('reserved identity collision')
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or stream.read(len(text.encode())+1) != text.encode():
+                    raise ValueError('reserved identity collision')
+                if signature(opened) != signature(os.fstat(stream.fileno())):
+                    raise ValueError('reserved identity changed')
+            if signature(check.regular(path)) != signature(opened):
+                raise ValueError('reserved identity replaced')
+    else:
+        if reserved_identity is not None and holds(root, lane, name):
+            raise ValueError('reserved publication held')
+        check.publish_note(root, lane, text, note_id=name)
+    return {'id': token, 'filename': name, 'lane': lane, 'sent_at': check.iso(now), 'mode': urgency,
+            'rung': 'unknown'}
+
+
+def rename_no_replace(source, target):
+    """One urgency transition; concurrent/crashed upgrades cannot leave aliases."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == 'darwin':
+        rc = libc.renamex_np(os.fsencode(source), os.fsencode(target), 4)  # RENAME_EXCL
+    elif hasattr(libc, 'renameat2'):
+        rc = libc.renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
+    else:
+        raise OSError('atomic no-replace rename unavailable')
+    if rc:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def steer(root, lane, note):
+    with lane_lock(root, lane) as directory:
+        path = find(directory, note)
+        if path is None:
+            return {'ok': False, 'error': 'note-not-unread'}
+        check.regular(path)
+        if holds(root, lane, path.name):
+            return {'ok': False, 'error': 'note-held-no-change'}
+        if mode(path.name) == 'steer':
+            return {'ok': True, 'id': identity(path.name), 'filename': path.name, 'mode': mode(path.name)}
+        target = path.with_name(identity(path.name) + '--steer.md')
+        rename_no_replace(path, target)
+        check.sync_dir(directory)
+        return {'ok': True, 'id': identity(target.name), 'filename': target.name, 'mode': 'steer'}
+
+
+def emit(output, value):
+    data = value.encode() if isinstance(value, str) else value
+    result = output.write(data)
+    if result != len(data):
+        raise OSError('mail output short write')
+    output.flush()
+
+
+def signature(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def unread_counts(root, lane, directory):
+    pending = notes(directory)
+    held = sum(bool(holds(root, lane, p.name)) for p in pending)
+    return {'total_unread': len(pending), 'held': held, 'remaining': len(pending) - held}
+
+
+def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGET, ring=None):
+    if budget < 1:
+        raise ValueError('byte budget must be positive')
+    if ring is not None and (type(ring) is not int or ring < 1):
+        raise ValueError('ring number must be a positive integer')
+    table = config.lanes(root)
+    # Primary role also needs the configured keeper to jointly match (route-CAS ->
+    # keeper crash gap parks both tuples); operator/bridge admission is unchanged.
+    admitted = lambda: fetch_admitted(root, read_lanes(table), lane, generation, provider, address)
+    if not admitted():
+        emit(output, 'lane moved, you are parked\n')
+        return {'parked': True, 'read': [], 'remaining': None, 'total_unread': None, 'held': None}
+    read, used = [], 0
+    with lane_lock(root, lane) as directory:
+        # Recheck routing after waiting for another fetch. Nothing opened before this.
+        if not admitted():
+            emit(output, 'lane moved, you are parked\n')
+            return {'parked': True, 'read': [], 'remaining': None, 'total_unread': None, 'held': None}
+        folder(config.sent(root))  # parent provisioned by owner, never by sandbox fetch
+        archive = folder(config.sent(root) / lane, create=True)
+        candidates = notes(directory)
+        # Reserve both count lines conservatively; final counts can only use fewer digits.
+        count = str(len(candidates))
+        footer_size = len((count + ' held unread; holds remain in force\n'
+                           + count + ' more unread: run mail next again\n').encode())
+        for path in candidates:
+            if holds(root, lane, path.name):
+                continue
+            # Archive conflicts are detected before the payload is opened or printed.
+            dest = archive / path.name
+            before = check.regular(path)
+            existing = find(archive, identity(path.name))
+            if existing is not None:
+                archived = check.regular(existing)
+                if (before.st_dev, before.st_ino) == (archived.st_dev, archived.st_ino):
+                    # Prior fetch flushed output and published receipt, then crashed before unlink.
+                    path.unlink()
+                    check.sync_dir(directory)
+                    continue
+                raise FileExistsError('archive conflict; unread retained')
+            token = identity(path.name)
+            heading = '\n--- mail ' + token + ' (' + display_mode(path.name) + ') ---\n'
+            ending = '\n--- end mail ' + token + ' ---\n'
+            envelope = len(heading.encode()) + len(ending.encode())
+            if read and used + before.st_size + envelope + footer_size > budget:
+                break
+            # Holds and identity are rechecked immediately before opening payload.
+            if holds(root, lane, path.name):
+                continue
+            if not admitted():
+                emit(output, 'lane moved, you are parked\n')
+                return {'parked': True, 'read': read, **unread_counts(root, lane, directory)}
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or signature(before) != signature(opened):
+                    raise ValueError('note changed before read')
+                emit(output, heading)
+                body_bytes = 0
+                while True:
+                    chunk = stream.read(READ_CHUNK)
+                    if signature(opened) != signature(os.fstat(stream.fileno())):
+                        raise ValueError('note changed during read; unread retained')
+                    if not chunk:
+                        break
+                    body_bytes += len(chunk)
+                    emit(output, chunk)
+                if body_bytes != opened.st_size:
+                    raise ValueError('note size changed during read; unread retained')
+            emit(output, ending)
+            if signature(check.regular(path)) != signature(opened):
+                raise ValueError('note changed before archive; unread retained')
+            os.link(path, dest, follow_symlinks=False)  # never replace an existing receipt
+            check.sync_dir(archive)
+            path.unlink()
+            check.sync_dir(directory)
+            read.append(token)
+            used += body_bytes + envelope
+        counts = unread_counts(root, lane, directory)
+        footer = (str(counts['held']) + ' held unread; holds remain in force\n'
+                  + str(counts['remaining']) + ' more unread: run mail next again\n')
+        emit(output, footer)
+        result = {'parked': False, 'read': read, **counts, 'bytes': used + len(footer.encode()), 'budget': budget}
+        if ring is not None:
+            # Same lane-then-ledger lock order as the dispatcher.
+            result['ring_consumed'] = record_consumed(root, lane, generation, provider, ring, address=address)
+    return result
+
+
+def record_consumed(root, lane, generation, provider, ring, now=None, *, address=None):
+    """Doorbell N's fetch ran for the claim-checked route. Best effort: the fetch already succeeded.
+
+    Cooperative fetch evidence only, never a provider receipt or authority. With the
+    address it settles exactly ring N for that exact target (a digest, never the raw
+    address); without it, it settles nothing.
+    """
+    try:
+        data = {'class': 'ring-consumed', 'ring': ring, 'provider': provider, 'generation': generation}
+        if address is not None:
+            from mail_dispatch import native_target
+            data['target'] = native_target(provider, address)
+        detail = json.dumps(data, separators=(',', ':'), sort_keys=True)
+        check.append_ledger(root, now or dt.datetime.now(check.UTC), lane, 'ring-consumed', '-', detail)
+        return 'recorded'
+    except (OSError, ValueError):
+        return 'unrecorded'
+
+
+def hold(root, lane, owner, reason, review_at, *, note=None):
+    if not owner.strip() or not reason.strip():
+        raise ValueError('hold requires owner and reason')
+    review_at = check.iso(check.instant(review_at))
+    with lane_lock(root, lane, create=True) as directory:
+        if note:
+            path = find(directory, note)
+            if path is None:
+                raise ValueError('note not unread')
+            name = 'note-hold-' + lane + '--' + path.name + '.json'
+        else:
+            name = 'hold-' + lane + '.json'
+        state = folder(config.inbox(root) / 'state', create=True)
+        target = state / name
+        data = {'owner': owner, 'reason': reason, 'review_at': review_at}
+        # Explicit creation only; never overwrite or infer release from a past review.
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(data, stream, sort_keys=True)
+            stream.write('\n'); stream.flush(); os.fsync(stream.fileno())
+        check.sync_dir(state)
+    return {'held': True, 'lane': lane, 'note': note, **data}
+
+
+def ledger_events(root):
+    # Share the dispatcher's existing 1 MiB evidence bound. No all-ledger read.
+    from mail_dispatch import bounded_events
+    if not os.path.lexists(config.inbox(root) / 'mail-ledger.tsv'):
+        return None
+    return bounded_events(root)
+
+
+def status(root, *, lane=None, note=None, hours=None, now=None):
+    now = now or dt.datetime.now(check.UTC)
+    ledger = ledger_events(root)
+    lanes = [key(lane)] if lane else sorted({p.name for parent in (config.inbox(root), config.sent(root))
+        if parent.exists() for p in parent.iterdir()
+        if p.is_dir() and p.name not in check.RESERVED and check.KEY.fullmatch(p.name)})
+    rows = []
+    for lane in lanes:
+        for read, directory in ((False, config.inbox(root) / lane), (True, config.sent(root) / lane)):
+            if not directory.exists():
+                continue
+            folder(directory)
+            from mail_dispatch import bounded_notes
+            candidates = bounded_notes(directory)
+            if read and note:
+                retained = find(directory, note)
+                if retained is not None and retained not in candidates:
+                    candidates.append(retained)
+            for path in candidates:
+                token = identity(path.name)
+                if note and note not in (token, path.name):
+                    continue
+                st = check.regular(path)
+                if hours is not None and st.st_mtime < now.timestamp() - hours*3600:
+                    continue
+                events = [e for e in ledger or [] if e['lane'] == lane and e['note'] in (token, path.name)]
+                held = holds(root, lane, path.name) if not read else []
+                age = max(0, int(now.timestamp()-min(st.st_mtime, getattr(st, 'st_birthtime', st.st_mtime))))
+                rows.append({'id': token, 'filename': path.name, 'lane': lane, 'sent': True,
+                             'sent_at': check.iso(dt.datetime.fromtimestamp(min(st.st_mtime, getattr(st, 'st_birthtime', st.st_mtime)), check.UTC)),
+                             'read': read, 'read_at': 'unknown', 'mode': display_mode(path.name),
+                             'held': held,
+                             'rung': [e for e in events if e['event'] in ('rung', 'ring', 'ring-attempt')],
+                             'rung_evidence': 'recorded' if any(e['event'] in ('rung', 'ring', 'ring-attempt') for e in events) else 'unknown',
+                             'events': events, 'handling': 'unknown', 'ring_semantics': 'attempt only; archive membership proves fetch',
+                             'unread_age_seconds': None if read else age,
+                             'overdue': not read and not held and age >= 900,
+                             'hold_review_overdue': any(not h['valid'] or check.instant(h['review_at']) <= now for h in held)})
+    merged = {}
+    for row in rows:
+        item = merged.setdefault((row['lane'], row['id']), row)
+        if item is not row:
+            item['file_conflict'] = True
+            item['receipt_present'] = item['read'] or row['read']
+            item['unread_present'] = not item['read'] or not row['read']
+            item['read'] = item['receipt_present']
+            item['held'] = item['held'] or row['held']
+    rows = list(merged.values())
+    alerts = {}
+    for lane_key in lanes:
+        alarm = config.inbox(root) / 'state' / (lane_key + '.check.json')
+        if os.path.lexists(alarm):
+            evidence = check.json_file(alarm)
+            check.validate_state(evidence, lane_key)
+            alerts[lane_key] = {k: evidence.get(k, 'unknown') for k in ('active', 'opened_at', 'oracle_notified', 'oracle_note', 'push_status', 'push_at')}
+        else:
+            alerts[lane_key] = 'unknown-no-open-alarm-marker'
+    from mail_metrics import aggregates
+    summary = aggregates(ledger, check.iso(now-dt.timedelta(hours=hours)) if hours is not None else None) if ledger is not None else 'unknown-missing-ledger'
+    return {'ledger': 'available' if ledger is not None else 'missing-unknown', 'notes': rows, 'alerts': alerts,
+            'counts': {'sent': len(rows), 'read': sum(r['read'] for r in rows),
+                       'unread': sum(r.get('unread_present', not r['read']) for r in rows), 'held': sum(bool(r['held']) for r in rows)},
+            'ring_to_read_latency': 'unknown', 'provider_summary': summary,
+            'archive_scope': 'hot flat receipts; retained v1 receipts available by exact note ID',
+            'summary_semantics': 'retained bounded custody rows; older counts unknown after maintenance; exact read times unknown'}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=config.root(), help='mail home (default profile oracle_home)')
+    sub = parser.add_subparsers(dest='command', required=True)
+    p = sub.add_parser('check', help='independent deadline watchdog'); p.add_argument('--lane')
+    p = sub.add_parser('maintain', help='explicit receipt-preserving maintenance; dry-run default'); p.add_argument('--lane', required=True); p.add_argument('--apply', action='store_true')
+    p = sub.add_parser('dispatch', help='bounded rings via staged provider adapters'); p.add_argument('--lane')
+    p = sub.add_parser('send', help='publish a note; body is read from stdin'); p.add_argument('lane'); p.add_argument('--from', dest='sender', required=True); p.add_argument('--topic', required=True); p.add_argument('--steer', action='store_true')
+    p = sub.add_parser('steer', help='upgrade unread urgency, preserving stable note ID'); p.add_argument('note'); p.add_argument('--lane', required=True)
+    p = sub.add_parser('next', help='fetch whole notes, flush before archive; only --ring N appends its doorbell ack'); p.add_argument('--lane', required=True); p.add_argument('--gen', type=int, required=True); p.add_argument('--provider', choices=PROVIDERS, required=True); p.add_argument('--address', required=True); p.add_argument('--max-bytes', type=int, default=BUDGET); p.add_argument('--ring', type=int)
+    p = sub.add_parser('status', help='file stages and recorded ledger evidence; never provider history'); p.add_argument('note', nargs='?'); p.add_argument('--lane'); p.add_argument('--summary', nargs='?', type=float, const=24)
+    p = sub.add_parser('hold', help='create hold; review date never releases it'); p.add_argument('lane'); p.add_argument('--note'); p.add_argument('--owner', required=True); p.add_argument('--reason', required=True); p.add_argument('--review-at', required=True)
+    args = parser.parse_args(argv)
+    root = args.root.absolute()
+    try:
+        if args.command == 'check':
+            result = check.check(root, lane=args.lane)
+            print(json.dumps(result, sort_keys=True))
+            if not result['ok']:
+                print(json.dumps(result, sort_keys=True), file=sys.stderr)
+            return 0 if result['ok'] else 1
+        elif args.command == 'maintain':
+            from mail_maintenance import maintain
+            result = maintain(root,args.lane,apply=args.apply)
+        elif args.command == 'dispatch':
+            from mail_dispatch import dispatch
+            result = dispatch(root, lane=args.lane)
+        elif args.command == 'send':
+            result = send(root, args.lane, args.sender, args.topic, sys.stdin.read(), steer=args.steer)
+        elif args.command == 'steer':
+            result = steer(root, args.lane, args.note)
+        elif args.command == 'next':
+            result = next_mail(root, args.lane, args.gen, args.provider, args.address, sys.stdout.buffer, budget=args.max_bytes, ring=args.ring)
+            return 0 if not result['parked'] else 3
+        elif args.command == 'hold':
+            result = hold(root, args.lane, args.owner, args.reason, args.review_at, note=args.note)
+        else:
+            result = status(root, lane=args.lane, note=args.note, hours=args.summary)
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result.get('ok', True) else 1
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(json.dumps({'ok': False, 'error': type(error).__name__, 'message': 'mail operation refused'}), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

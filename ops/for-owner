@@ -1,0 +1,68 @@
+#!/bin/sh
+# for-owner - stage accessible local files inside a configured session root.
+#
+# Usage: for-owner [--root DIR] [--delivery-dir DIR] [--] FILE [FILE ...]
+#
+# Copies each accessible regular file outside the configured session root into
+# <delivery_dir>/<YYYY-MM-DD>/<basename> (dir mode 0700, file mode 0600) via an
+# atomic temp file and no-clobber link, preserving the original untouched.
+# A file already inside the session root is preserved in place and not copied.
+# Prints:
+#   link: [name](/canonical/path)  usable local Markdown link (escaped absolute path)
+#   send: /canonical/path          absolute path (for Claude SendUserFile)
+#
+# Refuses symlinks (source, destination, root, or delivery-path components),
+# non-regular files, foreign paths outside the session root, secrets-looking
+# file names (inherited filename heuristic only, not content inspection or
+# authorization), and conflicting filename collisions (an identical existing
+# regular copy is reused without overwriting). Local-only: no network, upload,
+# or send.
+#
+# Profile keys (parsed via ops/lib/core.sh from AO_PROFILE):
+#   x_session_root  explicit session root directory (required unless --root)
+#   x_delivery_dir  staging folder inside x_session_root (default: for-owner)
+#   owner_tz        IANA timezone for the YYYY-MM-DD date folder (default: UTC)
+#
+# The user chooses the native workspace binding; a configured root in the
+# profile is a local path setting, not an authenticated session root.
+#
+# Exit codes: 0 staged/reused; 1 refusal or I/O error; 2 usage or config error;
+# 129/130/143 stopped by HUP/INT/TERM (staging temp file cleaned up).
+set -u
+AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$AO_SCRIPTS/lib/core.sh"
+
+main() {
+  case ${1-} in
+    -h | --help)
+      [ $# -eq 1 ] || ao_die "$AO_E_USAGE" "unexpected arguments with $1"
+      ao_usage
+      exit 0 ;;
+    '')
+      ao_usage >&2
+      exit "$AO_E_USAGE" ;;
+  esac
+
+  AO_SH_SESSION_ROOT=''
+  AO_SH_DELIVERY_DIR=''
+  AO_SH_TZ=''
+  _pf=$(ao_profile_path)
+  if [ -n "${AO_PROFILE:-}" ] || [ -e "$_pf" ]; then
+    ao_profile_parse "$_pf"
+    AO_SH_SESSION_ROOT=$(ao_cfg x_session_root '')
+    AO_SH_DELIVERY_DIR=$(ao_cfg x_delivery_dir '')
+    AO_SH_TZ=$(ao_cfg owner_tz '')
+  fi
+  export AO_SH_SESSION_ROOT AO_SH_DELIVERY_DIR AO_SH_TZ
+
+  ao_python
+  [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable"
+  "$AO_PYTHON" -I -B "$AO_SCRIPTS/lib/session-helpers.py" stage "$@" </dev/null &
+  AO_CHILD=$!
+  wait "$AO_CHILD"
+  _rc=$?
+  AO_CHILD=
+  exit "$_rc"
+}
+
+main "$@"

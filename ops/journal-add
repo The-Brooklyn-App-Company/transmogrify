@@ -1,0 +1,69 @@
+#!/bin/sh
+# journal-add - append a system-timestamped entry to a configured journal file.
+#
+# Usage: journal-add [--file PATH] [--] "Heading text" < body.md
+#
+# Appends "### YYYY-MM-DD HH:MM <TZ> — Heading text" (stamped from the actual
+# system clock in owner_tz, default UTC) followed by the optional UTF-8 stdin
+# body, under an exclusive flock with O_APPEND | O_NOFOLLOW.
+#
+# Safety invariants:
+# - Requires explicit target configuration: --file PATH or profile
+#   x_journal_path (no implicit repository default).
+# - Appends only to an existing, regular, current-user-owned file; refuses
+#   symlinks, non-regular files, and missing paths without creating files.
+# - Refuses leading flags (including --help/-h, which prints help with zero
+#   side effects), headings with clock times (HH:MM), leading '#' or ISO dates,
+#   control characters, invalid UTF-8, headings over 240 UTF-8 bytes, and stdin
+#   bodies over 65536 bytes or with NUL/invalid UTF-8.
+#
+# Profile keys (parsed via ops/lib/core.sh from AO_PROFILE):
+#   x_journal_path  target journal file path (absolute, ~/, or relative to
+#                   x_session_root when x_session_root is configured)
+#   x_session_root  optional session root for relative x_journal_path
+#   owner_tz        IANA timezone for entry timestamps (default: UTC)
+#
+# Exit codes: 0 appended (prints heading line); 1 I/O or missing file error;
+# 2 usage, configuration, or validation refusal (nothing written).
+set -u
+AO_SCRIPTS=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$AO_SCRIPTS/lib/core.sh"
+
+main() {
+  case ${1-} in
+    -h | --help)
+      [ $# -eq 1 ] || ao_die "$AO_E_USAGE" "unexpected arguments with $1"
+      ao_usage
+      exit 0 ;;
+    '')
+      ao_usage >&2
+      exit "$AO_E_USAGE" ;;
+  esac
+  # Handle --file PATH --help / -h before touching profile or files.
+  if [ $# -eq 3 ] && [ "${1-}" = --file ]; then
+    case ${3-} in
+      -h | --help)
+        ao_usage
+        exit 0 ;;
+    esac
+  fi
+
+  AO_SH_SESSION_ROOT=''
+  AO_SH_JOURNAL_PATH=''
+  AO_SH_TZ=''
+  _pf=$(ao_profile_path)
+  if [ -n "${AO_PROFILE:-}" ] || [ -e "$_pf" ]; then
+    ao_profile_parse "$_pf"
+    AO_SH_SESSION_ROOT=$(ao_cfg x_session_root '')
+    AO_SH_JOURNAL_PATH=$(ao_cfg x_journal_path '')
+    AO_SH_TZ=$(ao_cfg owner_tz '')
+  fi
+  export AO_SH_SESSION_ROOT AO_SH_JOURNAL_PATH AO_SH_TZ
+
+  ao_python
+  [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable"
+  "$AO_PYTHON" -I -B "$AO_SCRIPTS/lib/session-helpers.py" journal "$@"
+  exit $?
+}
+
+main "$@"

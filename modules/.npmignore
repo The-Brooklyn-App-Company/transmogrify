@@ -1,0 +1,14 @@
+# History runtime output is private and is never part of the code package.
+history/**/__pycache__/
+history/**/*.py[cod]
+history/**/*.jsonl
+history/**/*.jsonl.*
+history/**/*.db
+history/**/*.db-*
+history/**/*.sqlite*
+history/**/config.toml
+history/**/.continuity/
+history/**/raw/
+history/**/raw.noindex/
+history/**/index.noindex/
+history/**/artifacts/

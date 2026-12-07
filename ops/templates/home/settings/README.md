@@ -165,6 +165,31 @@ a tool just to test whether it prompts. No supported setting suppressing
 every human question or native dialog is established here, and this
 pattern defines no `request_user_input` configuration key.
 
+## Antigravity (experimental projection limits)
+
+Antigravity support in the public package is experimental/target until
+actual cross-app acceptance. Existing switch and admission refusals stay
+intact.
+
+- **Always-on instruction cap:** Antigravity caps each rule file
+  (`AGENTS.md`, `.agents/rules/*.md`) at 24,000 bytes after `@[label](path)`
+  includes, truncated on line boundaries. `ops/grants.sh render-agy` uses a
+  23,000-byte safe budget: when `AGENTS.md` through `<!-- GRANTS:END -->`
+  crosses 23,000 bytes, it projects the unloaded lines verbatim into one
+  always-on rule file (`.agents/rules/AGENTS-continued.md`, with
+  `trigger: always_on` frontmatter) and refuses oversized continuations or
+  `@[...](...)` includes before writing.
+- **Instruction context, not native policy:** projected grant text in
+  `AGENTS.md` or `.agents/rules/AGENTS-continued.md` is context only. It is
+  not a command-string permission classifier, default allow/deny engine, or
+  caller authentication. Native app auto mode and native permission prompts
+  remain native.
+- **No unsupported identity or history hooks:** do not register hooks that
+  claim unsupported native caller identity or read arbitrary transcript
+  history. Rendered byte equality, structural native-loadability, and a
+  recorded `grants.sh accept` probe remain distinct from native runtime
+  enforcement.
+
 ## What a pattern allows, and never allows
 
 | Allows | Never allows |

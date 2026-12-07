@@ -27,6 +27,41 @@ repo() { # DIR ORIGIN
     git -C "$1" remote add origin "$2"
 }
 
+# own_repo DIR  True when DIR is its own repository's root; a test writes to
+# a home's index only then, never to a repository around the sandbox.
+own_repo() {
+  [ "$(git -C "$1" rev-parse --show-toplevel 2>/dev/null)" = "$1" ] && return 0
+  _fail "$1 is not its own repository's root"
+  return 1
+}
+
+# outer_repo  An unrelated repository $o in the sandbox: a committed
+# sentinel under claimed/, an unstaged edit to it and a staged new file.
+outer_repo() {
+  o=$T/outer
+  if ! {
+    mkdir -p "$o/claimed" && git -C "$o" init -q &&
+      printf 'sentinel\n' >"$o/claimed/sentinel.txt" && git -C "$o" add claimed/sentinel.txt &&
+      git -C "$o" commit -q -m sentinel &&
+      printf 'foreign edit\n' >>"$o/claimed/sentinel.txt" &&
+      printf 'staged\n' >"$o/staged.txt" && git -C "$o" add staged.txt
+  }; then
+    _fail "outer repository setup"
+  fi
+  git -C "$o" for-each-ref >"$T/outer.refs"
+  git -C "$o" ls-files -s >"$T/outer.index"
+}
+
+outer_unchanged() {
+  assert_eq "$(git -C "$o" for-each-ref)" "$(cat "$T/outer.refs")" "outer refs"
+  assert_eq "$(git -C "$o" ls-files -s)" "$(cat "$T/outer.index")" "outer index"
+  assert_eq "$(git -C "$o" diff --cached --name-only)" staged.txt "outer staged"
+  assert_eq "$(git -C "$o" diff --name-only)" claimed/sentinel.txt "outer unstaged"
+  assert_eq "$(cat "$o/claimed/sentinel.txt")" "sentinel
+foreign edit" "outer sentinel bytes"
+  assert_eq "$(cat "$o/staged.txt")" staged "outer staged bytes"
+}
+
 test_dry_run_lists_everything_and_writes_nothing() {
   fresh
   run install.sh --dry-run oracle "$T/ops/oracle"
@@ -200,6 +235,7 @@ test_oracle_client_follows_the_profile_example() {
 test_commits_only_what_it_created() {
   oracle_home
   printf 'private\n' >"$T/ops/oracle/private.txt"
+  own_repo "$T/ops/oracle" || return 0
   git -C "$T/ops/oracle" add private.txt
   run install.sh operator web --embedded
   assert_rc 0
@@ -209,12 +245,92 @@ test_commits_only_what_it_created() {
   assert_eq "$(git -C "$T/ops/oracle" diff --cached --name-only)" "private.txt" "still staged"
 }
 
+test_homes_below_another_repository_get_their_own() {
+  fresh
+  outer_repo
+  n=$o/nest
+  run install.sh oracle "$n/oracle"
+  assert_rc 0
+  printf 'work_root=%s\n' "$T/src" >>"$AO_PROFILE"
+  own_repo "$n/oracle" || return 0
+  assert_eq "$(git -C "$n/oracle" log --oneline | wc -l | tr -d ' ')" 1 "oracle commits"
+  run install.sh operator web
+  assert_rc 0
+  own_repo "$n/web" || return 0
+  assert_eq "$(git -C "$n/web" log --oneline | wc -l | tr -d ' ')" 1 "operator home commits"
+  run install.sh bridge claude
+  assert_rc 0
+  own_repo "$n/mailroom-claude" || return 0
+  assert_eq "$(git -C "$n/oracle" status --porcelain | wc -l | tr -d ' ')" 0 "oracle home clean"
+  # --embedded stays in the Oracle home's repository: only what it created.
+  printf 'private\n' >"$n/oracle/private.txt"
+  git -C "$n/oracle" add private.txt
+  run install.sh operator api --embedded
+  assert_rc 0
+  assert_no_file "$n/oracle/operators/api/.git"
+  git -C "$n/oracle" show --format= --name-only HEAD >"$T/files"
+  assert_has "$T/files" "operators/api/AGENTS.md"
+  assert_lacks "$T/files" "private.txt"
+  assert_eq "$(git -C "$n/oracle" diff --cached --name-only)" "private.txt" "oracle still staged"
+  outer_unchanged
+}
+
+test_a_home_another_repository_tracks_is_not_committed() {
+  fresh
+  outer_repo
+  run install.sh oracle "$o/claimed"
+  assert_rc 1
+  assert_has "$T/err" "is not its own repository"
+  assert_no_file "$o/claimed/.git"
+  outer_unchanged
+  # The rerun creates nothing (every file is kept) and is refused all the same.
+  run install.sh oracle "$o/claimed"
+  assert_rc 1
+  assert_has "$T/out" "keep    $o/claimed/AGENTS.md (exists)"
+  assert_has "$T/err" "is not its own repository"
+  assert_no_file "$o/claimed/.git"
+  outer_unchanged
+}
+
+test_sync_refuses_an_oracle_home_that_is_not_its_own_repository() {
+  fresh
+  outer_repo
+  n=$o/nest
+  run install.sh oracle "$n/oracle"
+  assert_rc 0
+  printf 'work_root=%s\n' "$T/src" >>"$AO_PROFILE"
+  run install.sh operator web --name Web
+  assert_rc 0
+  # Both homes stay populated but lose their own repositories: inside the
+  # unrelated outer repository, untracked by it.
+  own_repo "$n/oracle" || return 0
+  own_repo "$n/web" || return 0
+  rm -rf "$n/oracle/.git" "$n/web/.git"
+  printf 'state_dir=%s\n' "$T/sync-state" >>"$AO_PROFILE"
+  cp "$n/oracle/operators/REGISTRY.tsv" "$T/registry.before"
+  cp "$n/web/operator.conf" "$T/web.conf.before"
+  head=$(git -C "$o" rev-parse HEAD)
+  run install.sh sync codex
+  assert_rc 2
+  assert_has "$T/err" "sync needs the Oracle home to be its own Git worktree root"
+  # Refused before the lock and before any row is written.
+  assert_no_file "$T/sync-state"
+  assert_eq "$(cat "$n/oracle/operators/REGISTRY.tsv")" "$(cat "$T/registry.before")" "registry bytes"
+  assert_eq "$(cat "$n/web/operator.conf")" "$(cat "$T/web.conf.before")" "web operator.conf bytes"
+  assert_no_file "$n/oracle/operator.conf"
+  assert_no_file "$n/oracle/.git"
+  assert_no_file "$n/web/.git"
+  assert_eq "$(git -C "$o" rev-parse HEAD)" "$head" "outer HEAD"
+  outer_unchanged
+}
+
 test_sync_brings_a_second_client_up_to_date() {
   oracle_home
   run install.sh operator web --name Web
   assert_rc 0
   w=$T/ops/web
   rm "$w/CLAUDE.md" "$w/settings/handoff.md"
+  own_repo "$w" || return 0
   git -C "$w" commit -q -am "lose pointers"
   printf 'x\tX\t%s\tpending\tclaude\n' "$T/ops/gone" >>"$T/ops/oracle/operators/REGISTRY.tsv"
   run status.sh --drift
@@ -297,6 +413,7 @@ test_sync_leaves_a_dirty_operator_conf_alone() {
   assert_has "$T/err" "operator.conf has uncommitted changes or is untracked; not touched"
   assert_lacks "$w/operator.conf" "session.codex"
   # Committed, without a final newline: the new line is not glued on.
+  own_repo "$w" || return 0
   git -C "$w" commit -q -am "local edit"
   run install.sh sync codex
   assert_rc 0
@@ -329,6 +446,27 @@ test_skills_are_linked_never_replaced() {
   run install.sh skills --target "$T/skills"
   assert_rc 0
   assert_has "$T/out" "keep    $T/skills/operator-setup (already linked)"
+}
+
+test_skills_migrates_only_its_exact_legacy_catch_up_link() {
+  fresh
+  mkdir -p "$T/skills"
+  ln -s "$KIT_DIR/skills/return-to-desk" "$T/skills/return-to-desk"
+  run install.sh --dry-run skills --target "$T/skills"
+  assert_rc 0
+  [ -L "$T/skills/return-to-desk" ] || _fail "dry-run removed legacy link"
+  assert_no_file "$T/skills/transmogrify-catch-up"
+  run install.sh skills --target "$T/skills"
+  assert_rc 0
+  [ ! -L "$T/skills/return-to-desk" ] || _fail "legacy link remains"
+  assert_eq "$(readlink "$T/skills/transmogrify-catch-up")" "$KIT_DIR/skills/transmogrify-catch-up"
+  mkdir -p "$T/host-catch-up"
+  printf 'Host catch-up.\n' >"$T/host-catch-up/SKILL.md"
+  ln -s "$T/host-catch-up" "$T/skills/return-to-desk"
+  run install.sh skills --target "$T/skills"
+  assert_rc 0
+  assert_eq "$(readlink "$T/skills/return-to-desk")" "$T/host-catch-up"
+  assert_eq "$(cat "$T/skills/return-to-desk/SKILL.md")" "Host catch-up."
 }
 
 test_timers_are_rendered_not_loaded() {
@@ -497,6 +635,7 @@ test_host_apply_is_turnkey_and_ends_with_the_in_app_steps() {
   grep -Eq '^unit relay +installed and loaded' "$T/out" || _fail "relay unit not installed"
   assert_has "$T/launchctl.log" "bootstrap gui/"
   assert_has "$T/ops/mailroom-claude/AGENTS.md" "Mailroom (Claude): your whole duty"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
   assert_has "$T/ops/mailroom-codex/AGENTS.md" "Mailroom (Codex): your whole duty"
   assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "mailroom-codex${TAB}Mailroom${TAB}"
   grep -Eq '^bridge claude id +pending' "$T/out" || _fail "bridge id not reported pending"
@@ -536,6 +675,30 @@ test_host_apply_is_turnkey_and_ends_with_the_in_app_steps() {
     "$T/ops/oracle/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/ops/oracle/operators/REGISTRY.tsv"
   run install.sh host
   assert_has "$T/out" '[done]  Claude: the Mailroom session'
+  # Explicit v1 changes the comparison template and Claude setup wording only.
+  sed '/^mailroom_version=/d' "$AO_PROFILE" >"$T/version-profile"
+  printf 'mailroom_version=1\n' >>"$T/version-profile"
+  mv "$T/version-profile" "$AO_PROFILE"
+  # A v1 host must leave even stale/unloaded legacy units and probe state alone.
+  printf 'legacy unit retained\n' >"$la/local.agent-operations.relay.plist"
+  rm -f "$T/loaded/local.agent-operations.relay"
+  mkdir -p "$T/state/mailroom-probe"
+  printf 'keep\n' >"$T/state/mailroom-probe/retained"
+  v1_bootstraps=$(grep -c bootstrap "$T/launchctl.log")
+  run install.sh host --apply
+  assert_rc 0
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" "$AO_PROFILE"
+  assert_has "$T/ops/mailroom-claude/AGENTS.md" 'ops/mail relay claim COMMISSION'
+  assert_has "$T/out" 'Claude v1:'
+  assert_has "$T/out" 'TODO: manual-v1-unit-adoption'
+  assert_eq "$(grep -c bootstrap "$T/launchctl.log")" "$v1_bootstraps" "v1 never bootstraps legacy jobs"
+  assert_eq "$(cat "$la/local.agent-operations.relay.plist")" 'legacy unit retained' "v1 preserves legacy plist"
+  assert_file "$T/state/mailroom-probe/retained"
+  assert_lacks "$T/out" 'sent "Re-arm";'
+  run install.sh host
+  assert_rc 0
+  assert_has "$T/out" 'bridge claude duty file'
+  assert_lacks "$T/out" 'differs from the template'
 }
 
 test_check_host_flags_app_nap_and_throttled_latency_jobs() {
@@ -566,6 +729,8 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   run install.sh bridge claude
   assert_rc 0
   assert_has "$T/ops/mailroom-claude/AGENTS.md" "mailroom.sh file claude --wait"
+  assert_lacks "$T/ops/mailroom-claude/AGENTS.md" "ops/mail relay claim"
+  assert_has "$T/out" 'Re-arm'
   assert_has "$T/ops/mailroom-claude/CLAUDE.md" "@AGENTS.md"
   assert_has "$T/ops/oracle/operators/REGISTRY.tsv" "mailroom-claude${TAB}Mailroom${TAB}"
   run install.sh bridge codex --home "$T/ops/bridge-x"
@@ -580,6 +745,71 @@ test_bridge_gets_its_own_home_and_a_reserved_registry_row() {
   assert_rc 2
   assert_has "$T/err" "outside the kit checkout"
   assert_no_file "$KIT_DIR/private-bridge"
+}
+
+test_claude_v1_duty_binds_profile_and_has_versioned_setup_steps() {
+  oracle_home
+  v1_profile="$T/custom & profile|v1"
+  sed '/^mailroom_version=/d; /^bridge_claude_t1=/d' "$AO_PROFILE" >"$v1_profile"
+  printf 'mailroom_version=1\nbridge_claude_t1=socket\n' >>"$v1_profile"
+  AO_PROFILE=$v1_profile
+  export AO_PROFILE
+  run install.sh bridge claude
+  assert_rc 0
+  w=$T/ops/mailroom-claude/AGENTS.md
+  assert_has "$w" "$AO_PROFILE"
+  assert_lacks "$w" '@PROFILE@'
+  assert_has "$w" "$KIT_DIR/ops/mail next --lane bridge-claude"
+  assert_has "$w" "$KIT_DIR/ops/mail relay claim COMMISSION"
+  assert_has "$w" '"ok": true'
+  assert_has "$w" '"claim": "reserved"'
+  assert_has "$w" 'CLAUDE_CODE_HOST_SESSION_ID'
+  assert_has "$w" 'Note-ID'
+  assert_has "$w" 'send_message.to'
+  assert_has "$w" "$KIT_DIR/ops/mail relay result COMMISSION"
+  assert_lacks "$w" 'mailroom.sh file claude --wait'
+  assert_lacks "$w" 'mailroom.sh wait claude'
+  assert_lacks "$w" 'Re-arm'
+  assert_has "$T/out" 'bridge_claude_t1=socket'
+  assert_has "$T/out" "$AO_PROFILE"
+  assert_lacks "$T/out" 'Re-arm'
+}
+
+test_claude_v1_duty_resolves_profile_and_kit_aliases() {
+  oracle_home
+  assert_rc 0
+  assert_file "$AO_PROFILE"  # missing default profile still bootstraps v0 templates
+  physical_kit=$(CDPATH='' cd -- "$KIT_DIR" && pwd -P)
+  mkdir -p "$T/config-real/inner"
+  canonical_profile="$T/config-real/actual & profile|v1"
+  sed '/^mailroom_version=/d; /^bridge_claude_t1=/d' "$AO_PROFILE" >"$canonical_profile"
+  printf 'mailroom_version=1\nbridge_claude_t1=socket\n' >>"$canonical_profile"
+  ln -s "$T/config-real" "$T/config-alias"
+  ln -s "$canonical_profile" "$T/config-real/profile-link"
+  ln -s "$physical_kit" "$T/kit-alias"
+  AO_PROFILE="$T/config-alias/inner/../profile-link"
+  export AO_PROFILE
+  original_scripts=$SCRIPTS
+  SCRIPTS=$T/kit-alias/ops
+  run install.sh bridge claude
+  SCRIPTS=$original_scripts
+  assert_rc 0
+  expected_paths=$(AO_SCRIPTS="$physical_kit/ops" "$AO_TEST_SHELL" -c '
+    . "$AO_SCRIPTS/lib/core.sh"
+    ao_python
+    [ -n "$AO_PYTHON" ] || exit 1
+    exec "$AO_PYTHON" -I -B -c "import sys; sys.path.insert(0, sys.argv[1]); import mail_config; print(mail_config.profile()); print(mail_config.command())" "$AO_SCRIPTS/lib"
+  ') || _fail "cannot read public canonical path semantics"
+  expected_profile=$(printf '%s\n' "$expected_paths" | sed -n '1p')
+  expected_command=$(printf '%s\n' "$expected_paths" | sed -n '2p')
+  w=$T/ops/mailroom-claude/AGENTS.md
+  assert_eq "$expected_profile" "$canonical_profile" "profile file and directory aliases resolve"
+  assert_has "$w" "$expected_profile"
+  assert_lacks "$w" "$AO_PROFILE"
+  assert_has "$w" "$expected_command next --lane bridge-claude"
+  assert_has "$w" "$expected_command relay claim COMMISSION"
+  assert_lacks "$w" "$T/kit-alias"
+  assert_lacks "$w" '@PROFILE@'
 }
 
 ao_test_main "$0"

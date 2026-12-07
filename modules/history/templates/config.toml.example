@@ -1,0 +1,130 @@
+# Example bindings for the history module. Copy to ~/.continuity/config.toml and edit.
+
+data_dir = "~/.continuity"
+raw_dir = "~/.continuity/raw.noindex"
+db_path = "~/.continuity/index.noindex/history.db"
+display_tz = "UTC"
+
+[ingest]
+tool_cap = 8000
+instructions_cap = 8000
+verify_after_hour = 3
+segment_bytes = 4194304
+
+[tools]
+zstd = ""  # optional: set the absolute path from `command -v zstd` on this platform
+
+[[source]]
+client = "claude-code"
+root = "~/.claude/projects"
+include = ["*.jsonl"]
+
+[[source]]
+client = "codex"
+root = "~/.codex/sessions"
+include = ["rollout-*.jsonl"]
+
+[[source]]
+client = "codex"
+root = "~/.codex/archived_sessions"
+include = ["*.jsonl", "*.jsonl.zst"]
+recursive = false
+
+# Opt in only approved conversations. Do not scan an entire brain root when other
+# conversations may contain customer payloads or data outside the archive's scope.
+# [[source]]
+# client = "antigravity"
+# root = "~/.gemini/antigravity/brain/<approved-conversation-id>/.system_generated/logs"
+# include = ["transcript.jsonl"]
+# recursive = false
+
+# To discover all conversations under a separately approved brain root, configure
+# that root with recursive=true and include=["transcript.jsonl"]. Approval of one
+# conversation does not approve the root. Unbound conversations keep lane unknown.
+# [[conversation]]
+# client = "antigravity"
+# id = "<exact-approved-conversation-id>"
+# lane = "garden"  # must name an existing [[lane]] entry
+
+# Canonical mail notes are complete files (a final newline is optional).
+# Configure unread AND sent roots explicitly, with the SAME recipient binding.
+# Recursive sent discovery includes retained receipt buckets. Do not include logs,
+# state/holds, arbitrary Markdown, or another mailbox merely because it is nearby.
+# [[source]]
+# client = "mail"
+# root = "~/work/mail/inbox/garden"
+# include = ["*.md"]
+# recursive = false
+# recipient = "garden"
+# [[source]]
+# client = "mail"
+# root = "~/work/mail/inbox/sent/garden"
+# include = ["*.md"]
+# recursive = true
+# recipient = "garden"
+
+[backup]
+# Opt-in verification only; copying this example changes no backup policy.
+# Enable only on macOS after configuring and verifying Time Machine coverage.
+time_machine = false
+max_backup_age_hours = 26
+# Enable only after the owner explicitly excludes the rebuildable index from backup.
+# The module does not configure that exclusion; keep raw archive/config backed up.
+exclude_index = false
+
+[verify]
+findings_dir = ""   # optional: a directory that receives a note when verify finds problems
+keep_days = 30
+
+[origin]
+# Tiebreak only: metadata decides first. A match marks an input as agent-origin.
+agent_patterns = [
+  '^\s*<task-notification>',
+  '^\s*<cross-session-message',
+  '^\s*<agent-message',
+  '^Another Claude session sent a message',
+  '^The coordinator sent a message',
+  '^\[SYSTEM NOTIFICATION',
+  '^\s*<scheduled-task',
+  '^\[Subagent hand-back\]',
+  '^New note\(s\) in ~/relay/inbox/',
+  '^\s*<local-command-stdout>',
+  '^Caveat: The messages below were generated',
+]
+# Machine-injected envelopes inside a human turn (always agent).
+injected_patterns = [
+  '^\s*<system-reminder>',
+  '^# AGENTS\.md instructions for ',
+  '^\s*<environment_context>',
+  '^\s*<recommended_plugins>',
+  '^\s*<app-context>',
+  '^\s*<skills_instructions>',
+  '^\s*<permissions instructions>',
+  '^\s*<collaboration_mode>',
+  '^\s*<codex_apps_client_time_context>',
+  '^\s*<user_instructions>',
+  '^\s*<turn_aborted>',
+  '^The following is the Codex agent history',
+]
+
+[lanes]
+operator_homes = "~/work/operators"
+worktree_roots = ["~/.codex/worktrees"]
+default_scope = "unknown"
+
+# Lane map: a working directory prefix decides lane and default scope.
+[[lane]]
+name = "main"
+paths = ["~/work/main"]
+scope = "unknown"
+
+[[lane]]
+name = "acme-api"
+paths = ["~/work/acme-api", "~/work/operators/acme-api"]
+repos = ["acme-api"]
+scope = "company"
+
+[[lane]]
+name = "garden"
+paths = ["~/work/garden"]
+scope = "private"

@@ -216,4 +216,87 @@ test_a_dead_thread_is_replaced_and_the_operator_switched() {
   assert_has "$T/out" "PASS  switch        registry names thread-new"
 }
 
+test_family_owner_model_choice_requires_family_and_new_session() {
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque-a\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  cp "$T/proj/alpha/operator.conf" "$T/conf-before"
+  # Unknown client, missing --family, invalid --family, or relabelling a legacy client all refuse without effects.
+  run operator.sh model alpha --client bogus --model opaque-b --effort high --words "bad client"
+  assert_rc 2
+  run operator.sh model alpha --client claude --model opaque-b --family codex --words "relabel claude"
+  assert_rc 2
+  run operator.sh model alpha --client agy --model opaque-b --effort high --words "choose this model"
+  assert_rc 2
+  assert_has "$T/err" "requires --family"
+  run operator.sh model alpha --client agy --model opaque-b --family agy --words "choose this model"
+  assert_rc 2
+  cmp -s "$T/conf-before" "$T/proj/alpha/operator.conf" || _fail "refused model commands rewrote operator.conf"
+  assert_no_file "$T/state/routine/alpha"
+  # check.sh home validates family.agy values and rejects client names as families.
+  printf '# AGENTS\n' >"$T/proj/alpha/AGENTS.md"
+  printf '# MANDATE\n' >"$T/proj/alpha/MANDATE.md"
+  run check.sh home "$T/proj/alpha"
+  assert_rc 0
+  printf 'key=alpha\nfamily.agy=agy\nmodel.agy=opaque-a\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  run check.sh home "$T/proj/alpha"
+  assert_rc 1
+  assert_has "$T/out" "family.agy must be claude, codex or gemini"
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque-a\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  sed "s/sid-alpha$/conversation-alpha${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh model alpha --client agy --model opaque-b --effort high --family gemini --words "select opaque-b on the Google family"
+  assert_rc 1
+  assert_has "$T/proj/alpha/operator.conf" "family.agy=gemini"
+  assert_has "$T/home/JOURNAL.md" "owner-confirmed family gemini"
+  assert_has "$T/out" "a family change needs a new model-known conversation"
+  # Direct session reassignment cannot bypass the family-change switch.
+  run operator.sh session alpha conversation-bypass
+  assert_rc 5
+  assert_has "$T/err" "never direct session reassignment"
+  run operator.sh mark alpha apply --evidence "model ACK"
+  assert_rc 0
+  run operator.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "a family change needs a new model-known conversation"
+  # A new registry id and matching model observation are insufficient when
+  # the actual completed switch/audit receipt is missing.
+  sed 's/conversation-alpha/conversation-new/' "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  run operator.sh mark alpha model-readback --evidence "owner observed gemini opaque-b high in conversation-new"
+  assert_rc 0
+  run operator.sh verify alpha
+  assert_rc 1
+  assert_has "$T/out" "cannot replace its completed receipt"
+  assert_file "$T/state/routine/alpha"
+}
+
+test_r1_old_conversation_cannot_mark_changed_family_readback() {
+  printf 'key=alpha\nfamily.agy=claude\nmodel.agy=opaque-old\neffort.agy=high\n' >"$T/proj/alpha/operator.conf"
+  sed "s/sid-alpha$/conversation-old${TAB}agy/" "$T/home/operators/REGISTRY.tsv" >"$T/reg" && mv "$T/reg" "$T/home/operators/REGISTRY.tsv"
+  mkdir -p "$T/state/routine/done"
+  printf 'done_model-readback_context=agy conversation-old claude opaque-old high\ndone_model-readback=1 owner evidence: old exact tuple\n' >"$T/state/routine/done/alpha.fixture"
+  run operator.sh model alpha --client agy --family gemini --model opaque-new --effort high --words "choose the new family in a new conversation"
+  assert_rc 1
+  cp "$T/state/routine/alpha" "$T/routine-before"
+  run operator.sh mark alpha model-readback --evidence "ACK from the old conversation"
+  assert_rc 5
+  assert_has "$T/err" "family change requires model evidence from a new conversation"
+  cmp -s "$T/routine-before" "$T/state/routine/alpha" || _fail "refused old conversation wrote new model evidence"
+  "$AO_TEST_SHELL" -c 'AO_SCRIPTS=$1; . "$1/lib/core.sh"; . "$1/lib/registry.sh"; ao_load; ao_operator_resolve alpha Alpha "$2" conversation-old agy; printf "%s\n" "$OP_FAMILY"' sh "$SCRIPTS" "$T/proj/alpha" >"$T/resolved"
+  assert_lacks "$T/resolved" gemini
+  run lease.sh --home "$T/proj/alpha" acquire --provider agy --session Alpha --session-id conversation-old
+  assert_rc 5
+  assert_no_file "$T/proj/alpha/.operator/lease"
+}
+
+test_home_accepts_adapter_binding_keys_but_rejects_unknown_keys() {
+  printf '# AGENTS\n' >"$T/proj/alpha/AGENTS.md"
+  printf '# MANDATE\n' >"$T/proj/alpha/MANDATE.md"
+  conf=$T/proj/alpha/operator.conf
+  printf 'key=alpha\nagy.project=fixture-project\nagy.conversation=fixture-conversation\nagy.workspace=%s\nagy.mailbox=mailbox\n' "$T/workspace" >"$conf"
+  run check.sh home "$T/proj/alpha"
+  assert_rc 0
+  printf 'agy.misspelled=unexpected\n' >>"$conf"
+  run check.sh home "$T/proj/alpha"
+  assert_rc 1
+  assert_has "$T/out" "unknown key agy.misspelled"
+}
+
 ao_test_main "$0"

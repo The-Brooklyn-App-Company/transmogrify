@@ -55,7 +55,8 @@ proven ([Product contract](docs/PRODUCT.md)):
   citation-based Codex grant projection into project instructions and reviewer
   policy (14,336-byte warning, hard 28,672-byte combined instruction cap) with
   exact repeated-restriction factoring, typed lifecycle fields, explicit legacy
-  source/provider readers (with owner-reviewed foreign marker migration),
+  source/provider readers (foreign producer markers refused; migration remains
+  owner-reviewed),
   weekly metadata consolidation reporting, bounded reads, transient preimage
   cleanup and structured observed-load comparison
   ([Grants](docs/operations/grants.md)).

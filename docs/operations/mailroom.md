@@ -215,7 +215,8 @@ An alarm counts as received only when the ring listing its note is delivered
 
 ## Canonical mail dispatch and Claude relay
 
-Released in 2.1.0 as opt-in source; synthetic tests only, no native acceptance. The canonical
+Released in 2.1.0, with distinct urgent-steer custody added in 2.2.0, as opt-in
+source; synthetic tests only, no native acceptance. The canonical
 file-mail path ([`ops/lib/mail_dispatch.py`](../../ops/lib/mail_dispatch.py),
 [`mail_relay.py`](../../ops/lib/mail_relay.py)) sits beside the Codex watcher
 fence above and composes as follows:

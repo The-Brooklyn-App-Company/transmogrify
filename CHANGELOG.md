@@ -40,7 +40,7 @@ its removal remains deferred.
   `JOURNAL.md`) under a non-future `DATE`, the caller matches the live Claude
   Oracle holder ancestry, holds are clear and the helper generation is live.
   The helper consumes and rechecks within 120 seconds, never replays unknown
-  outcomes, refuses the approval shape on ordinary Oracle mail and returns
+  outcomes, refuses the approval shape on ordinary Oracle mail to Codex lanes and returns
   typed refusals for unsupported holders or targets. Delivery confirms file or
   queue acceptance only, not recipient reading, human origin or action
   admission ([Grants](docs/operations/grants.md#standing-release-authority-and-one-off-approvals)).
@@ -121,7 +121,7 @@ clean review); two P2 items remain parked:
   during preliminary instruction-budget checks before the ancestor's
   post-render byte reduction is credited.
 - **Short repeated restriction factoring:** the repeated-restriction factoring
-  estimate can slightly grow rendered output when very short repeated
+  estimate can grow rendered output when short repeated
   restrictions are factored into a shared block.
 
 ## 2.1.0

@@ -414,8 +414,8 @@ previews and explicit `ops/mail show` lookup, lossless citation-based Codex
 grant projection into project `AGENTS.md` and `.codex/config.toml`
 `[auto_review]` (14,336-byte warning, hard 28,672-byte combined instruction
 cap), exact repeated-restriction factoring, typed lifecycle fields, explicit
-legacy source/provider readers (with owner-reviewed foreign producer marker
-migration), weekly consolidation metadata reporting, bounded reads, transient
+legacy source/provider readers (foreign producer markers refused; migration
+remains owner-reviewed), weekly consolidation metadata reporting, bounded reads, transient
 preimage cleanup and structured `grants.sh probe` observed-load comparison.
 
 Worker lanes remain supported on Claude Code and Codex only; Antigravity source

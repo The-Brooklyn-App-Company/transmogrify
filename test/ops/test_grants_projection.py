@@ -3,6 +3,8 @@ import copy
 import contextlib
 import importlib.util
 import io
+import os
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -63,15 +65,45 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotEqual(g.sha(old), g.sha(new))
         self.assertNotIn('and tell me tomorrow.', new)
 
-    def test_grant_limit_below_at_above_uses_utf8(self):
+    def test_factoring_preserves_each_actor_clause_order_and_reference_applicability(self):
+        src = copy.deepcopy(self.src)
+        repeated = 'Keep this exact synthetic restriction and its exceptions. ' * 12
+        for grant in src['grants'][:2]:
+            grant['sections'][-1]['bullets'].append(repeated.rstrip())
+        for key in ('alpha', 'beta'):
+            text, _ = g.codex_grants_text(src, self.reg, key)
+            common = {m[0]: (m[1], m[2], m[3].split(', ')) for m in re.findall(
+                r'### (C\d+)\n([^\n]+)\n- ([^\n]+)\nApplies only to grants: ([^\n]+)\.', text)}
+            self.assertTrue(common)
+            chunks = re.split(r'^### Grant `([^`]+)`: [^\n]+\n', text, flags=re.M)
+            rendered = dict(zip(chunks[1::2], chunks[2::2]))
+            for item in g.codex_expected_clauses(src, self.reg, key):
+                body = rendered[item['id']].splitlines()
+                for header, wanted in item['sections']:
+                    start = body.index(header) + 1
+                    actual = []
+                    for line in body[start:]:
+                        if not line:
+                            break
+                        if line.startswith('- Shared constraints above: '):
+                            refs = line.removeprefix('- Shared constraints above: ').removesuffix('.').split(', ')
+                            for ref in refs:
+                                shared_header, bullet, applies = common[ref]
+                                self.assertEqual(shared_header, header)
+                                self.assertIn(item['id'], applies)
+                                actual.append(bullet)
+                        else:
+                            self.assertTrue(line.startswith('- '))
+                            actual.append(line[2:])
+                    self.assertEqual(actual, wanted)
+            with self.assertRaises(g.Fail):
+                g.verify_codex_clauses(src, self.reg, key, text.replace('Applies only to grants:', 'Other grants:', 1))
+
+    def test_grant_warning_does_not_replace_the_instruction_chain_limit(self):
         original = g.codex_grants_text
-        for size in (12287, 12288, 12289):
+        for size in (14335, 14336, 14337):
             with self.subTest(size=size), patch.object(g, 'codex_grants_text', return_value=('é' * (size // 2) + 'x' * (size % 2), ['test'])):
-                if size > 12288:
-                    with self.assertRaises(g.Fail):
-                        g.plan_codex_target(self.src, self.reg, 'alpha')
-                else:
-                    self.assertEqual(g.plan_codex_target(self.src, self.reg, 'alpha')['grants_bytes'], size)
+                self.assertEqual(g.plan_codex_target(self.src, self.reg, 'alpha')['grants_bytes'], size)
         self.assertIs(g.codex_grants_text, original)
 
     def test_chain_limit_below_at_above_and_larger_client_cap_no_waiver(self):
@@ -87,12 +119,12 @@ class ProjectionTests(unittest.TestCase):
             g.plan_codex_target(self.src, self.reg, 'alpha')
 
     def test_grant_warning_boundary_is_visible_but_not_a_hard_failure(self):
-        for size in (10239, 10240, 10241):
+        for size in (14335, 14336, 14337):
             with self.subTest(size=size), patch.object(g, 'codex_grants_text', return_value=('x' * size, ['test'])):
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
                     self.assertEqual(g.render_codex(self.src, self.reg, 'alpha', dry=True), g.E_OK)
-                self.assertEqual('codex: warning:' in output.getvalue(), size >= 10240)
+                self.assertEqual('codex: warning:' in output.getvalue(), size >= 14336)
                 self.assertEqual((self.home() / '.codex/config.toml').read_text(), 'model = "fixture"\n')
 
     def test_counts_global_and_project_ancestors_without_parent_crawl(self):
@@ -144,6 +176,53 @@ class ProjectionTests(unittest.TestCase):
         g.render_agy(other, self.reg, 'alpha')
         self.assertEqual(p.read_bytes(), before)
         self.assertTrue(g.agy_state(other, self.reg, 'alpha')['rendered'][0])
+
+    def test_agy_cleanup_removes_stale_continuation_and_preserves_codex_block(self):
+        g.render_codex(self.src, self.reg, 'alpha', readback=False)
+        agents = self.home() / 'AGENTS.md'
+        before = agents.read_bytes()
+        cont = self.home() / g.AGY_CONTINUED
+        cont.parent.mkdir(parents=True)
+        cont.write_text(g.AGY_FRONTMATTER + g.AGY_CONTINUED_BEGIN + '\n' +
+                        g.AGY_CONTINUED_HEADING + '\nold instructions\n' + g.AGY_CONTINUED_END + '\n')
+        self.assertTrue(g.is_managed_continued(cont.read_text()))
+        other = copy.deepcopy(self.src)
+        for grant in other['grants']:
+            grant['agy'] = False
+        g.render_agy(other, self.reg, 'alpha')
+        self.assertEqual(agents.read_bytes(), before)
+        self.assertFalse(cont.exists())
+        self.assertTrue(g.agy_state(other, self.reg, 'alpha')['rendered'][0])
+
+    def test_nested_batch_budgets_use_all_postimages_before_any_write(self):
+        nested = self.home('beta') / 'child'
+        self.home('alpha').rename(nested)
+        self.reg['alpha'] = ('Alpha', str(nested))
+        (self.user / 'AGENTS.md').write_text('g' * 8000)
+        files = [self.home(k) / f for k in ('alpha', 'beta') for f in ('AGENTS.md', '.codex/config.toml')]
+        before = {p: p.read_bytes() for p in files}
+        with patch.object(g, 'codex_grants_text', return_value=('x' * 11000, ['test'])):
+            for order in (['alpha', 'beta'], ['beta', 'alpha']):
+                with self.subTest(order=order), self.assertRaisesRegex(g.Fail, 'composed instruction chain'):
+                    g.render_codex_batch(self.src, self.reg, order, readback=False)
+                self.assertEqual(before, {p: p.read_bytes() for p in files})
+
+    def test_instruction_measurement_refuses_fifo_and_bounds_oversized_projection(self):
+        agents = self.home() / 'AGENTS.md'
+        agents.unlink()
+        os.mkfifo(agents)
+        with self.assertRaises(g.Fail):
+            g.instruction_chain_budget(str(self.home()))
+        report = g.conservative_projection_bytes(self.src, self.reg, 'alpha')
+        self.assertFalse(report['measured'])
+        agents.unlink()
+        agents.write_bytes(b'x' * (g.CODEX_INSTRUCTIONS_MAX_BYTES + 1))
+        self.assertFalse(g.conservative_projection_bytes(self.src, self.reg, 'alpha')['measured'])
+        self.assertGreater(g.instruction_chain_budget(str(self.home()))['total_bytes'], g.CODEX_INSTRUCTIONS_MAX_BYTES)
+        (self.user / 'AGENTS.md').unlink(missing_ok=True)
+        os.mkfifo(self.user / 'AGENTS.md')
+        with self.assertRaises(g.Fail):
+            g.instruction_chain_budget(str(self.home()))
 
     def test_second_target_failure_preflights_without_first_write(self):
         files = [self.home(k) / f for k in ('alpha', 'beta') for f in ('AGENTS.md', '.codex/config.toml')]

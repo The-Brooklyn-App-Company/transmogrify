@@ -6,8 +6,8 @@
   operative grant clauses into Codex project instructions and reviewer policy,
   citing approval dates and source headings while retaining verbatim words in
   the canonical source. Preflight the whole batch, preserve foreign bytes and
-  modes, refuse grant text above 12 KiB or combined instructions above 28 KiB,
-  and warn from 10 KiB. Configurable legacy readers preserve explicit expiry
+  modes, refuse combined instructions above 28 KiB and warn on grant text
+  from 14 KiB. Configurable legacy readers preserve explicit expiry
   and actor limits; they do not adopt another producer's managed markers.
 - **Grant lifecycle and maintenance** (K-08, K-10, K-22): distinguish general
   and expiring one-off grants, require a reason for new categories, share

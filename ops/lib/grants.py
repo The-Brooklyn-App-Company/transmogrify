@@ -79,8 +79,7 @@ AGY_CONTINUED_HEADING = "# AGENTS.md, continued (Antigravity rule-size cap)"
 AGY_FRONTMATTER = "---\ntrigger: always_on\n---\n"
 AGY_RULE_CAP = 24000
 AGY_RULE_SAFE = 23000
-CODEX_GRANTS_MAX_BYTES = 12288
-CODEX_GRANTS_WARN_BYTES = 10240
+CODEX_GRANTS_WARN_BYTES = 14336
 CODEX_INSTRUCTIONS_MAX_BYTES = 28672
 CODEX_CITATION_NOTE = (
     "Citations below reference owner-approved standing grants; "
@@ -1168,9 +1167,53 @@ def codex_expected_clauses(src, reg, key):
     return out
 
 
+def codex_shared_constraints(expected):
+    """Share only byte-identical, already actor-filtered restrictions; never Allowed clauses."""
+    owners = {}
+    for item in expected:
+        for header, bullets in item["sections"]:
+            if re.match(r"^(Limits|Does NOT cover)\b", header):
+                for bullet in bullets:
+                    ids = owners.setdefault((header, bullet), [])
+                    if item["id"] not in ids:
+                        ids.append(item["id"])
+    common = {}
+    for identity, ids in owners.items():
+        label = "C%d" % (len(common) + 1)
+        entry = "### " + label + "\n" + identity[0] + "\n- " + identity[1] + "\nApplies only to grants: " + ", ".join(ids) + "."
+        if len(ids) > 1 and len(entry.encode()) + len(ids) * (len(label) + 5) < len(ids) * (len(identity[1].encode()) + 3):
+            common[identity] = (label, entry)
+    shared = ("## Shared constraints\n\nThese exact clauses apply only at the references in the grants below, "
+              "with the same scope and precedence. Each applies only to its listed grants; each grant's own exceptions and qualifiers remain in force.\n\n" +
+              "\n\n".join(entry for _, entry in common.values())) if common else ""
+    return common, shared
+
+
+def codex_section_lines(item, common):
+    lines = []
+    for header, bullets in item["sections"]:
+        lines += ["", header]
+        refs = []
+        for bullet in bullets:
+            shared = common.get((header, bullet))
+            if shared:
+                refs.append(shared[0])
+            else:
+                if refs:
+                    lines.append("- Shared constraints above: " + ", ".join(refs) + ".")
+                    refs = []
+                lines.append("- " + bullet)
+        if refs:
+            lines.append("- Shared constraints above: " + ", ".join(refs) + ".")
+    return lines
+
+
 def verify_codex_clauses(src, reg, key, text):
     """Verify lossless source-to-render clause mapping for key's Codex grants text."""
     expected = codex_expected_clauses(src, reg, key)
+    common, shared = codex_shared_constraints(expected)
+    if shared and text.count(shared) != 1:
+        raise Fail("codex %s: exact shared constraints differ from source" % key)
     if expected and CODEX_CITATION_NOTE not in text:
         raise Fail("codex %s: internal check failed (citation explanation missing)" % key)
     exclusions = shared_exclusions_text(src, key)
@@ -1190,12 +1233,12 @@ def verify_codex_clauses(src, reg, key, text):
         want_chunk = [
             "### Grant `%s`: %s" % (item["id"], item["title"]),
             "",
-            "The owner's words (cited): " + "; ".join(item["citations"]),
+            "The owner's words (cited):",
         ]
+        want_chunk += ["- (" + citation + ")" for citation in item["citations"]]
         if item["expires"] not in ("never", "standing"):
             want_chunk += ["", "Expires: %s." % item["expires"]]
-        for header, bullets in item["sections"]:
-            want_chunk += ["", header] + ["- " + b for b in bullets]
+        want_chunk += codex_section_lines(item, common)
         trimmed = chunk[:]
         while trimmed and trimmed[-1] == "":
             trimmed.pop()
@@ -1209,24 +1252,27 @@ def codex_grants_text(src, reg, key):
     name, home = reg[key]
     pre = src["preamble"].replace("{key}", key).replace("{name}", name).replace("{home}", home)
     expected = codex_expected_clauses(src, reg, key)
+    common, shared = codex_shared_constraints(expected)
     parts = [pre.rstrip("\n")]
     if expected:
         parts.append(CODEX_CITATION_NOTE + "\nSource SHA256: " + src["sha"])
         exclusions = shared_exclusions_text(src, key)
         if exclusions:
             parts.append(exclusions)
+        if shared:
+            parts.append(shared)
     used = []
     for item in expected:
         used.append(item["id"])
         lines = [
             "### Grant `%s`: %s" % (item["id"], item["title"]),
             "",
-            "The owner's words (cited): " + "; ".join(item["citations"]),
+            "The owner's words (cited):",
         ]
+        lines += ["- (" + citation + ")" for citation in item["citations"]]
         if item["expires"] not in ("never", "standing"):
             lines += ["", "Expires: %s." % item["expires"]]
-        for header, bullets in item["sections"]:
-            lines += ["", header] + ["- " + b for b in bullets]
+        lines += codex_section_lines(item, common)
         parts.append("\n".join(lines))
     text = "\n\n".join(parts) + "\n"
     verify_codex_clauses(src, reg, key, text)
@@ -1568,17 +1614,18 @@ def safe_codex_agents_target(path, root, check_ancestors=True):
         raise Fail("refusing: %s resolves outside %s (%s)" % (path, root, real))
 
 
-def _read_instruction_bytes(path):
-    """UTF-8 byte length of an instruction file, or None if absent; raises Fail if unreadable or invalid UTF-8."""
+def _instruction_file(path):
+    """Return size and bounded bytes of a regular instruction file; never block on a FIFO."""
     if not os.path.lexists(path):
-        return None
-    if os.path.isdir(path):
-        raise Fail("instruction path %s is a directory" % path)
+        return None, None
     try:
-        size = os.stat(path).st_size
-        if size > CODEX_INSTRUCTIONS_MAX_BYTES:
-            return size  # already over budget; never load an arbitrarily large instruction file
-        with open(path, "rb") as f:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise Fail("instruction path %s is not a regular file" % path)
+            if st.st_size > CODEX_INSTRUCTIONS_MAX_BYTES:
+                return st.st_size, None
             raw = f.read(CODEX_INSTRUCTIONS_MAX_BYTES + 1)
     except OSError as e:
         raise Fail("cannot read instruction file %s (%s)" % (path, type(e).__name__))
@@ -1586,7 +1633,20 @@ def _read_instruction_bytes(path):
         raw.decode("utf-8")
     except UnicodeDecodeError:
         raise Fail("instruction file %s is not valid UTF-8" % path)
-    return len(raw)
+    return len(raw), raw
+
+
+def _read_instruction_bytes(path):
+    return _instruction_file(path)[0]
+
+
+def _read_instruction_text(path):
+    size, raw = _instruction_file(path)
+    if size is None:
+        return ""
+    if raw is None or size > CODEX_INSTRUCTIONS_MAX_BYTES:
+        raise Fail("instruction file exceeds bounded projection read")
+    return raw.decode("utf-8")
 
 
 def _select_agents_layer(directory, position_kind):
@@ -1604,7 +1664,7 @@ def _select_agents_layer(directory, position_kind):
     return None
 
 
-def instruction_chain_budget(home, planned_agents=None, *, codex_home=None):
+def instruction_chain_budget(home, planned_agents=None, *, codex_home=None, planned_files=None):
     """Measure global + .git-bounded project instruction chain UTF-8 bytes without printing policy text.
 
     Counts actual global AGENTS selection once at the global position and each project ancestor position
@@ -1618,22 +1678,27 @@ def instruction_chain_budget(home, planned_agents=None, *, codex_home=None):
         if gl is not None:
             layers.append(gl)
     ancestors, git_root = project_ancestors_info(home)
+    postimages = {os.path.abspath(path): content for path, content in (planned_files or {}).items()}
+    if planned_agents is not None:
+        postimages[os.path.join(ancestors[-1], "AGENTS.md")] = planned_agents
     home_abs = ancestors[-1]
     home_ov = os.path.join(home_abs, "AGENTS.override.md")
     home_override = home_ov if os.path.lexists(home_ov) else None
-    for idx, d in enumerate(ancestors):
-        if idx == len(ancestors) - 1 and planned_agents is not None:
-            if home_override is not None:
-                ov_bytes = _read_instruction_bytes(home_ov)
+    for d in ancestors:
+        agents_path = os.path.join(d, "AGENTS.md")
+        if agents_path in postimages:
+            override = os.path.join(d, "AGENTS.override.md")
+            if os.path.lexists(override):
+                ov_bytes = _read_instruction_bytes(override)
                 if ov_bytes is not None and ov_bytes > 0:
-                    layers.append({"position": "project", "kind": "project-override", "path": home_ov, "bytes": ov_bytes})
+                    layers.append({"position": "project", "kind": "project-override", "path": override, "bytes": ov_bytes})
                     continue
-            if planned_agents != "" or os.path.lexists(os.path.join(d, "AGENTS.md")):
+            if postimages[agents_path] != "" or os.path.lexists(agents_path):
                 layers.append({
                     "position": "project",
                     "kind": "project",
-                    "path": os.path.join(d, "AGENTS.md"),
-                    "bytes": len(planned_agents.encode("utf-8")),
+                    "path": agents_path,
+                    "bytes": len(postimages[agents_path].encode("utf-8")),
                 })
         else:
             pl = _select_agents_layer(d, "project")
@@ -1748,9 +1813,6 @@ def plan_codex_target(src, reg, key, out_dir=None):
     if base:
         agents_block, grants_text, used = codex_agents_block(src, reg, key)
         grants_bytes = len(grants_text.encode("utf-8"))
-        if grants_bytes > CODEX_GRANTS_MAX_BYTES:
-            raise Fail("codex %s: rendered grant text is %d bytes (hard cap %d bytes)" % (
-                key, grants_bytes, CODEX_GRANTS_MAX_BYTES))
         policy = base["text"] + ("" if base["text"].endswith("\n") else "\n") + "\n" + grants_text
         new_config = compose(existing_config, managed_block(key, policy, base, src))
         new_agents = compose_agents(existing_agents, agents_block)
@@ -1758,9 +1820,9 @@ def plan_codex_target(src, reg, key, out_dir=None):
         if not chain["ok"]:
             raise Fail("codex %s: instruction chain is %d bytes (hard cap %d bytes)" % (
                 key, chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
-        tag = ("codex %s: policy %s (%d bytes; baseline %s + grants %s; grants %d/%d bytes; chain %d/%d bytes)" % (
+        tag = ("codex %s: policy %s (%d bytes; baseline %s + grants %s; grants %d bytes, warning at %d; chain %d/%d bytes)" % (
             key, short(sha(policy)), len(policy.encode("utf-8")), short(base["sha"]), ",".join(used),
-            grants_bytes, CODEX_GRANTS_MAX_BYTES, chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
+            grants_bytes, CODEX_GRANTS_WARN_BYTES, chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
     else:
         policy, agents_block, grants_bytes, chain = None, None, 0, None
         new_config = compose(existing_config, None)
@@ -1946,11 +2008,22 @@ def render_codex_batch(src, reg, keys, out_dir=None, dry=False, readback=True):
             raise Fail("codex: '%s' is not a registry key" % k, E_USAGE)
     check_codex_home_aliases(src, reg, keys)
     plans = [plan_codex_target(src, reg, k, out_dir=out_dir) for k in keys]
+    postimages = {os.path.join(p["home"], "AGENTS.md"): p["new_agents"] for p in plans}
+    for p in plans:
+        chain = instruction_chain_budget(p["home"], planned_files=postimages)
+        if not chain["ok"]:
+            raise Fail("codex %s: composed instruction chain is %d bytes (hard cap %d bytes)" % (
+                p["key"], chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
+        if p["chain"] is not None:
+            old_count = "chain %d/%d bytes" % (p["chain"]["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES)
+            new_count = "chain %d/%d bytes" % (chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES)
+            p["tag"] = p["tag"].replace(old_count, new_count)
+        p["chain"] = chain
     warned = set()
     for p in plans:
         if p["grants_bytes"] >= CODEX_GRANTS_WARN_BYTES:
-            print("codex: warning: %s grant text is %d bytes (warning %d; hard cap %d)" % (
-                p["key"], p["grants_bytes"], CODEX_GRANTS_WARN_BYTES, CODEX_GRANTS_MAX_BYTES))
+            print("codex: warning: %s grant text is %d bytes (warning %d; instruction chain hard cap %d)" % (
+                p["key"], p["grants_bytes"], CODEX_GRANTS_WARN_BYTES, CODEX_INSTRUCTIONS_MAX_BYTES))
         for w in (p["base"] or {}).get("warn", []):
             if w not in warned:
                 print("codex: warning: " + w)
@@ -1980,8 +2053,8 @@ def render_codex(src, reg, key, out_dir=None, dry=False, readback=True):
     check_codex_home_aliases(src, reg, [key])
     plan = plan_codex_target(src, reg, key, out_dir=out_dir)
     if plan["grants_bytes"] >= CODEX_GRANTS_WARN_BYTES:
-        print("codex: warning: %s grant text is %d bytes (warning %d; hard cap %d)" % (
-            key, plan["grants_bytes"], CODEX_GRANTS_WARN_BYTES, CODEX_GRANTS_MAX_BYTES))
+        print("codex: warning: %s grant text is %d bytes (warning %d; instruction chain hard cap %d)" % (
+            key, plan["grants_bytes"], CODEX_GRANTS_WARN_BYTES, CODEX_INSTRUCTIONS_MAX_BYTES))
     for w in (plan["base"] or {}).get("warn", []):
         print("codex: warning: " + w)
     if dry:
@@ -2048,10 +2121,7 @@ def codex_state(src, reg, key, resolve=True):
     grants_bytes = len(grants_text.encode("utf-8"))
     want = base["text"] + ("" if base["text"].endswith("\n") else "\n") + "\n" + grants_text
     st["sha"] = sha(want)
-    if grants_bytes > CODEX_GRANTS_MAX_BYTES:
-        st["rendered"] = (False, "rendered grant text is %d bytes (hard cap %d bytes)" % (
-            grants_bytes, CODEX_GRANTS_MAX_BYTES))
-    elif os.path.lexists(override_path):
+    if os.path.lexists(override_path):
         st["rendered"] = (False, "unexpected project override %s shadows %s" % (override_path, agents_path))
     elif blk is None:
         st["rendered"] = (False, "no managed [auto_review] block in %s" % path)
@@ -2078,9 +2148,9 @@ def codex_state(src, reg, key, resolve=True):
                     st["rendered"] = (
                         True,
                         "policy %s and AGENTS.md %s match the grants file and baseline %s "
-                        "(grants %d/%d bytes; chain %d/%d bytes)" % (
+                        "(grants %d bytes, warning at %d; chain %d/%d bytes)" % (
                             short(st["sha"]), short(sha(want_agents_blk)), short(base["sha"]),
-                            grants_bytes, CODEX_GRANTS_MAX_BYTES,
+                            grants_bytes, CODEX_GRANTS_WARN_BYTES,
                             chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
     if resolve:
         st["resolved"] = resolve_verdict(app_server_read(home), home, st["sha"]) if st["rendered"][0] else (
@@ -2126,30 +2196,27 @@ def cmd_check_instructions(args, src, reg):
             else:
                 out.append("codex-instructions %s: NO (%s)" % (k, e))
             continue
-        grants_ok = grants_bytes <= CODEX_GRANTS_MAX_BYTES
         chain_ok = chain["ok"]
         override_ok = not (has_grants and bool(chain["home_override"]))
-        ok = grants_ok and chain_ok and override_ok
+        ok = chain_ok and override_ok
         bad |= not ok
         layer_desc = ", ".join("%s=%d" % (x["kind"], x["bytes"]) for x in chain["layers"]) or "none"
         notes = []
-        if grants_ok and grants_bytes >= CODEX_GRANTS_WARN_BYTES:
+        if grants_bytes >= CODEX_GRANTS_WARN_BYTES:
             notes.append("warning: grants text %d >= %d" % (grants_bytes, CODEX_GRANTS_WARN_BYTES))
-        if not grants_ok:
-            notes.append("grants text %d > %d" % (grants_bytes, CODEX_GRANTS_MAX_BYTES))
         if not chain_ok:
             notes.append("instruction chain %d > %d" % (chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES))
         if not override_ok:
             notes.append("project override shadows AGENTS.md")
         if findings:
             if not ok or notes:
-                out.append("- grants: codex-instructions %s: %s (grants %d/%d bytes; chain %d/%d bytes; layers: %s)" % (
-                    k, "; ".join(notes), grants_bytes, CODEX_GRANTS_MAX_BYTES,
+                out.append("- grants: codex-instructions %s: %s (grants %d bytes, warning at %d; chain %d/%d bytes; layers: %s)" % (
+                    k, "; ".join(notes), grants_bytes, CODEX_GRANTS_WARN_BYTES,
                     chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES, layer_desc))
         else:
             extra = "; " + "; ".join(notes) if notes else ""
-            out.append("codex-instructions %s: %s (grants %d/%d bytes; chain %d/%d bytes; %d layers: %s%s)" % (
-                k, word(ok), grants_bytes, CODEX_GRANTS_MAX_BYTES,
+            out.append("codex-instructions %s: %s (grants %d bytes, warning at %d; chain %d/%d bytes; %d layers: %s%s)" % (
+                k, word(ok), grants_bytes, CODEX_GRANTS_WARN_BYTES,
                 chain["total_bytes"], CODEX_INSTRUCTIONS_MAX_BYTES, len(chain["layers"]), layer_desc, extra))
     if out:
         print("\n".join(out))
@@ -2582,7 +2649,7 @@ def render_agy(src, reg, key, out_dir=None, dry=False):
             check_cont, _ = agy_continuation(home, disk_agents)
             if current(cont_path) != check_cont:
                 raise Fail("written continuation file does not match projection")
-        elif disk_blk is not None or current(cont_path) is not None:
+        elif (disk_blk is not None and not _is_codex_agents_block(disk_blk)) or current(cont_path) is not None:
             raise Fail("managed projection was not cleanly removed")
     except BaseException as e:
         for t in (tmp_agents, tmp_cont):
@@ -3200,6 +3267,17 @@ def _safe_home_file(home, rel):
     return cur, "ok"
 
 
+def _read_report_text(path, errors="strict"):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Fail("report surface is not a regular file")
+        raw = f.read(SURFACE_READ_MAX + 1)
+    if len(raw) > SURFACE_READ_MAX:
+        raise Fail("report surface exceeds bounded read")
+    return raw.decode("utf-8", errors)
+
+
 def _measure_agents_md(home):
     path, st = _safe_home_file(home, "AGENTS.md")
     if st != "ok":
@@ -3216,9 +3294,8 @@ def _measure_agents_md(home):
     if size > SURFACE_READ_MAX:
         return {"status": "too_large", "total_bytes": size, "managed_block_bytes": None, "outside_managed_bytes": None}
     try:
-        with open(path, encoding="utf-8", newline="") as f:
-            text = f.read()
-    except (OSError, UnicodeDecodeError):
+        text = _read_report_text(path)
+    except (OSError, UnicodeDecodeError, Fail):
         return {"status": "unreadable", "total_bytes": size, "managed_block_bytes": None, "outside_managed_bytes": None}
     total_bytes = len(text.encode("utf-8"))
     try:
@@ -3250,9 +3327,8 @@ def _measure_current_state(home):
     if size > SURFACE_READ_MAX:
         return {"status": "too_large", "bytes": None}
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-    except OSError:
+        lines = _read_report_text(path, errors="replace").splitlines(keepends=True)
+    except (OSError, Fail):
         return {"status": "unreadable", "bytes": None}
     markers = []
     marked_bytes = 0
@@ -3347,7 +3423,7 @@ def _strip_bullet_directives(bullet):
 def conservative_projection_bytes(src, reg, key):
     _, home = reg[key]
     try:
-        existing = current(os.path.join(home, "AGENTS.md")) or ""
+        existing = _read_instruction_text(os.path.join(home, "AGENTS.md"))
         block, _, _ = codex_agents_block(src, reg, key)
         planned = compose_agents(existing, block) if codex_grants(src, reg, key) else existing
         chain = instruction_chain_budget(home, planned_agents=planned)
@@ -3462,7 +3538,6 @@ def build_report(src, reg, state_dir=None, today=None, *, oracle=None):
     repeated_clauses.sort(key=lambda x: (-x["count"], -x["bytes"], x["clause_sha256"]))
     duplicated_shared.sort(key=lambda x: (x["grant_id"], x["clause_sha256"]))
 
-    proj_helper = globals().get("conservative_projection_bytes")
     lanes_out = {}
     old_today = TODAY
     old_oracle = ORACLE
@@ -3487,37 +3562,14 @@ def build_report(src, reg, state_dir=None, today=None, *, oracle=None):
             else:
                 a_ids, agy_bytes = [], 0
             se_for_lane = shared_exclusions_for(src, key)
-            if callable(proj_helper):
-                proj_val = proj_helper(src, reg, key)
-                if isinstance(proj_val, dict):
-                    proj_bytes = dict(proj_val)
-                    proj_bytes.setdefault("measured", True)
-                    proj_bytes.setdefault("status", "measured")
-                else:
-                    proj_bytes = {
-                        "measured": False,
-                        "status": "unmeasured",
-                        "reason": "projection_budget_helper_invalid_result",
-                        "global_bytes": None,
-                        "project_bytes": None,
-                        "total_bytes": None,
-                    }
-            else:
-                proj_bytes = {
-                    "measured": False,
-                    "status": "unmeasured",
-                    "reason": "projection_budget_helper_not_integrated",
-                    "global_bytes": None,
-                    "project_bytes": None,
-                    "total_bytes": None,
-                }
+            proj_bytes = conservative_projection_bytes(src, reg, key)
             lanes_out[key] = {
                 "live_grant_ids": [g["id"] for g in lane_live],
                 "codex_grant_ids": c_ids,
                 "codex_grant_text_bytes": codex_bytes,
                 "codex_grant_text_warning": codex_bytes >= CODEX_GRANTS_WARN_BYTES,
                 "codex_grant_text_warning_bytes": CODEX_GRANTS_WARN_BYTES,
-                "codex_grant_text_limit_bytes": CODEX_GRANTS_MAX_BYTES,
+                "codex_grant_text_limit_bytes": None,
                 "claude_grant_text_bytes": claude_bytes,
                 "agy_grant_ids": a_ids,
                 "agy_grant_text_bytes": agy_bytes,
@@ -3595,7 +3647,7 @@ def cmd_report(args, src, reg):
         rep["recorded"] = False
     findings = bool(rep["missing_why_new_id"] or rep["legacy_migration_needed"])
     for lane in rep["lanes"].values():
-        if lane["codex_grant_text_bytes"] > CODEX_GRANTS_MAX_BYTES:
+        if lane["codex_grant_text_bytes"] >= CODEX_GRANTS_WARN_BYTES:
             findings = True
         if not lane["conservative_global_plus_project_bytes"].get("ok", False):
             findings = True

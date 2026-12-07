@@ -69,7 +69,7 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
      whose `[projects]` tables take only `trust_level`): `policy` is the
      bundled default reviewer policy verbatim, followed by the preamble, a
      concise citation note stating that verbatim owner quotes remain in the
-     canonical grants file, and the citation-only operative clauses
+     canonical grants file, and the citation-only operative clauses (with exact repeated restrictions factored by grant applicability)
      (`Allowed:`, `Limits:`, `Does NOT cover:`) of the live grants that name
      that actor. Full owner quote bodies stay verbatim in `GRANTS.md` (and
      remain validated verbatim in each `Claude:` entry); Codex renders
@@ -86,8 +86,8 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
      file mode, with no edits to `$CODEX_HOME` or user/global files.
 
   Before any target write (including `--all` batches), `render-codex`
-  preflights every target's baseline, paths, markers, preimages, and hard
-  UTF-8 byte budgets:
+  preflights every target's baseline, paths, markers, preimages, and the hard
+  UTF-8 instruction budget:
   - **Known baseline:** `model_messages.auto_review.policy` of the
     `codex-auto-review` row in `codex debug models --bundled` must match a
     known baseline hash, and the cached catalog must not carry a different
@@ -98,8 +98,9 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
     directories, paths into `$CODEX_HOME`, unexpected `<home>/AGENTS.override.md`
     shadowing, and registry keys aliasing the same home directory are all
     refused before any write.
-  - **Hard byte budgets:** rendered Codex grant text must fit within
-    **12,288 UTF-8 bytes** (a warning starts at **10,240 bytes**), and the conservative global + `.git`-bounded
+  - **Instruction budget:** grant text warns from **14,336 UTF-8 bytes**
+    for the existing weekly consolidation pass; there is no separate grant-block
+    hard stop. The conservative global + `.git`-bounded
     project instruction chain (`$CODEX_HOME` selection plus each project
     layer from the nearest `.git` root down to the actor home, counting full
     `AGENTS.md` / `AGENTS.override.md` bytes including unmanaged tails and
@@ -149,7 +150,7 @@ Antigravity projection:
 
 | State | Claude | Codex | Antigravity (experimental/target) |
 | --- | --- | --- | --- |
-| rendered | the tagged entries match the file | the home's managed `.codex/config.toml` block decodes to the current rendering, the managed `AGENTS.md` block matches the same operative grant text (with no `<home>/AGENTS.override.md` shadowing), and both hard byte budgets (`<= 12,288` grant bytes; `<= 28,672` instruction-chain bytes) hold | the home's `AGENTS.md` managed block (and `.agents/rules/AGENTS-continued.md` when needed) match the grants file |
+| rendered | the tagged entries match the file | the home's managed `.codex/config.toml` block decodes to the current rendering, the managed `AGENTS.md` block matches the same operative grant text (with no `<home>/AGENTS.override.md` shadowing), and the hard instruction-chain budget (`<= 28,672` bytes) holds; grant text at 14,336 bytes or more produces a consolidation warning | the home's `AGENTS.md` managed block (and `.agents/rules/AGENTS-continued.md` when needed) match the grants file |
 | resolved | the settings parse | `config/read` shows that policy from the home's own `.codex`, the layer is trusted, no managed layer sets `auto_review`, and `configRequirements/read` answers with no managed requirement a person has not checked (profile key `grants_managed_requirements_ok`) | structurally native-loadable within the 23,000-byte safe / 24,000-byte native rule cap (valid UTF-8, no symlinks, no `@[...](...)` includes through `GRANTS:END`, valid `always_on` frontmatter and exact line coverage when continued); **no live Antigravity runtime readback** |
 | accepted | a fresh session passed a harmless probe, recorded with `grants.sh accept` | the same, per home | a fresh-session probe recorded with `grants.sh accept agy KEY NOTE` for that projection hash; invalidated by any source or prefix-cap change |
 

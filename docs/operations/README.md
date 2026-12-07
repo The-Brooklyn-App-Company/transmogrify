@@ -10,19 +10,21 @@ distinct from short-lived, exact-owned **worker lanes**
 (`scripts/lane.js`, [SKILL.md](../../SKILL.md)). It is not a framework, a
 hosted service, a daemon or an agent runtime.
 
-Public `v2.0.1` covers Claude Code and Codex in any seat (kit 0.3.1 imported;
+Public `v2.1.0` covers Claude Code and Codex in any seat (kit 0.3.1 imported;
 [Changelog](../../CHANGELOG.md)). Optional modules let an adopter enable only
 what they need.
 
 The [product contract](../PRODUCT.md) and
 [release boundary](../../README.md#design-target-and-release-boundary) define
 the broader design target across Claude Code, Codex and Antigravity (including
-cross-app native capabilities and fourth-adapter seams). Unreleased local
-source in this checkout also carries registry `agy`/model-family separation,
+cross-app native capabilities and fourth-adapter seams). `v2.1.0` also ships,
+as opt-in source and contracts, registry `agy`/model-family separation,
 canonical mail envelopes, the opt-in [history module](../../modules/history/README.md),
 local [session helpers](file-delivery.md), portable skill sync
 (`ops/skills-sync.py`) and experimental Antigravity grants projection; all
-remain synthetic/unit-tested only until release gates and live acceptance pass.
+remain synthetic/unit-tested only until live acceptance passes. The
+[four active native requirements](../../README.md#four-active-native-requirements)
+remain open under the release owner's dated exception.
 
 ## Capability routing and replacement target
 
@@ -89,14 +91,14 @@ Overlays hold deltas only: a parameter, an added rule, or
   ([K-37](../../kit/KIT.md)). Headless or CLI queue submission is permitted
   where verified and remains distinct from native observation, fetch and
   recipient acceptance. Live restart recovery, automatic fast-path restoration
-  and universal recipient delivery remain unverified. Unreleased canonical
+  and universal recipient delivery remain unverified. The shipped canonical
   `ops/mail` keeps one ring reservation per exact native target with explicit
   settlement, preserves unknown outcomes and never replays an unknown send
   ([mailroom](mailroom.md#canonical-mail-dispatch-and-claude-relay),
   [product contract](../PRODUCT.md#the-experience)).
 - **Opt-in local modules:** local conversation history
   ([modules/history](../../modules/history/README.md)) and session helpers
-  ([file delivery](file-delivery.md)) ship inactive in local source; origin
+  ([file delivery](file-delivery.md)) ship inactive in `v2.1.0`; origin
   and lane labels in history are evidence about records, not fresh authority.
 - **Turnkey host:** `install.sh host --apply` sets App Nap, folders, both
   launchd units and both bridge homes, then lists the few in-app steps a
@@ -211,7 +213,7 @@ Highest stage reached for each piece, with the client, version and date.
 | **Experimental:** Codex doorbell | Fakes only; live unrun | Separate `doorbell_codex=queue` opt-in, default `off`; see [handoff](handoff.md) |
 | **New in 2.0:** `grants.sh` (grants file, Claude and Codex renderers, three-state check, switch gate) | Test suite with a fixture settings file and a fake Codex CLI only; never run against a real client config. The Codex mechanism (`[auto_review].policy` replaces the default; `config/read` readback) is from Codex 0.169.1 source and docs, not a live probe | 2026-11-20 |
 | `ops/examples/tracker-linear` | **Untested** sketch | |
-| **Local source (unreleased):** registry `agy`/model-family separation, canonical mail envelopes, opt-in `history` module, local session helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`), `skills-sync.py`, `grants.sh render-agy` | Synthetic fixtures and unit tests only; not in `v2.0.1` | Live native format, hook uptake, restart recovery and all-three acceptance **unverified** ([history](../../modules/history/README.md), [file delivery](file-delivery.md), [grants](grants.md)) |
+| **Shipped in 2.1.0 (opt-in source):** registry `agy`/model-family separation, canonical mail envelopes, opt-in `history` module, local session helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`), `skills-sync.py`, `grants.sh render-agy` | Synthetic fixtures and unit tests only | Live native format, hook uptake, restart recovery and all-three acceptance **unverified** ([history](../../modules/history/README.md), [file delivery](file-delivery.md), [grants](grants.md)) |
 | **Design target:** all-three (Claude Code, Codex, Antigravity) messaging, lifecycle, recovery and cross-app native-capability publication | **Open** | [Product contract](../PRODUCT.md); not claimed from configuration or tests |
 
 ## Repository layout

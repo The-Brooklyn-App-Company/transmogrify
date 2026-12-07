@@ -33,7 +33,7 @@ step. The guided first run then sets things up one yes at a time.
 
 ```bash
 git clone https://github.com/The-Brooklyn-App-Company/transmogrify.git && cd transmogrify
-git checkout v2.0.0 && npm ci --ignore-scripts && ./install.sh
+git checkout v2.1.0 && npm ci --ignore-scripts && ./install.sh
 ```
 
 ## What it is (section 01)

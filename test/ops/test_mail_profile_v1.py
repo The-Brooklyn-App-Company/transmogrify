@@ -19,6 +19,11 @@ import mail_check as C
 CX='22222222-2222-4222-8222-222222222222'
 CL='local_11111111-1111-4111-8111-111111111111'
 
+def note(payload):
+    # Public `mail send` is the operator note interface (KIT K-09).
+    return ('sender → alpha: Synthetic fixture.\nNeeds: none\nStage: returned — seen: fixture\n'
+            'Evidence: records/fixture.json\n'+payload+'\n').encode()
+
 def row(key,home,role='operator',provider='codex'):
     return dict(zip(L.FIELDS,(key,key,str(home),role,provider,CL if key=='oracle' else '',CX if key=='alpha' else '', '',1)))
 
@@ -79,12 +84,12 @@ class Profile(unittest.TestCase):
         box=self.root/'custom-mail';table=self.root/'operators/routes.tsv'
         self.profile.write_text(self.profile.read_text()+'inbox_dir='+str(box)+'\nlanes_file='+str(table)+'\n')
         self.activate();self.assertEqual(L.read_lanes(table),self.lanes)
-        note=json.loads(self.mail('send','alpha','--from','sender','--topic','topic',body=b'first').stdout)
-        self.mail('hold','alpha','--note',note['id'],'--owner','owner','--reason','pause','--review-at','2000-01-01T00:00:00Z')
-        other=json.loads(self.mail('send','alpha','--from','sender','--topic','topic',body=b'second').stdout)
+        held=json.loads(self.mail('send','alpha','--from','sender','--topic','topic',body=note('first')).stdout)
+        self.mail('hold','alpha','--note',held['id'],'--owner','owner','--reason','pause','--review-at','2000-01-01T00:00:00Z')
+        other=json.loads(self.mail('send','alpha','--from','sender','--topic','topic',body=note('second')).stdout)
         fetched=self.mail('next','--lane','alpha','--gen','1','--provider','codex','--address',CX)
         self.assertIn(b'second',fetched.stdout);self.assertNotIn(b'first',fetched.stdout)
-        self.assertTrue((box/'alpha'/note['filename']).exists())
+        self.assertTrue((box/'alpha'/held['filename']).exists())
         self.assertTrue((box/'sent/alpha'/other['filename']).exists())
         stale=self.mail('next','--lane','alpha','--gen','2','--provider','codex','--address',CX,code=3)
         self.assertIn(b'parked',stale.stdout)
@@ -93,15 +98,15 @@ class Profile(unittest.TestCase):
         archive=self.root/'custom-receipts'
         self.profile.write_text(self.profile.read_text()+'sent_dir='+str(archive)+'\n')
         self.activate()
-        note=json.loads(self.mail('send','alpha','--from','sender','--topic','topic',body=b'fictional content').stdout)
+        sent=json.loads(self.mail('send','alpha','--from','sender','--topic','topic',body=note('fictional content')).stdout)
         self.mail('next','--lane','alpha','--gen','1','--provider','codex','--address',CX)
         preview=json.loads(self.mail('maintain','--lane','alpha').stdout)
         self.assertEqual(preview['move_count'],1)
-        self.assertTrue((archive/'alpha'/note['filename']).exists())
+        self.assertTrue((archive/'alpha'/sent['filename']).exists())
         changed=json.loads(self.mail('maintain','--lane','alpha','--apply').stdout)
         self.assertEqual(changed['archive_offset'],1)
-        self.assertFalse((archive/'alpha'/note['filename']).exists())
-        status=json.loads(self.mail('status',note['id'],'--lane','alpha').stdout)
+        self.assertFalse((archive/'alpha'/sent['filename']).exists())
+        status=json.loads(self.mail('status',sent['id'],'--lane','alpha').stdout)
         self.assertEqual(len(status['notes']),1);self.assertTrue(status['notes'][0]['read'])
         self.assertEqual(status['archive_scope'],'hot flat receipts; retained v1 receipts available by exact note ID')
 
@@ -297,7 +302,7 @@ class Profile(unittest.TestCase):
         self.assertEqual(L.read_lanes(self.root/'operators/LANES.tsv'),self.lanes)
     def test_dispatched_fetch_keeps_exact_profile_without_recipient_environment(self):
         self.activate()
-        self.mail('send','alpha','--from','sender','--topic','topic',body=b'profile-bound payload')
+        self.mail('send','alpha','--from','sender','--topic','topic',body=note('profile-bound payload'))
         import mail_dispatch as dispatch
         with patch.dict(os.environ,{'AO_PROFILE':str(self.profile)}):
             command=dispatch.command(self.root,L.resolve(self.lanes,'alpha'))
@@ -392,6 +397,22 @@ class Profile(unittest.TestCase):
         fetched=self.mail('next','--lane','alpha','--gen','1','--provider','codex','--address',CX)
         self.assertIn(body,fetched.stdout)
         self.assertIn(cnote['id'].encode(),fetched.stdout)
+        # Deterministic producers use library send: exact keys only (a prefix of
+        # 'alpha' never resolves), raw bodies kept; the operator CLI refuses the
+        # same raw body and resolves its alias only after format passes.
+        for put in ('ao_inbox_put alph event','ao_inbox_put_canonical alph Report ci-hook'):
+            with self.subTest(put=put):
+                p=subprocess.run(['/bin/sh','-c',command.replace('ao_inbox_put alpha event',put),'_',str(SRC/'ops')],
+                                 input=b'fictional result',capture_output=True,env=self.env,timeout=15)
+                self.assertEqual(p.returncode,1,p.stderr)
+                self.assertFalse((self.root/'inbox/alph').exists())
+        self.assertEqual(list((self.root/'inbox/alpha').glob('*.md')),[])
+        self.mail('send','alpha','--from','ci-hook','--topic','Build report',body=body,code=1)
+        self.assertEqual(list((self.root/'inbox/alpha').glob('*.md')),[])
+        aliased=json.loads(self.mail('send','alph','--from','ci-hook','--topic','Build report',body=note('alias ok')).stdout)
+        self.assertEqual(aliased['lane'],'alpha')
+        alias_fetch=self.mail('next','--lane','alpha','--gen','1','--provider','codex','--address',CX)
+        self.assertIn(b'alias ok',alias_fetch.stdout)
         archived=self.root/'inbox/sent/alpha'/cnote['filename']
         self.assertTrue(archived.exists())
         self.assertEqual(archived.read_bytes(),craw)

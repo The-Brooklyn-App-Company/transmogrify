@@ -176,8 +176,9 @@ class Journey(unittest.TestCase):
         alias=self.root/'alias';alias.symlink_to(session)
         self.assertEqual(self.health(session_files={'alpha':alias})['observations'][0]['session_size'],'unknown-invalid-owner-pointer')
     def test_three_failed_firsts_one_degradation_note_zero_second_paths_unknown_latency(self):
-        # Single-slot custody: a manual fetch or later urgency never frees a ring or buys
-        # a second path. Only the exact ring ack releases an ambiguous first failure.
+        # A manual fetch does not settle unknown ordinary custody. One distinct urgent
+        # steer may coexist with it; later urgency coalesces and each exact ack settles
+        # only its own ring. These process failures do not prove native delivery failure.
         self.row['active_provider']='codex';self.row['generation']=2
         self.table.write_bytes(L.encode_lanes({'alpha':self.row}))
         failed={'outcome':'returned-nonzero','path':'none','reason':'unknown','fallback_count':0,'submission':'unavailable'}
@@ -195,9 +196,14 @@ class Journey(unittest.TestCase):
             self.assertEqual(first['class'],'first');self.assertNotIn('custody',first)  # process failure: slot kept
             self.fetch()  # manual fetch without --ring is never an ack
             mail('urgent after manual fetch',at+dt.timedelta(seconds=90),steer=True)
-            kept=dispatch(at+dt.timedelta(seconds=120))
+            [urgent]=dispatch(at+dt.timedelta(seconds=120))['attempts']
+            self.assertEqual((urgent['class'],urgent['mode']),('urgent','steer'))
+            self.assertNotEqual(urgent['ring'],first['ring'])
+            kept=dispatch(at+dt.timedelta(seconds=121))
             self.assertEqual((kept['attempts'],kept['reason']),([],'ring-lease-active'))
-            M.next_mail(self.root,'alpha',2,'codex',CX,io.BytesIO(),ring=first['ring'])  # the exact ack
+            M.next_mail(self.root,'alpha',2,'codex',CX,io.BytesIO(),ring=first['ring'])
+            self.assertEqual(dispatch(at+dt.timedelta(seconds=122))['attempts'],[])
+            M.next_mail(self.root,'alpha',2,'codex',CX,io.BytesIO(),ring=urgent['ring'])
         self.assertEqual(len(list((self.root/'inbox/oracle').iterdir())),1)
         # Proven refused-before-write firsts are freed custody, not degradation or a second path.
         report[0]={**failed,'reason':'helper-unavailable'}
@@ -210,8 +216,10 @@ class Journey(unittest.TestCase):
         self.assertEqual(len(list((self.root/'inbox/oracle').iterdir())),1)
         summary=M.status(self.root,lane='alpha',now=at+dt.timedelta(seconds=62))
         codex=summary['provider_summary']['codex']
-        self.assertEqual((codex['first_episodes'],codex['second_path_attempts']),(4,0))
-        self.assertEqual(codex['process_outcomes'],{'returned-nonzero':5})
+        # Each urgent attempt follows a manual fetch, so it opens a new observed
+        # episode without representing a fallback path or native consumption.
+        self.assertEqual((codex['first_episodes'],codex['second_path_attempts'],codex['urgent_attempts']),(7,0,3))
+        self.assertEqual(codex['process_outcomes'],{'returned-nonzero':8})
         self.assertIsNone(codex['degradation'])
         self.assertEqual(summary['ring_to_read_latency'],'unknown')
         self.assertTrue(all(r['read_at']=='unknown' for r in summary['notes']))

@@ -220,12 +220,20 @@ file-mail path ([`ops/lib/mail_dispatch.py`](../../ops/lib/mail_dispatch.py),
 [`mail_relay.py`](../../ops/lib/mail_relay.py)) sits beside the Codex watcher
 fence above and composes as follows:
 
-- **One reservation per exact native target.** `ops/mail dispatch` records a
-  `ring-attempt` in the existing ledger before any adapter effect, keyed by a
-  digest of the target's provider and native address, and looks it up across
-  every lane. Ordinary and urgent notes, fetch epochs and restarts share it;
-  urgency only selects `steer` and a shorter alarm lease. Antigravity file
-  transport is queue-only and records the steer request without upgrading it.
+- **One ordinary reservation plus at most one urgent steer per exact native
+  target.** `ops/mail dispatch` records a `ring-attempt` in the existing ledger
+  before any adapter effect, keyed by a digest of the target's provider and
+  native address, and looks it up across every lane. Ordinary notes, fetch
+  epochs and restarts share the one ordinary reservation; an unheld urgent note
+  behind a reserved queue ring on a steer-capable provider may buy at most one
+  distinct `steer` ring (`class` `urgent`) without releasing, replacing or
+  replaying the queue ring, and all later notes of any urgency coalesce while a
+  steer ring is reserved. Each urgent note identity buys at most one such steer
+  ring across restarts, fetch epochs and compaction unless its prior attempt was
+  proved not-sent or not-started; a later distinct urgent note may buy its own
+  only once no steer ring is reserved. Antigravity file transport is queue-only,
+  so urgent notes behind a reserved queue ring coalesce there and shorten the
+  alarm lease without sending a second queue ring.
 - **Explicit settlement.** A reservation is `settled` only by a later
   `ops/mail next --ring N` from the same lane, ring, target, provider and route
   generation; `freed` only by a proven not-sent refusal before any write; and
@@ -416,3 +424,49 @@ without a session id always do.
 | Codex queued-handoff fence, additive state v2, input/terminal matching and conservative legacy adoption | Synthetic app/CLI/rollout fixtures in `test/ops/t_mailroom.sh`; native receipt compatibility **UNVERIFIED** |
 | Live restart recovery, `SendMessage` to a cold session, deep-link wake, Codex queue on a real turn-complete event, thread recovery on a real thread | **Unverified**: the live acceptance tests in [docs/operations/testing.md](testing.md#mailroom-live-acceptance) |
 | Linux | No push watch (kqueue is macOS); the relay timer runs every minute. **Untested** |
+
+## Concise canonical notes and explicit lookup
+
+The v1 `mail send DESTINATION --from SOURCE --topic TOPIC` accepts an exact
+lane key, a unique case-insensitive display name, or a unique key/name prefix.
+Ambiguity reports valid keys and display names. Selection is a sending
+convenience; fetch and lookup still require the exact lane and current tuple.
+
+The operator CLI enforces this concise note contract, within
+[K-09](../../kit/KIT.md#authority-and-consent). Each operator note is at
+most **1,200 UTF-8 bytes** and starts with:
+
+```text
+source → destination: One sentence describing the result or request.
+Needs: none
+Stage: returned — seen: receipt or observation
+- One short supporting point
+Evidence: records/result.json
+```
+
+`Needs` also accepts `decision: ...` or `unblock: ...`. Stages are `requested`,
+`received`, `working`, `returned`, `merged`, `deployed`, and `accepted`, with
+`seen: ...` or `inferred: ...`. Include exactly one `Evidence: PATH` line and
+at most six top-level bullets. Validation checks structure and byte bounds;
+a source tuple, header or body claim supplies no authentication or authority.
+The complete original body remains in the durable note and receipt.
+
+For the configured Oracle lane, `mail next` prints the stable Note-ID and only
+the first three body lines. Legacy/nonconforming notes print bounded factual
+metadata and an explicit lookup pointer. It still flushes before archiving,
+preserves holds and records cooperative fetch only, never native consumption.
+Other lanes retain full-note fetch output.
+
+Use `mail show ID --lane KEY --gen N --provider PROVIDER --address ADDRESS`
+for explicit full-note lookup from unread notes or retained receipts. It uses
+the same current caller/keeper admission, refuses held bodies before opening,
+rejects duplicate identities and unsafe files, and does not archive or append
+consumption evidence. Explicit single-note lookup has a 1 MiB output bound; oversized
+legacy notes require an owner-scoped archival inspection outside this command.
+
+The operator CLI validates format and offers aliases. Internal typed capability,
+lifecycle and relay publishers use the same library publisher with exact lane
+keys and their existing bodies; deterministic shell hooks call that library too.
+Their fields are mechanical data, never approval. Switch-in producers place the
+complete next action in the three visible headers; full original data follows in
+the retained body. A source tuple or archive receipt never supplies authority.

@@ -294,8 +294,12 @@ class MailCapabilities(unittest.TestCase):
         oracle_fetched = self.cli(
             'next', '--lane', 'oracle', '--gen', '2', '--provider', 'claude', '--address', CL_ORACLE
         ).stdout.decode('utf-8')
-        self.assertIn('"request_note_id": "' + codex_req['note_id'] + '"', oracle_fetched)
-        self.assertIn('"served_readback_ref": "readback:codex-sites/example-portal-site@ver:2"', oracle_fetched)
+        self.assertNotIn('"request_note_id":', oracle_fetched)
+        self.assertIn(codex_res['note_id'], oracle_fetched)
+        oracle_shown = self.cli('show', codex_res['note_id'], '--lane', 'oracle',
+            '--gen', '2', '--provider', 'claude', '--address', CL_ORACLE).stdout.decode('utf-8')
+        self.assertIn('"request_note_id": "' + codex_req['note_id'] + '"', oracle_shown)
+        self.assertIn('"served_readback_ref": "readback:codex-sites/example-portal-site@ver:2"', oracle_shown)
 
     def test_absolute_unicode_manifest_path_owner_only_literal_roundtrip(self):
         # Absolute local manifest path with spaces and Unicode is carried literally;

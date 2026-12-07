@@ -693,7 +693,11 @@ class PrimaryLifecycleJourney(_EnvMixin, unittest.TestCase):
         fetched = M.next_mail(self.root, 'oracle', *new_tuple, out)
         self.assertFalse(fetched['parked'])
         self.assertEqual(sorted(fetched['read']), sorted([unread['id'], resumed['note']['id']]))
-        self.assertIn(b'GAP-BODY-MARKER', out.getvalue())
+        self.assertNotIn(b'GAP-BODY-MARKER', out.getvalue())
+        self.assertIn(resumed['next_action'].encode(), out.getvalue())
+        shown = io.BytesIO()
+        M.show_mail(self.root, 'oracle', *new_tuple, unread['id'], shown)
+        self.assertIn(b'GAP-BODY-MARKER', shown.getvalue())
         self.assertEqual(self.inbox(), [])
 
     def test_claim_before_pins_and_results_route_to_new_joint_oracle(self):

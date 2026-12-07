@@ -93,12 +93,37 @@ def target_text(root, route, ring):
     return 'You have mail. Run: ' + D.command(root, route, ring)
 
 
-def outstanding_ring(events, route, ring):
-    """The existing ring-attempt for this exact live target: outstanding and newest.
+def _superseded(events, states, index, route, target, data):
+    """True unless later target attempts are strictly the intentional urgent steer pair."""
+    later = [(j, e, d) for j, e, d in _rows(events, 'ring-attempt', target=target) if j > index]
+    if not later:
+        return False
+    # Only an ordinary queue ring may coexist with urgent steer ring(s) on the same live route.
+    if data.get('class') != 'first' or data.get('mode') != 'queue':
+        return True
+    outstanding_steers = 0
+    for j, event, detail in later:
+        if (event['lane'] != route['key']
+                or detail.get('provider') != 'claude'
+                or detail.get('generation') != route['generation']
+                or detail.get('class') != 'urgent'
+                or detail.get('mode') != 'steer'):
+            return True
+        if states[j]['state'] == 'outstanding':
+            outstanding_steers += 1
+            if outstanding_steers > 1:
+                return True
+    return False
 
-    Age is not a gate: the lease times only the dispatcher's alarm and never ends a
-    valid slot, so a delayed unclaimed commission for the same current ring stays claimable
-    until evidence-gated cancel_unclaimed records not-sent for that ring.
+
+def outstanding_ring(events, route, ring):
+    """The existing ring-attempt for this exact live target: outstanding and not superseded.
+
+    An ordinary queue ring may coexist with the intentional urgent steer ring on the
+    same live route; any other later target attempt supersedes it. Age is not a gate:
+    the lease times only the dispatcher's alarm and never ends a valid slot, so a delayed
+    unclaimed commission for the same current ring stays claimable until evidence-gated
+    cancel_unclaimed records not-sent for that ring.
     """
     target = D.native_target('claude', route['address'])
     states, _ = D.ring_settlement(events)
@@ -110,7 +135,7 @@ def outstanding_ring(events, route, ring):
         raise RelayRefused('ring-stale')
     if states[index]['state'] != 'outstanding':
         raise RelayRefused('ring-not-outstanding')
-    if any(j > index for j, _, _ in _rows(events, 'ring-attempt', target=target)):
+    if _superseded(events, states, index, route, target, data):
         raise RelayRefused('ring-superseded')
     lease = data.get('lease_seconds')
     if type(lease) is not int or lease < 1:
@@ -275,7 +300,8 @@ def cancel_unclaimed(root, route, ring, *, now=None):
     this decision or will read this cancellation fresh and publish nothing. Age is never
     evidence here. The live route must still be ``route``, and the ledger is re-read; for
     this exact lane/ring/target/generation, all of these must hold:
-      - the one ring-attempt, outstanding and newest for the target;
+      - the one ring-attempt, outstanding and not superseded for the target (allowing
+        only the intentional queue/steer pair on the same live route);
       - exactly one ring-outcome for that attempt, carrying the adapter's G1 fallback
         report: path claude-bridge, reason in PREWRITE_REASONS, fallback_count 1, staged
         ('submitted'), returned-zero, and no custody;
@@ -322,7 +348,7 @@ def cancel_unclaimed(root, route, ring, *, now=None):
         index, attempt, data = hits[0]
         if (data.get('provider') != 'claude' or data.get('generation') != generation
                 or states[index]['state'] != 'outstanding'
-                or any(j > index for j, _, _ in _rows(events, 'ring-attempt', target=target))):
+                or _superseded(events, states, index, current, target, data)):
             return None
         key = (attempt['at'], attempt['note'], data.get('class'), data.get('attempt'), data.get('episode'))
         outcomes = [h for h in _rows(events, 'ring-outcome', ring=ring, target=target)

@@ -15,6 +15,14 @@ def lanes(home):
 def keeper(home):
     return Path(os.environ.get('AO_MAIL_KEEPER') or lanes(home).parent / 'ORACLE-LOCK')
 
+def grants_file(home):
+    """The owner's GRANTS.md; the holder-approval relay is enabled only by its opt-in grant."""
+    return Path(os.environ.get('AO_GRANTS_FILE') or Path(home) / 'operators/GRANTS.md')
+
+def approval_journal(home):
+    """The owner's dated source journal; relayed words must already appear there."""
+    return Path(os.environ.get('AO_APPROVAL_JOURNAL') or Path(home) / 'JOURNAL.md')
+
 def _configured_command(env_name, label):
     value = os.environ.get(env_name, '')
     if not value:

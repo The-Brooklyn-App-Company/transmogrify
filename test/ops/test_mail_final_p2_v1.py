@@ -48,7 +48,7 @@ class Profiles(unittest.TestCase):
         env = {**self.env, 'HOME': str(self.root)}
         env.pop('AO_PROFILE', None); env.pop('XDG_CONFIG_HOME', None)
         send = subprocess.run([str(SRC/'ops/mail'), 'send', 'alpha', '--from', 'fixture', '--topic', 'default'],
-                              input=b'fixture work', capture_output=True, env=env, timeout=15)
+                              input=P.note('fixture work'), capture_output=True, env=env, timeout=15)
         self.assertEqual(send.returncode, 0, send.stderr)
         run = subprocess.run([str(SRC/'ops/mail'), 'dispatch', '--lane', 'alpha'], capture_output=True, env=env, timeout=15)
         self.assertEqual(run.returncode, 0, run.stderr)

@@ -65,7 +65,7 @@ shipped results, requested answers, agreed digests, explicit delivery
 promises or urgent safety events. Keep routine plans, progress, ACKs and
 readbacks in notes/task records. Own covered reversible work (CI reruns,
 one transient deploy retry); don't ask the human to run commands. Reuse
-existing mechanisms; justify new ones.
+existing mechanisms; justify new ones. Operator notes use the concise mail format.
 
 ## Claims and outcomes
 
@@ -90,10 +90,9 @@ replying; journal decisions, grants and deliveries as they happen. State
 freshly checked or recorded facts. Timestamp observations and entries from
 an already-read clock or script, never guessed; use the owner's timezone.
 
-**K-35 Daily oversight.** Daily, the Oracle checks each operator's product
-progress (not its machinery), redirects one stuck in plumbing or review
-loops that day, and checks the human's every request and piece of feedback
-against the backlog and journal.
+**K-35 Daily oversight.** Daily Oracle checks every operator's product work
+(not machinery), redirects that day's plumbing/review stalls, and reconciles every
+human request/feedback with backlog/journal.
 
 ## Structure
 

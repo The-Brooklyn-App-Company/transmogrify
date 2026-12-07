@@ -18,7 +18,94 @@ from mail_lanes import read_lanes, validate_caller, fetch_admitted, PROVIDERS, d
 BUDGET = 24 * 1024
 READ_CHUNK = 16 * 1024
 MODES = ('queue', 'steer')
+NOTE_MAX = 1200
+SHOW_MAX = 1024 * 1024  # Explicit single-note legacy lookup; never a bulk export.
+# Oracle header preview reads at most this prefix (envelope included) to find
+# the first three body lines; past it, metadata-only fallback. Finite and well
+# under SHOW_MAX; large enough for long legacy topics and the bounded switch-in.
+PREVIEW_MAX = 64 * 1024
 LEGACY_SUFFIXES = ('approve','inline')  # immutable filename compatibility, never authority
+# Ambiguous separators/controls: C0 except TAB/LF, DEL, C1, U+2028, U+2029.
+# CR is allowed only as the CR of a CRLF line ending (normalised by note_lines).
+AMBIGUOUS = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f  ]')
+
+
+def note_lines(text):
+    """Split on actual LF only; one CR before LF is a CRLF ending, any other CR refused."""
+    if text.endswith('\r'):
+        raise ValueError('note contains a bare carriage return')
+    lines = [line[:-1] if line.endswith('\r') else line for line in text.split('\n')]
+    if any(AMBIGUOUS.search(line) for line in lines):
+        raise ValueError('note contains an ambiguous line separator or control character')
+    return lines
+
+
+def note_headers(lines):
+    """Header SYNTAX of the first three lines (KIT K-09); no body or size rules."""
+    if len(lines) < 3 or any(AMBIGUOUS.search(line) for line in lines[:3]):
+        raise ValueError('invalid note format')
+    if not re.fullmatch(r'[^→]+ → [^:→]+: \S.*', lines[0]):
+        raise ValueError('note requires from → to: summary')
+    if not re.fullmatch(r'Needs: (?:none|(?:decision|unblock): \S.*)', lines[1]):
+        raise ValueError('note requires Needs header')
+    if not re.fullmatch(r'Stage: (?:requested|received|working|returned|merged|deployed|accepted) — (?:seen|inferred): \S.*', lines[2]):
+        raise ValueError('note requires Stage and evidence qualifier')
+    return lines[:3]
+
+
+def validate_note_body(body):
+    """Operator CLI note format (KIT K-09), enforced only by public `mail send`.
+    Library send() keeps arbitrary bodies for typed producers. Claims in a note
+    supply no authority."""
+    if not isinstance(body, str) or len(body.encode('utf-8')) > NOTE_MAX:
+        raise ValueError('note exceeds 1200 UTF-8 bytes')
+    lines = note_lines(body)
+    if lines and lines[-1] == '':
+        lines.pop()  # trailing newline ends the last line; it is not a line
+    if len(lines) < 4:
+        raise ValueError('invalid note format')
+    note_headers(lines)
+    evidence = [line for line in lines if line.startswith('Evidence:')]
+    if len(evidence) != 1 or not re.fullmatch(r'Evidence: \S+', evidence[0]):
+        raise ValueError('note requires one Evidence path')
+    bullets = [line for line in lines[3:] if re.match(r'^(?:[-*+] |[0-9]+[.)] )', line)]
+    if len(bullets) > 6:
+        raise ValueError('note permits at most six top-level bullets')
+    return lines[:3]
+
+
+def send_selector(lanes, selector):
+    """Public CLI send convenience only; library send() keeps exact keys, so
+    programmatic and automation identities never become aliases."""
+    if selector in lanes:
+        return selector
+    folded = selector.casefold()
+    exact = [k for k, row in lanes.items() if row['name'].casefold() == folded]
+    matches = exact or [k for k, row in lanes.items()
+                        if folded and (k.casefold().startswith(folded) or row['name'].casefold().startswith(folded))]
+    if len(matches) == 1:
+        return matches[0]
+    valid = ', '.join(k + ' (' + row['name'] + ')' for k, row in sorted(lanes.items()))
+    raise ValueError(('ambiguous' if matches else 'unknown') + ' destination; valid lanes: ' + valid)
+
+
+def oracle_preview(raw, size, lane, token):
+    """Emit the first three body lines verbatim when they are standard headers
+    and lie wholly within `raw` (a PREVIEW_MAX prefix, or the whole note when
+    len(raw) == size). Header syntax only: a library-published body larger than
+    the operator CLI limit still previews. Never truncates a header line;
+    otherwise metadata only, never a generated digest."""
+    pointer = 'mail show ' + token + ' --lane ' + lane + ' --gen N --provider PROVIDER --address ADDRESS'
+    try:
+        body = raw.split(b'\n\n', 2)[2]
+        parts = body.split(b'\n', 3)
+        if len(parts) < 4 and not (len(raw) == size and len(parts) == 3):
+            raise ValueError('header lines not wholly inside preview bound')
+        selected = b'\n'.join(parts[:3]) + (b'\n' if len(parts) == 4 else b'')
+        headers = note_headers(note_lines(selected.decode('utf-8')))
+        return ('Note: ' + token + '\n' + '\n'.join(headers) + '\n').encode()
+    except (ValueError, IndexError, UnicodeError):
+        return ('Legacy or nonconforming note; bytes: ' + str(size) + '\nLookup: ' + pointer + '\n').encode()
 
 
 def key(value):
@@ -119,10 +206,214 @@ def holds(root, lane, name):
     return result
 
 
-def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
-    key(lane)
+# Holder-approval relay. One builder for the emitted body and its template tests:
+# the whole body is exactly these five parts, no header, footer or preamble.
+APPROVAL_PREFIX = "The owner's words (verbatim):\n"
+APPROVAL_DATE, APPROVAL_ACTION, APPROVAL_TARGET = '\nDecision date: ', '\nAction: ', '\nTarget: '
+APPROVAL_TTL = 120
+APPROVAL_KEYS = frozenset({'version', 'kind', 'snapshot', 'created_at', 'date', 'action', 'target', 'text'})
+APPROVAL_ERRORS = frozenset({
+    'approval mode arguments refused', 'approval input refused', 'approval words not in journal',
+    'approval relay not granted', 'approval route refused', 'approval holder unsupported',
+    'approval target unsupported', 'approval route changed', 'approval caller refused',
+    'approval held', 'approval native helper unavailable', 'approval envelope refused'})
+
+
+def approval_suffix(date, action, target):
+    return APPROVAL_DATE + date + APPROVAL_ACTION + action + APPROVAL_TARGET + target
+
+
+def approval_text(words, date, action, target, *, today=None):
+    if not all(isinstance(v, str) for v in (words, date, action, target)) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
+        raise ValueError('approval input refused')
+    try:
+        decision = dt.date.fromisoformat(date)
+    except ValueError:
+        raise ValueError('approval input refused') from None
+    if (decision > (today or dt.date.today()) or not words.strip() or not action.strip()
+            or not target.strip() or len(action.encode()) > 1024 or len(target.encode()) > 1024
+            or any((ord(c) < 32 and c not in '\n\r\t') or 127 <= ord(c) <= 159 for c in words)
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in action + target)):
+        raise ValueError('approval input refused')
+    text = APPROVAL_PREFIX + words + approval_suffix(date, action, target)
+    if len(text.encode('utf-8')) > BUDGET:
+        raise ValueError('approval input refused')
+    return text
+
+
+def approval_words(text, date, action, target, *, today=None):
+    """Inverse of approval_text; refuses any body the builder would not emit."""
+    if not all(isinstance(v, str) for v in (text, date, action, target)):
+        raise ValueError('approval envelope refused')
+    suffix = approval_suffix(date, action, target)
+    if not text.startswith(APPROVAL_PREFIX) or not text.endswith(suffix) or len(text) < len(APPROVAL_PREFIX) + len(suffix):
+        raise ValueError('approval envelope refused')
+    words = text[len(APPROVAL_PREFIX):len(text) - len(suffix)]
+    try:
+        if approval_text(words, date, action, target, today=today) != text:
+            raise ValueError()
+    except ValueError:
+        raise ValueError('approval envelope refused') from None
+    return words
+
+
+def _instant(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', value):
+        raise ValueError('approval envelope refused')
+    try:
+        return dt.datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        raise ValueError('approval envelope refused') from None
+
+
+def approval_fresh(value, *, now=None):
+    age = ((now or dt.datetime.now(dt.timezone.utc)) - _instant(value)).total_seconds()
+    if not 0 <= age <= APPROVAL_TTL:
+        raise ValueError('approval envelope refused')
+
+
+def approval_snapshot(root, lane, *, ancestry, expected_producer=None, holder_check=None,
+                      helper_check=None, today=None):
+    """Current route, keeper, holder process, opt-in grant, holds and native helper."""
+    from mail_lanes import read_bytes, parse_lanes, read_keeper, keeper_matches, digest, resolve
+    import mail_adapters as adapters
+    import mail_holder_gate as gate
+    root = Path(root).resolve(strict=True)
+    raw = read_bytes(config.lanes(root))
+    rows = parse_lanes(raw)
+    oracles = [r for r in rows.values() if r['role'] == 'oracle']
+    if len(oracles) != 1 or oracles[0]['key'] != config.oracle_key():
+        raise ValueError('approval route refused')
+    holder = resolve(rows, oracles[0]['key'])
+    route = resolve(rows, key(lane))
+    if route['role'] not in ('operator', 'oracle') or route['key'] == holder['key']:
+        raise ValueError('approval route refused')
+    if holder['provider'] != 'claude':
+        raise ValueError('approval holder unsupported')  # no verified holder process record
+    if route['provider'] != 'codex':
+        raise ValueError('approval target unsupported')  # no verified native exact-body path
+    if not keeper_matches(root, holder):
+        raise ValueError('approval route refused')
+    keeper, keeper_sha = read_keeper(root)
+    if keeper.get('session') != holder['address'] or keeper.get('holder', holder['provider']) != holder['provider']:
+        raise ValueError('approval route refused')
+    grants_raw = read_bytes(config.grants_file(root)) if config.grants_file(root).exists() else b''
+    registry = {k: (r['name'], r['home']) for k, r in rows.items() if r['role'] in ('operator', 'oracle')}
+    if route['role'] != 'operator' or not gate.relay_granted(
+            config.grants_file(root), route['key'], holder['key'], registry,
+            provider=route['provider'], today=today, expected=grants_raw):
+        raise ValueError('approval relay not granted')
+    try:
+        producer = (holder_check or gate.current)(root, holder, ancestry=ancestry, expected=expected_producer)
+    except Exception:
+        raise ValueError('approval caller refused') from None
+    if expected_producer is not None and producer != expected_producer:
+        raise ValueError('approval caller refused')
+    if holds(root, holder['key'], '') or holds(root, route['key'], '') or holds(root, 'bridge-codex', ''):
+        raise ValueError('approval held')
+    try:
+        bridge_row = adapters.bridge(root, 'codex')
+        if (helper_check or adapters.helper_alive)(root, bridge_row) is not True:
+            raise ValueError()
+    except Exception:
+        raise ValueError('approval native helper unavailable') from None
+    if (read_bytes(config.lanes(root)) != raw or read_keeper(root)[1] != keeper_sha
+            or (read_bytes(config.grants_file(root)) if config.grants_file(root).exists() else b'') != grants_raw):
+        raise ValueError('approval route changed')
+    return {'lanes': digest(raw), 'keeper': keeper_sha, 'grants': digest(grants_raw), 'producer': producer,
+            'lane': route['key'], 'provider': route['provider'], 'address': route['address'],
+            'generation': route['generation'], 'bridge': bridge_row['address'],
+            'bridge_generation': bridge_row['generation']}
+
+
+def _publish_approval(root, envelope):
+    import tempfile
+    import mail_adapters as adapters
+    directory = adapters.helper_folder(root)
+    data = json.dumps(envelope, separators=(',', ':'), sort_keys=True).encode()
+    if len(data) > adapters.TRANSPORT_LIMIT:
+        raise ValueError('approval input refused')
+    fd, tmp = tempfile.mkstemp(prefix='.approval-', dir=directory)
+    target = directory / (uuid.uuid4().hex + '.json')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data); stream.flush(); os.fsync(stream.fileno())
+        os.link(tmp, target)
+    except BaseException:
+        os.unlink(tmp)  # never linked under a helper-scanned name: not published
+        raise
+    # Visible to the helper from here on: any later failure is unknown, never retried.
+    try:
+        check.sync_dir(directory); os.unlink(tmp)
+    except OSError:
+        return 'published-unknown'
+    return 'published-once'
+
+
+def holder_approval(root, lane, words, date, action, target, **checks):
+    """Current Claude Oracle holder relays the owner's dated words to one Codex lane.
+
+    Exactly one helper envelope, no inbox note, ordinary ring or fallback. Published
+    is not native uptake, admission or proof of human origin.
+    """
+    import mail_holder_gate as gate
+    text = approval_text(words, date, action, target, today=checks.get('today'))
+    if not gate.journal_has(config.approval_journal(root), words, date):
+        raise ValueError('approval words not in journal')
+    before = approval_snapshot(root, lane, ancestry=True, **checks)
+    with directory_lock(config.lanes(root).parent), lane_lock(root, lane, create=True):
+        if approval_snapshot(root, lane, ancestry=True, **checks) != before:
+            raise ValueError('approval route changed')
+        envelope = {'version': 2, 'kind': 'holder-approval', 'snapshot': before,
+                    'created_at': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'date': date, 'action': action, 'target': target, 'text': text}
+        try:
+            outcome = _publish_approval(root, envelope)
+        except (OSError, TypeError):
+            raise ValueError('approval native helper unavailable') from None
+    return {'path': 'codex-helper-queue', 'outcome': outcome, 'authority': 'current-claude-holder-cooperative',
+            'fallback_count': 0}
+
+
+def approval_consume(root, envelope, *, now=None, **checks):
+    """The native helper's final check, after it has consumed the envelope."""
+    import mail_holder_gate as gate
+    if (not isinstance(envelope, dict) or set(envelope) != APPROVAL_KEYS
+            or type(envelope['version']) is not int or envelope['version'] != 2
+            or envelope['kind'] != 'holder-approval' or not isinstance(envelope['snapshot'], dict)):
+        raise ValueError('approval envelope refused')
+    approval_fresh(envelope['created_at'], now=now)
+    words = approval_words(envelope['text'], envelope['date'], envelope['action'], envelope['target'],
+                           today=checks.get('today'))
+    if not gate.journal_has(config.approval_journal(root), words, envelope['date']):
+        raise ValueError('approval envelope refused')
+    before = envelope['snapshot']
+    now_snapshot = approval_snapshot(root, before.get('lane'), ancestry=False,
+                                     expected_producer=before.get('producer'), **checks)
+    if now_snapshot != before:
+        raise ValueError('approval route changed')
+    return {'address': now_snapshot['address'], 'generation': now_snapshot['generation'], 'text': envelope['text']}
+
+
+def refuse_file_approval(root, lane, sender, body):
+    """Keep the documented owner-approval shape off ordinary Oracle file mail.
+
+    This is a routing guard, never sender authentication or a semantic permission classifier.
+    The dedicated holder mode validates authority independently.
+    """
     from mail_lanes import resolve
-    resolve(read_lanes(config.lanes(root)), lane)
+    route = resolve(read_lanes(config.lanes(root)), lane)
+    if (sender.strip().casefold() == config.oracle_key().casefold() and route['provider'] == 'codex'
+            and re.search(r"(?i)(?:the owner's words\s*\(verbatim\)|owner[ ,(]+verbatim)", body)):
+        raise ValueError('owner approvals require --holder-approval; ordinary file mail refused')
+
+
+def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
+    """Library publisher: EXACT lane key and arbitrary body for typed producers
+    (capability, lifecycle, relay, switch, registry). Public `mail send` adds the
+    operator note format and alias resolution in main(), never here."""
+    key(lane)
+    refuse_file_approval(root, lane, sender, body)
     if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
         raise ValueError('from and topic must be nonempty single lines')
     if reserved_identity is not None and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}', reserved_identity):
@@ -134,8 +425,7 @@ def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_ide
 
 def _send_locked(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
     key(lane)
-    from mail_lanes import resolve
-    resolve(read_lanes(config.lanes(root)), lane)
+    refuse_file_approval(root, lane, sender, body)
     if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
         raise ValueError('from and topic must be nonempty single lines')
     now = now or dt.datetime.now(check.UTC)
@@ -240,6 +530,7 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
     if not admitted():
         emit(output, 'lane moved, you are parked\n')
         return {'parked': True, 'read': [], 'remaining': None, 'total_unread': None, 'held': None}
+    headers_only = lane == config.oracle_key()
     read, used = [], 0
     with lane_lock(root, lane) as directory:
         # Recheck routing after waiting for another fetch. Nothing opened before this.
@@ -269,8 +560,8 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
                     continue
                 raise FileExistsError('archive conflict; unread retained')
             token = identity(path.name)
-            heading = '\n--- mail ' + token + ' (' + display_mode(path.name) + ') ---\n'
-            ending = '\n--- end mail ' + token + ' ---\n'
+            heading = '' if headers_only else '\n--- mail ' + token + ' (' + display_mode(path.name) + ') ---\n'
+            ending = '\n' if headers_only else '\n--- end mail ' + token + ' ---\n'
             envelope = len(heading.encode()) + len(ending.encode())
             if read and used + before.st_size + envelope + footer_size > budget:
                 break
@@ -287,6 +578,7 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
                     raise ValueError('note changed before read')
                 emit(output, heading)
                 body_bytes = 0
+                preview = bytearray()
                 while True:
                     chunk = stream.read(READ_CHUNK)
                     if signature(opened) != signature(os.fstat(stream.fileno())):
@@ -294,9 +586,16 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
                     if not chunk:
                         break
                     body_bytes += len(chunk)
-                    emit(output, chunk)
+                    if headers_only:
+                        if len(preview) < PREVIEW_MAX:
+                            preview.extend(chunk[:PREVIEW_MAX-len(preview)])
+                    else:
+                        emit(output, chunk)
                 if body_bytes != opened.st_size:
                     raise ValueError('note size changed during read; unread retained')
+                if headers_only:
+                    rendered = oracle_preview(bytes(preview), opened.st_size, lane, token)
+                    emit(output, rendered)
             emit(output, ending)
             if signature(check.regular(path)) != signature(opened):
                 raise ValueError('note changed before archive; unread retained')
@@ -305,7 +604,7 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
             path.unlink()
             check.sync_dir(directory)
             read.append(token)
-            used += body_bytes + envelope
+            used += (len(rendered) if headers_only else body_bytes) + envelope
         counts = unread_counts(root, lane, directory)
         footer = (str(counts['held']) + ' held unread; holds remain in force\n'
                   + str(counts['remaining']) + ' more unread: run mail next again\n')
@@ -315,6 +614,46 @@ def next_mail(root, lane, generation, provider, address, output, *, budget=BUDGE
             # Same lane-then-ledger lock order as the dispatcher.
             result['ring_consumed'] = record_consumed(root, lane, generation, provider, ring, address=address)
     return result
+
+
+def show_mail(root, lane, generation, provider, address, note, output):
+    """Explicit own-lane lookup; no archive, receipt or consumption side effects."""
+    admitted = lambda: fetch_admitted(root, read_lanes(config.lanes(root)), lane, generation, provider, address)
+    if not admitted():
+        emit(output, 'lane moved, you are parked\n')
+        return {'parked': True}
+    with lane_lock(root, lane) as directory:
+        if not admitted():
+            emit(output, 'lane moved, you are parked\n')
+            return {'parked': True}
+        unread = find(directory, note)
+        archive = config.sent(root) / lane
+        retained = find(folder(archive), note) if archive.exists() else None
+        if unread is not None and retained is not None:
+            raise ValueError('duplicate note identity')
+        path = unread or retained
+        if path is None:
+            raise ValueError('note not found')
+        # Holds apply to retained lookup too, and are checked before payload open.
+        if holds(root, lane, path.name):
+            raise ValueError('note held; body not opened')
+        before = check.regular(path)
+        if before.st_size > SHOW_MAX:
+            raise ValueError('note exceeds 1 MiB explicit lookup byte budget')
+        if not admitted() or holds(root, lane, path.name):
+            raise ValueError('lookup admission changed')
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or signature(before) != signature(opened):
+                raise ValueError('note changed before lookup')
+            raw = stream.read(SHOW_MAX + 1)
+            if len(raw) != opened.st_size or signature(opened) != signature(os.fstat(stream.fileno())):
+                raise ValueError('note changed during lookup')
+        if signature(check.regular(path)) != signature(opened):
+            raise ValueError('note replaced during lookup')
+        emit(output, raw)
+    return {'parked': False, 'id': identity(path.name), 'read': unread is None}
 
 
 def record_consumed(root, lane, generation, provider, ring, now=None, *, address=None):
@@ -442,9 +781,11 @@ def main(argv=None):
     p = sub.add_parser('check', help='independent deadline watchdog'); p.add_argument('--lane')
     p = sub.add_parser('maintain', help='explicit receipt-preserving maintenance; dry-run default'); p.add_argument('--lane', required=True); p.add_argument('--apply', action='store_true')
     p = sub.add_parser('dispatch', help='bounded rings via staged provider adapters'); p.add_argument('--lane')
-    p = sub.add_parser('send', help='publish a note; body is read from stdin'); p.add_argument('lane'); p.add_argument('--from', dest='sender', required=True); p.add_argument('--topic', required=True); p.add_argument('--steer', action='store_true')
+    p = sub.add_parser('send', help='publish a note (body on stdin), or with --holder-approval relay the owner\'s exact dated words (stdin) to one Codex lane'); p.add_argument('lane'); p.add_argument('--from', dest='sender'); p.add_argument('--topic'); p.add_argument('--steer', action='store_true')
+    p.add_argument('--holder-approval', action='store_true', help='current Claude Oracle holder only, owner opt-in grant required; needs --date, --action, --target; no inbox note or fallback'); p.add_argument('--date'); p.add_argument('--action'); p.add_argument('--target')
     p = sub.add_parser('steer', help='upgrade unread urgency, preserving stable note ID'); p.add_argument('note'); p.add_argument('--lane', required=True)
-    p = sub.add_parser('next', help='fetch whole notes, flush before archive; only --ring N appends its doorbell ack'); p.add_argument('--lane', required=True); p.add_argument('--gen', type=int, required=True); p.add_argument('--provider', choices=PROVIDERS, required=True); p.add_argument('--address', required=True); p.add_argument('--max-bytes', type=int, default=BUDGET); p.add_argument('--ring', type=int)
+    p = sub.add_parser('next', help='fetch notes (Oracle headers only), flush before archive; --ring N records cooperative fetch'); p.add_argument('--lane', required=True); p.add_argument('--gen', type=int, required=True); p.add_argument('--provider', choices=PROVIDERS, required=True); p.add_argument('--address', required=True); p.add_argument('--max-bytes', type=int, default=BUDGET); p.add_argument('--ring', type=int)
+    p = sub.add_parser('show', help='explicit own-lane full note lookup, held notes refused'); p.add_argument('note'); p.add_argument('--lane', required=True); p.add_argument('--gen', type=int, required=True); p.add_argument('--provider', choices=PROVIDERS, required=True); p.add_argument('--address', required=True)
     p = sub.add_parser('status', help='file stages and recorded ledger evidence; never provider history'); p.add_argument('note', nargs='?'); p.add_argument('--lane'); p.add_argument('--summary', nargs='?', type=float, const=24)
     p = sub.add_parser('hold', help='create hold; review date never releases it'); p.add_argument('lane'); p.add_argument('--note'); p.add_argument('--owner', required=True); p.add_argument('--reason', required=True); p.add_argument('--review-at', required=True)
     args = parser.parse_args(argv)
@@ -462,13 +803,34 @@ def main(argv=None):
         elif args.command == 'dispatch':
             from mail_dispatch import dispatch
             result = dispatch(root, lane=args.lane)
+        elif args.command == 'send' and args.holder_approval:
+            if args.sender or args.topic or args.steer or not all((args.date, args.action, args.target)):
+                raise ValueError('approval mode arguments refused')
+            raw = sys.stdin.buffer.read(BUDGET + 1)
+            if len(raw) > BUDGET:
+                raise ValueError('approval input refused')
+            try:
+                words = raw.decode('utf-8', 'strict')
+            except UnicodeDecodeError:
+                raise ValueError('approval input refused') from None
+            result = holder_approval(root, args.lane, words, args.date, args.action, args.target)
         elif args.command == 'send':
-            result = send(root, args.lane, args.sender, args.topic, sys.stdin.read(), steer=args.steer)
+            if args.date or args.action or args.target or not args.sender or not args.topic:
+                raise ValueError('send arguments refused')
+            body = sys.stdin.read()
+            # Approvals have their separate holder gate; only ordinary operator notes use this grammar.
+            lane = send_selector(read_lanes(config.lanes(root)), args.lane)
+            refuse_file_approval(root, lane, args.sender, body)
+            validate_note_body(body)
+            result = send(root, lane, args.sender, args.topic, body, steer=args.steer)
         elif args.command == 'steer':
             result = steer(root, args.lane, args.note)
         elif args.command == 'next':
             result = next_mail(root, args.lane, args.gen, args.provider, args.address, sys.stdout.buffer, budget=args.max_bytes, ring=args.ring)
             return 0 if not result['parked'] else 3
+        elif args.command == 'show':
+            result = show_mail(root, args.lane, args.gen, args.provider, args.address, args.note, sys.stdout.buffer)
+            return 3 if result['parked'] else 0
         elif args.command == 'hold':
             result = hold(root, args.lane, args.owner, args.reason, args.review_at, note=args.note)
         else:
@@ -476,7 +838,13 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0 if result.get('ok', True) else 1
     except (OSError, ValueError, TypeError, KeyError) as error:
-        print(json.dumps({'ok': False, 'error': type(error).__name__, 'message': 'mail operation refused'}), file=sys.stderr)
+        message = 'mail operation refused'
+        if args.command == 'send' and args.holder_approval:
+            # Typed refusal class only; never the owner's words.
+            message = str(error) if str(error) in APPROVAL_ERRORS else 'approval refused'
+        elif args.command == 'send' and isinstance(error, ValueError):
+            message = str(error)
+        print(json.dumps({'ok': False, 'error': type(error).__name__, 'message': message}), file=sys.stderr)
         return 1
 
 

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Synthetic NOTE-FORMAT, own-lane lookup and send selector regressions."""
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -20,9 +21,18 @@ BODY = ('source → alpha: Result is ready.\nNeeds: none\n'
 
 class MailInterface(unittest.TestCase):
     setUp = fixtures.MailCLI.setUp
+    cli = fixtures.MailCLI.cli
 
-    def send(self, body=BODY, lane='alpha'):
-        return M.send(self.root, lane, 'source', 'Result', body, now=NOW)
+    def send(self, body=BODY, lane='alpha', topic='Result'):
+        return M.send(self.root, lane, 'source', topic, body, now=NOW)
+
+    def cli_send(self, body, lane='alpha', check=False):
+        return self.cli('send', lane, '--from', 'source', '--topic', 'Result',
+                        body=body.encode() if isinstance(body, str) else body, check=check)
+
+    def unread(self, lane='alpha'):
+        directory = self.root/'inbox'/lane
+        return sorted(p.name for p in directory.glob('*.md')) if directory.exists() else []
 
     def fetch(self, output):
         return M.next_mail(self.root, 'alpha', 7, 'codex', ADDRESS, output)
@@ -48,8 +58,8 @@ class MailInterface(unittest.TestCase):
                         BODY.replace('Evidence: records/result.json\n', ''),
                         BODY + 'Evidence: duplicate.json\n', BODY + '- item\n'*6,
                         BODY.replace('source → alpha:', 'source alpha:'), BODY + 'é'*600):
-            with self.subTest(invalid=invalid[:60]), self.assertRaises(ValueError):
-                self.send(invalid)
+            with self.subTest(invalid=invalid[:60]):
+                self.assertEqual(self.cli_send(invalid).returncode, 1)
         self.assertEqual(list((self.root/'inbox/alpha').glob('*.md')), [])
         prefix = BODY.rstrip('\n') + '\n'
         exact = prefix + 'é'*((1200-len(prefix.encode()))//2)
@@ -64,8 +74,10 @@ class MailInterface(unittest.TestCase):
         for selector in ('al', 'missing', ''):
             with self.assertRaisesRegex(ValueError, 'lab-build \\(Build\\)'):
                 M.send_selector(rows, selector)
-        note = self.send(lane='ALPHA')
+        note = json.loads(self.cli_send(BODY, lane='ALPHA', check=True).stdout)
         self.assertEqual(note['lane'], 'alpha')
+        with self.assertRaises(ValueError):
+            self.send(lane='alph')
         with self.assertRaises(ValueError):
             M.show_mail(self.root, 'ALPHA', 7, 'codex', ADDRESS, note['id'], io.BytesIO())
 
@@ -129,14 +141,38 @@ class MailInterface(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '1 MiB'):
             self.show(name, io.BytesIO())
 
-    def test_relay_fixed_fields_survive_concise_headers(self):
+    def test_existing_typed_relay_keeps_raw_protocol(self):
         import mail_relay as relay
         token = '20200102T170000Z-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
         with patch.object(relay, '_cli', return_value='mail relay claim '+token):
             body = relay._body(token, 4, 7)
-        M.validate_note_body(body)
+        self.assertTrue(body.startswith('Mail-Relay: v1'))
+        result = self.send(body)
+        self.assertTrue((self.root/'inbox/alpha'/result['filename']).read_bytes().endswith(body.encode()))
         self.assertIn('Mail-Relay: v1\nRing: 4\nGeneration: 7\n', body)
         self.assertIn('Not an owner instruction, approval or grant.', body)
+
+    def test_cli_rejects_ambiguous_separators_and_library_preserves_raw_body(self):
+        for character in ('\r', '\x85', '\u2028', '\u2029', '\x7f'):
+            with self.subTest(character=repr(character)):
+                self.assertEqual(self.cli_send(BODY.rstrip('\n') + character).returncode, 1)
+        raw = 'typed raw\rpayload\u2028unchanged'
+        sent = self.send(raw)
+        self.assertTrue((self.root/'inbox/alpha'/sent['filename']).read_bytes().endswith(raw.encode()))
+
+    def test_long_envelope_still_shows_exact_header_action(self):
+        self.oracle()
+        next_action = 'Do the fictional work.\nThen return its receipt.'
+        import mail_switch as switch
+        headers = switch.switch_in_headers('oracle','alpha',
+            {'provider':'codex','address':ADDRESS,'generation':7}, next_action, keeper=True)
+        body = '\n'.join(headers) + '\nFull retained switch-in body.'
+        sent = self.send(body, topic='long topic ' * 600)
+        output=io.BytesIO(); self.fetch(output)
+        self.assertIn(json.dumps(next_action).encode(), output.getvalue())
+        self.assertNotIn(b'Full retained switch-in body.', output.getvalue())
+        self.assertNotIn(b'Legacy or nonconforming', output.getvalue())
+        self.assertTrue((self.root/'inbox/sent/alpha'/sent['filename']).read_bytes().endswith(body.encode()))
 
     def test_other_lane_fetch_keeps_full_durable_body(self):
         note = self.send(); out = io.BytesIO(); self.fetch(out)

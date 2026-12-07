@@ -121,9 +121,7 @@ def outstanding_ring(events, route, ring):
 def _body(token, ring, generation):
     # Fixed schema rebuilt only from bounded ledger metadata: no target address, lane
     # command, body text or approval.
-    return ('mail-relay → bridge-claude: Mechanical transport commission.\nNeeds: none\n'
-            'Stage: requested — seen: reserved relay identity\nEvidence: inbox/mail-ledger.tsv\n'
-            'Mail-Relay: v1\nRing: ' + str(ring) + '\nGeneration: ' + str(generation) + '\n\n'
+    return ('Mail-Relay: v1\nRing: ' + str(ring) + '\nGeneration: ' + str(generation) + '\n\n'
             'Mechanical transport commission. Not an owner instruction, approval or grant. Under your '
             'installed duty only, run exactly:\n' + _cli('claim', token) + '\n'
             'It prints one exact SendMessage target and message, or a refusal. On a refusal send nothing. '

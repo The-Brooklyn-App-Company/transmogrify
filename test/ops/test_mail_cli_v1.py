@@ -22,6 +22,8 @@ NOW = dt.datetime(2020, 1, 2, 17, 0, tzinfo=dt.timezone.utc)
 
 
 def note_body(payload):
+    """Public `mail send` is the operator note interface (KIT K-09); only CLI
+    call sites use this explicitly. Library M.send stays raw."""
     return ('test-owner → alpha: Synthetic fixture.\nNeeds: none\n'
             'Stage: returned — seen: synthetic fixture\nEvidence: records/fixture.json\n' + payload)
 
@@ -41,8 +43,6 @@ class MailCLI(unittest.TestCase):
         self.table.write_text('\t'.join(L.FIELDS)+'\n'+'\t'.join(('alpha', 'Alpha', '/synthetic/alpha', 'operator', 'codex', 'local_11111111-1111-4111-8111-111111111111', '22222222-2222-4222-8222-222222222222', 'agy-test', '7'))+'\n')
 
     def cli(self, *args, body=None, check=True, env=None):
-        if args and args[0] == 'send' and body is not None and not body.startswith('test-owner →'.encode()):
-            body = note_body(body.decode()).encode()
         proc = subprocess.run(['/bin/sh', str(SRC.parent/'mail'), *args], input=body,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         if check:
@@ -50,20 +50,14 @@ class MailCLI(unittest.TestCase):
         return proc
 
     def send(self, body='synthetic payload', steer=False):
-        if len(note_body(body).encode()) <= M.NOTE_MAX:
-            return M.send(self.root, 'alpha', 'test-owner', 'topic', note_body(body), steer=steer, now=NOW)
-        # Oversize legacy fixtures exercise fetch safety, not new-send admission.
-        token = NOW.strftime('%Y%m%dT%H%M%SZ') + '-' + M.uuid.uuid4().hex
-        name = token + ('--steer.md' if steer else '--queue.md')
-        M.check.publish_note(self.root, 'alpha', body, note_id=name)
-        return {'id':token, 'filename':name, 'lane':'alpha', 'sent_at':M.check.iso(NOW)}
+        return M.send(self.root, 'alpha', 'test-owner', 'topic', body, steer=steer, now=NOW)
 
     def fetch(self, output=None, **kw):
         return M.next_mail(self.root, 'alpha', kw.pop('generation', 7), kw.pop('provider', 'codex'),
                            kw.pop('address', '22222222-2222-4222-8222-222222222222'), output or io.BytesIO(), **kw)
 
     def test_entrypoint_next_ring_appends_only_the_exact_doorbell_ack(self):
-        self.cli('send','alpha','--from','sender','--topic','topic',body=b'one')
+        self.cli('send','alpha','--from','sender','--topic','topic',body=note_body('one').encode())
         address='22222222-2222-4222-8222-222222222222'
         out=self.cli('next','--lane','alpha','--gen','7','--provider','codex','--address',address,'--ring','4').stdout
         self.assertIn(b'one',out)
@@ -77,7 +71,7 @@ class MailCLI(unittest.TestCase):
         self.assertEqual(len((self.root/'inbox/mail-ledger.tsv').read_text().splitlines()),1)
 
     def test_command_surface_send_fetch_and_status_no_state_writes(self):
-        first = json.loads(self.cli('send','alpha','--from','sender','--topic','topic',body=b'one').stdout)
+        first = json.loads(self.cli('send','alpha','--from','sender','--topic','topic',body=note_body('one').encode()).stdout)
         before = sorted(p.relative_to(self.root).as_posix() for p in self.root.rglob('*') if p.is_file())
         out = self.cli('next','--lane','alpha','--gen','7','--provider','codex','--address','22222222-2222-4222-8222-222222222222').stdout
         self.assertIn(b'one', out); self.assertIn(b'0 more unread: run mail next again', out)
@@ -92,22 +86,28 @@ class MailCLI(unittest.TestCase):
 
     def test_facade_send_preserves_crlf_and_bare_cr_body_bytes(self):
         # External contract through the real public facade, not the direct function.
-        body=note_body('first\r\nsecond\rthird\n').encode()
+        # The operator CLI keeps CRLF bytes; a bare CR is an ambiguous separator
+        # there, refused before writing, while library send keeps it byte-exact.
+        body=note_body('first\r\nsecond\r\nthird\n').encode()
         note=json.loads(self.cli('send','alpha','--from','sender','--topic','topic',body=body).stdout)
         written=(self.root/'inbox/alpha'/note['filename']).read_bytes()
         self.assertTrue(written.endswith(b'\nNote-ID: '+note['id'].encode()+b'\n\n'+body),written)
         out=self.cli('next','--lane','alpha','--gen','7','--provider','codex','--address','22222222-2222-4222-8222-222222222222').stdout
         self.assertIn(b'\n\n'+body,out)
         self.assertEqual((self.root/'inbox/sent/alpha'/note['filename']).read_bytes(),written)
+        bare=self.cli('send','alpha','--from','sender','--topic','topic',body=note_body('second\rthird\n').encode(),check=False)
+        self.assertEqual(bare.returncode,1);self.assertEqual(list((self.root/'inbox/alpha').glob('*.md')),[])
+        raw=self.send('first\r\nsecond\rthird\n')
+        self.assertTrue((self.root/'inbox/alpha'/raw['filename']).read_bytes().endswith(b'\n\nfirst\r\nsecond\rthird\n'))
 
     def test_facade_removes_its_private_scratch_dir_on_exec_paths(self):
         # Private TMPDIR: only this facade's own ao.* scratch is inspected.
         scratch=self.root/'private-tmp';scratch.mkdir(mode=0o700)
         env={**os.environ,'TMPDIR':str(scratch)}
         def leftover():return sorted(p.name for p in scratch.iterdir() if p.name.startswith('ao.'))
-        self.cli('send','alpha','--from','sender','--topic','topic',body=b'one',env=env)
+        self.cli('send','alpha','--from','sender','--topic','topic',body=note_body('one').encode(),env=env)
         self.assertEqual(leftover(),[])
-        refused=self.cli('send','no-such-lane','--from','sender','--topic','topic',body=b'one',check=False,env=env)
+        refused=self.cli('send','no-such-lane','--from','sender','--topic','topic',body=note_body('one').encode(),check=False,env=env)
         self.assertNotEqual(refused.returncode,0);self.assertEqual(leftover(),[])
         unknown=self.cli('no-such-verb',check=False,env=env)
         self.assertNotEqual(unknown.returncode,0);self.assertEqual(leftover(),[])

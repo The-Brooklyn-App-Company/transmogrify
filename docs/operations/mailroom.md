@@ -424,7 +424,7 @@ lane key, a unique case-insensitive display name, or a unique key/name prefix.
 Ambiguity reports valid keys and display names. Selection is a sending
 convenience; fetch and lookup still require the exact lane and current tuple.
 
-Every new canonical send has at most 1200 UTF-8 body bytes and starts with:
+The operator CLI applies [K-09](../../kit/KIT.md#authority-and-consent). Each operator note starts with:
 
 ```text
 source → destination: One sentence describing the result or request.
@@ -453,3 +453,10 @@ the same current caller/keeper admission, refuses held bodies before opening,
 rejects duplicate identities and unsafe files, and does not archive or append
 consumption evidence. Explicit single-note lookup has a 1 MiB output bound; oversized
 legacy notes require an owner-scoped archival inspection outside this command.
+
+The operator CLI validates format and offers aliases. Internal typed capability,
+lifecycle and relay publishers use the same library publisher with exact lane
+keys and their existing bodies; deterministic shell hooks call that library too.
+Their fields are mechanical data, never approval. Switch-in producers place the
+complete next action in the three visible headers; full original data follows in
+the retained body. A source tuple or archive receipt never supplies authority.

@@ -383,7 +383,7 @@ ao_inbox_put() {
     _ao_topic=${2:-note}
     ao_note_meta_ok "$_ao_topic" || _ao_topic=$(ao_slug "$_ao_topic")
     [ -n "$_ao_topic" ] || _ao_topic=note
-    sh "$AO_SCRIPTS/mail" send --from=automation --topic="$_ao_topic" -- "$1"
+    ao_mail_publish "$1" automation "$_ao_topic"
     return $?
   fi
   _ao_slug=$(ao_slug "$2")
@@ -394,6 +394,34 @@ ao_inbox_put() {
     rm -f "$_ao_tmp"
     ao_die "$AO_E_FAIL" "cannot write a note in $_ao_dir"
   fi
+}
+
+# ao_mail_publish KEY SOURCE TOPIC  Mailroom v1 only: publish stdin through the
+# existing library publisher mail_cli.send (exact KEY, no alias resolution, body
+# bytes unchanged, never an overwrite), as the deterministic producers did
+# before the public `mail send` became the operator note interface (KIT K-09).
+# Compatibility for ao_inbox_put and ao_inbox_put_canonical only: no new store,
+# flag or subcommand, and SOURCE stays an attribution claim, never approval.
+# Same isolated interpreter and profile paths as ops/mail. Prints send's JSON;
+# returns its status (1 on refusal).
+ao_mail_publish() {
+  ao_python
+  [ -n "$AO_PYTHON" ] || ao_die "$AO_E_FAIL" "system python3 unavailable"
+  AO_MAIL_INBOX=$AO_INBOX AO_MAIL_SENT=$AO_SENT \
+    AO_MAIL_LANES=${AO_LANES:-$(ao_cfg_path lanes_file operators/LANES.tsv)} \
+    AO_MAIL_TIMEZONE=$(ao_cfg owner_tz UTC) \
+    AO_MAIL_LEGACY_STATE=$AO_STATE AO_MAIL_LEGACY_HOOKS=$AO_HOOKS \
+    "$AO_PYTHON" -I -B -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import mail_cli, mail_config
+try:
+    result = mail_cli.send(mail_config.root().absolute(), sys.argv[2], sys.argv[3], sys.argv[4], sys.stdin.read())
+except (OSError, ValueError, TypeError, KeyError) as error:
+    print(json.dumps({"ok": False, "error": type(error).__name__, "message": "mail publish refused"}), file=sys.stderr)
+    raise SystemExit(1)
+print(json.dumps(result, sort_keys=True))
+' "$AO_SCRIPTS/lib" "$1" "$2" "$3"
 }
 
 # ao_note_meta_ok VALUE  True for one line of note metadata: not blank (in
@@ -427,7 +455,7 @@ ao_inbox_put_canonical() {
   if [ "${AO_MAILROOM_VERSION:-0}" = 1 ]; then
     ao_note_meta_ok "${2-}" || ao_die "$AO_E_USAGE" "TOPIC must be one non-blank line without control characters; nothing written"
     ao_note_meta_ok "${3-}" || ao_die "$AO_E_USAGE" "SOURCE must be one non-blank line without control characters; nothing written"
-    sh "$AO_SCRIPTS/mail" send --from="$3" --topic="$2" -- "$1"
+    ao_mail_publish "$1" "$3" "$2"
     return $?
   fi
   _ao_id=$(ao_hex 16)

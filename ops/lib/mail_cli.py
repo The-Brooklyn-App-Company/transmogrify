@@ -814,15 +814,14 @@ def main(argv=None):
                 raise ValueError('approval input refused') from None
             result = holder_approval(root, args.lane, words, args.date, args.action, args.target)
         elif args.command == 'send':
+            if args.date or args.action or args.target or not args.sender or not args.topic:
+                raise ValueError('send arguments refused')
             body = sys.stdin.read()
-            if args.holder_approval:
-                result = holder_approval(root, args.lane, body, args.date, args.action, args.target)
-            else:
-                # Approvals have their separate holder gate; only ordinary operator notes use this grammar.
-                lane = send_selector(read_lanes(config.lanes(root)), args.lane)
-                refuse_file_approval(root, lane, args.sender, body)
-                validate_note_body(body)
-                result = send(root, lane, args.sender, args.topic, body, steer=args.steer)
+            # Approvals have their separate holder gate; only ordinary operator notes use this grammar.
+            lane = send_selector(read_lanes(config.lanes(root)), args.lane)
+            refuse_file_approval(root, lane, args.sender, body)
+            validate_note_body(body)
+            result = send(root, lane, args.sender, args.topic, body, steer=args.steer)
         elif args.command == 'steer':
             result = steer(root, args.lane, args.note)
         elif args.command == 'next':

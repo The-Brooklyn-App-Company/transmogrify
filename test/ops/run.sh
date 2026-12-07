@@ -29,7 +29,8 @@ done
 ao_python
 if [ -n "$AO_PYTHON" ]; then
   # Isolate each canonical-mail test file: module fakes must not leak between suites.
-  for mail_test in "$here"/test_mail_*_v1.py "$here"/test_mail_interface.py; do
+  for mail_test in "$here"/test_mail_*_v1.py "$here"/test_mail_interface.py \
+    "$here"/test_grants_projection.py "$here"/test_grant_lifecycle.py; do
     ( unset AO_HOME AO_PROFILE AO_ORACLE_KEY AO_MAIL_CLAUDE_SOCKET AO_MAIL_CODEX_CLI AO_MAIL_CODEX_SERVER AO_MAIL_FIXTURE_MODE AO_MAIL_GRANT_READER AO_MAIL_INBOX AO_MAIL_KEEPER AO_MAIL_LANES AO_MAIL_LEGACY_BRIDGE AO_MAIL_LEGACY_HOOKS AO_MAIL_LEGACY_REGISTRY AO_MAIL_LEGACY_STATE AO_MAIL_NODE AO_MAIL_PRIMARY_DOCS AO_MAIL_PRIMARY_GATE AO_MAIL_PUSH AO_MAIL_SENT AO_MAIL_TASK_CLI AO_MAIL_TEST_ADAPTERS AO_MAIL_TIMEZONE AO_MAIL_VERSION
       "$AO_PYTHON" -I -B "$mail_test" ) || status=1
   done

@@ -194,6 +194,12 @@ class Ingester:
                 self.ingest_file(src, path, st)
             except Exception as e:  # one bad file must not stop the run
                 self.db.rollback()
+                # As in rebuild: IDs inserted by the failed transaction rolled back, so a
+                # later file must not reuse them from the caches.
+                self._sess.clear()
+                self._cwd.clear()
+                self._obj.clear()
+                self.touched.clear()  # durable post_dirty also covers earlier successes
                 self.stats["errors"] += 1
                 self.log("error %s: %s: %s" % (path, type(e).__name__, e))
         fault("before_post")

@@ -158,6 +158,51 @@ convention:
   notes remain pointers-only by default ([mailroom](mailroom.md#one-rule));
   `relay.sh` does not automatically inject approval text.
 
+**Holder-approval relay (owner opt-in).** `mail send LANE --holder-approval
+--date DATE --action ACTION --target TARGET` reads the owner's exact words
+on stdin and publishes one envelope whose whole body is exactly:
+
+~~~text
+The owner's words (verbatim):
+WORDS
+Decision date: DATE
+Action: ACTION
+Target: TARGET
+~~~
+
+No header, footer, filename or preamble is added; `approval_text` in
+`ops/lib/mail_cli.py` is the one builder for the sent body and its tests.
+It is refused, before any write, unless all of these hold:
+
+- the whole grants file is valid under the one grants grammar (what
+  `grants.sh validate` checks) and carries exactly one live `approval-relay`
+  grant with `codex: yes` whose actors cover the lane, an operator route
+  (never a bridge or standby); the template ships it inactive, below the
+  grants markers, and rendering and bootstrap never add it;
+- the words appear verbatim in the owner's journal (profile path, default
+  `JOURNAL.md`) under a heading carrying DATE, and DATE is not in the future;
+  retrieved words alone are not approval;
+- the caller is the current Claude Oracle holder: the only Oracle route, the
+  keeper session, the existing session record and a stable process ancestry
+  from the caller to that process (cooperative, not authentication);
+- the lane, the Oracle and `bridge-codex` carry no hold, and the Codex
+  Mailroom helper is live for the current bridge generation.
+
+The helper consumes the envelope before any check, rereads route, keeper,
+grant, journal, holder process, holds and helper within 120 seconds of
+publication, and then runs only `codex queue --thread ADDRESS --message BODY`
+with the configured CLI (`AO_MAIL_CODEX_CLI`), no other flags. Ordinary rings
+and standby are unchanged. A nonzero exit or timeout is reported as unknown
+and never replayed. `published-once` and `codex-queue accepted` mean the file
+or queue took it, not that the thread read it or that the receiving client
+admitted the action; the item arrives as a queued message on that thread, so
+describe it by the label the client shows, never as the owner typing.
+
+Unsupported, with a typed refusal and no substitute route: a Codex or
+Antigravity Oracle holder (`approval holder unsupported`), and Claude or
+Antigravity target lanes (`approval target unsupported`), because no
+verified native exact-body path exists for them in this kit.
+
 ## Where it runs
 
 - **Switch refusal:** `switch.sh switch` and `switch.sh verify` call

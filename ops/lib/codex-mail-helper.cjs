@@ -1,5 +1,5 @@
 'use strict';
-// Steer transport only: watch, consume, native send. Never inspect mail/history.
+// Steer transport only: watch, consume, native send (holder approvals: `codex queue`). Never inspect mail/history.
 const fs = require('node:fs');
 const path = require('node:path');
 const {spawnSync} = require('node:child_process');
@@ -60,6 +60,44 @@ function target(root,address,ring) {
   if(value.address!==address||!Number.isSafeInteger(value.generation)||value.ring!==ring||typeof value.text!=='string')throw Error('target-refused');
   return value;
 }
+// Holder approvals: the configured bundled CLI that mail_adapters.CODEX uses for its
+// existing `codex queue` calls (AO_MAIL_CODEX_CLI). Holder envelopes only.
+const CODEX = process.env.AO_MAIL_CODEX_CLI || 'codex';
+const APPROVAL_KEYS = 'action,created_at,date,kind,snapshot,target,text,version';
+function approvalGate(root,envelope) {
+  // Only the source validator may qualify this envelope. stdout and stderr are
+  // discarded: the owner's words never enter helper logs.
+  const source=`import json,sys
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from mail_cli import approval_consume
+try:
+    approval_consume(Path(sys.argv[2]),json.loads(sys.stdin.buffer.read(32769)))
+except Exception:
+    sys.exit(2)`;
+  const result=spawnSync('/usr/bin/python3',['-I','-B','-c',source,__dirname,root],
+    {input:JSON.stringify(envelope),stdio:['pipe','ignore','ignore'],timeout:10000,maxBuffer:1024});
+  if(result.status!==0)throw Error('approval-refused');
+}
+// One queued item on the target thread: `codex queue --thread ID --message TEXT`, no
+// other flags (no --resume, exec, model, profile, config or auth). Exit 0 means the
+// queue accepted it, not that the thread consumed it or any reviewer admitted it.
+// The envelope was consumed before this runs; a timeout or nonzero exit stays unknown.
+function queueApproval(address,text) {
+  if(!UUID.test(address)||typeof text!=='string'||!text||text.includes('\0')||Buffer.byteLength(text)>TEXT_LIMIT)throw Error('approval-refused');
+  const result=spawnSync(CODEX,['queue','--thread',address,'--message',text],{stdio:'ignore',timeout:7000,killSignal:'SIGKILL'});
+  if(result.error&&result.error.code==='ENOENT'){const e=Error('queue-unavailable');e.kind='queue-unavailable';throw e;}
+  if(result.error||result.status!==0){const e=Error('queue-unknown');e.kind='queue-unknown';throw e;}
+}
+function approvalRequest(file,stat,v,owner) {
+  consume(file,stat); // one-use before any semantic check; never replayed
+  const s=v.snapshot;
+  if(Object.keys(v).sort().join(',')!==APPROVAL_KEYS||v.kind!=='holder-approval'||!s||typeof s!=='object'||Array.isArray(s)
+    ||s.bridge!==owner.address||s.bridge_generation!==owner.generation||s.provider!=='codex'||!UUID.test(s.address)
+    ||!Number.isSafeInteger(s.generation)||typeof v.text!=='string'||!v.text||v.text.includes('\0')
+    ||Buffer.byteLength(v.text)>TEXT_LIMIT)throw Error('approval-refused');
+  return {kind:'holder-approval',address:s.address,generation:s.generation,text:v.text,envelope:v};
+}
 function metadata(result) {
   const block=result&&result.content&&result.content.find(c=>c.type==='text');
   const data=JSON.parse(block.text),t=data.thread;
@@ -87,6 +125,7 @@ function request(file,owner,root) {
   try {
     initial=fs.lstatSync(file);
     const {value:v,stat}=safeJSON(file,FILE_LIMIT);
+    if(v&&typeof v==='object'&&!Array.isArray(v)&&v.version===2){initial=null;return approvalRequest(file,stat,v,owner);}
     if(v.version!==1||v.bridge!==owner.address||v.generation!==owner.generation||!UUID.test(v.address)||!validRing(v.ring)
       ||typeof v.text!=='string'||!v.text||v.text.includes('\0')||Buffer.byteLength(v.text)>TEXT_LIMIT)throw Error('request-refused');
     const expected=target(root,v.address,v.ring);
@@ -99,16 +138,22 @@ function request(file,owner,root) {
     throw Error('request-refused');
   }
 }
-async function sendRequest(root,owner,value,sender,readOwn) {
+async function sendRequest(root,owner,value,sender,readOwn,{verifyApproval=approvalGate,enqueue=queueApproval}={}) {
   const own=metadata(await readOwn(owner.address));
   if(own.id!==owner.address||own.hostId!=='local'||own.cwd!==owner.home)throw Error('bridge-identity');
   const now=route(root);
   if(now.address!==owner.address||now.generation!==owner.generation||now.home!==owner.home)throw Error('bridge-moved');
+  if(value.kind==='holder-approval') {
+    verifyApproval(root,value.envelope); // final reread immediately before the enqueue
+    await enqueue(value.address,value.text); // never the native inter-thread sender
+    return 'queue';
+  }
   const expected=target(root,value.address,value.ring);
   if(expected.generation!==value.generation||expected.ring!==value.ring||expected.text!==value.text)throw Error('target-moved');
   await sender(expected.address,expected.text);
+  return 'native';
 }
-async function run(root,{bridgeFactory=opts=>new AppBridge(opts),sendHook=null}={}) {
+async function run(root,{bridgeFactory=opts=>new AppBridge(opts),sendHook=null,queueHook=null}={}) {
   const owner=route(root);
   if(process.env.CODEX_THREAD_ID!==owner.address || !process.env.CODEX_APP_TOOLS_PIPE_PATH)throw Error('bridge-caller');
   const folderResult=spawnSync('/usr/bin/python3',['-I','-c','import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);from mail_adapters import helper_folder;print(helper_folder(Path(sys.argv[2]),create=True))',__dirname,root],
@@ -164,10 +209,13 @@ async function run(root,{bridgeFactory=opts=>new AppBridge(opts),sendHook=null}=
         try {value=request(path.join(folder,name),owner,root);}
         catch {refuse();continue;}
         try {
-          await sendRequest(root,owner,value,(address,text)=>sendHook?sendHook({address,text}):bridge.send(address,text),id=>bridge.readThread(id));
-          emit('native-attempt','returned-zero',++count);
+          const via=await sendRequest(root,owner,value,(address,text)=>sendHook?sendHook({address,text}):bridge.send(address,text),id=>bridge.readThread(id),
+            {enqueue:(address,text)=>queueHook?queueHook({address,text}):queueApproval(address,text)});
+          // Queue accepted is not thread consumption or reviewer admission.
+          if(via==='queue')emit('codex-queue','accepted',++count);else emit('native-attempt','returned-zero',++count);
         } catch(e) {
-          if(['bridge-identity','bridge-moved','metadata-identity','request-refused','target-moved','target-refused'].includes(e.message))refuse();
+          if(['bridge-identity','bridge-moved','metadata-identity','request-refused','approval-refused','target-moved','target-refused'].includes(e.message))refuse();
+          else if(e.kind==='queue-unavailable'||e.kind==='queue-unknown')emit('codex-queue',e.kind==='queue-unavailable'?'unavailable':'unknown',++count);
           else {emit('native-attempt',e.kind==='pipe'?'pipe':e.kind==='explicit'?'explicit':'unknown',++count);if(e.kind==='pipe')await stop();}
         }
       }
@@ -197,5 +245,5 @@ async function main(argv) {
   if(fs.realpathSync(process.execPath)!==fs.realpathSync(NODE))throw Error('runtime-refused');
   const root=fs.realpathSync(argv[1]);await run(root);
 }
-module.exports={safeJSON,metadata,target,request,sendRequest,run,main,refuse,TEXT_LIMIT,FILE_LIMIT,RING_LIMIT};
+module.exports={safeJSON,metadata,target,request,sendRequest,approvalGate,queueApproval,run,main,refuse,TEXT_LIMIT,FILE_LIMIT,RING_LIMIT,CODEX};
 if(require.main===module)main(process.argv.slice(2)).catch(()=>{emit('helper','refused');process.exitCode=2;});

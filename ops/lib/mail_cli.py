@@ -119,6 +119,195 @@ def holds(root, lane, name):
     return result
 
 
+# Holder-approval relay. One builder for the emitted body and its template tests:
+# the whole body is exactly these five parts, no header, footer or preamble.
+APPROVAL_PREFIX = "The owner's words (verbatim):\n"
+APPROVAL_DATE, APPROVAL_ACTION, APPROVAL_TARGET = '\nDecision date: ', '\nAction: ', '\nTarget: '
+APPROVAL_TTL = 120
+APPROVAL_KEYS = frozenset({'version', 'kind', 'snapshot', 'created_at', 'date', 'action', 'target', 'text'})
+APPROVAL_ERRORS = frozenset({
+    'approval mode arguments refused', 'approval input refused', 'approval words not in journal',
+    'approval relay not granted', 'approval route refused', 'approval holder unsupported',
+    'approval target unsupported', 'approval route changed', 'approval caller refused',
+    'approval held', 'approval native helper unavailable', 'approval envelope refused'})
+
+
+def approval_suffix(date, action, target):
+    return APPROVAL_DATE + date + APPROVAL_ACTION + action + APPROVAL_TARGET + target
+
+
+def approval_text(words, date, action, target, *, today=None):
+    if not all(isinstance(v, str) for v in (words, date, action, target)) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date):
+        raise ValueError('approval input refused')
+    try:
+        decision = dt.date.fromisoformat(date)
+    except ValueError:
+        raise ValueError('approval input refused') from None
+    if (decision > (today or dt.date.today()) or not words.strip() or not action.strip()
+            or not target.strip() or len(action.encode()) > 1024 or len(target.encode()) > 1024
+            or any((ord(c) < 32 and c not in '\n\r\t') or 127 <= ord(c) <= 159 for c in words)
+            or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in action + target)):
+        raise ValueError('approval input refused')
+    text = APPROVAL_PREFIX + words + approval_suffix(date, action, target)
+    if len(text.encode('utf-8')) > BUDGET:
+        raise ValueError('approval input refused')
+    return text
+
+
+def approval_words(text, date, action, target, *, today=None):
+    """Inverse of approval_text; refuses any body the builder would not emit."""
+    if not all(isinstance(v, str) for v in (text, date, action, target)):
+        raise ValueError('approval envelope refused')
+    suffix = approval_suffix(date, action, target)
+    if not text.startswith(APPROVAL_PREFIX) or not text.endswith(suffix) or len(text) < len(APPROVAL_PREFIX) + len(suffix):
+        raise ValueError('approval envelope refused')
+    words = text[len(APPROVAL_PREFIX):len(text) - len(suffix)]
+    try:
+        if approval_text(words, date, action, target, today=today) != text:
+            raise ValueError()
+    except ValueError:
+        raise ValueError('approval envelope refused') from None
+    return words
+
+
+def _instant(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', value):
+        raise ValueError('approval envelope refused')
+    try:
+        return dt.datetime.strptime(value, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=dt.timezone.utc)
+    except ValueError:
+        raise ValueError('approval envelope refused') from None
+
+
+def approval_fresh(value, *, now=None):
+    age = ((now or dt.datetime.now(dt.timezone.utc)) - _instant(value)).total_seconds()
+    if not 0 <= age <= APPROVAL_TTL:
+        raise ValueError('approval envelope refused')
+
+
+def approval_snapshot(root, lane, *, ancestry, expected_producer=None, holder_check=None,
+                      helper_check=None, today=None):
+    """Current route, keeper, holder process, opt-in grant, holds and native helper."""
+    from mail_lanes import read_bytes, parse_lanes, read_keeper, keeper_matches, digest, resolve
+    import mail_adapters as adapters
+    import mail_holder_gate as gate
+    root = Path(root).resolve(strict=True)
+    raw = read_bytes(config.lanes(root))
+    rows = parse_lanes(raw)
+    oracles = [r for r in rows.values() if r['role'] == 'oracle']
+    if len(oracles) != 1 or oracles[0]['key'] != config.oracle_key():
+        raise ValueError('approval route refused')
+    holder = resolve(rows, oracles[0]['key'])
+    route = resolve(rows, key(lane))
+    if route['role'] not in ('operator', 'oracle') or route['key'] == holder['key']:
+        raise ValueError('approval route refused')
+    if holder['provider'] != 'claude':
+        raise ValueError('approval holder unsupported')  # no verified holder process record
+    if route['provider'] != 'codex':
+        raise ValueError('approval target unsupported')  # no verified native exact-body path
+    if not keeper_matches(root, holder):
+        raise ValueError('approval route refused')
+    keeper, keeper_sha = read_keeper(root)
+    if keeper.get('session') != holder['address'] or keeper.get('holder', holder['provider']) != holder['provider']:
+        raise ValueError('approval route refused')
+    grants_raw = read_bytes(config.grants_file(root)) if config.grants_file(root).exists() else b''
+    registry = {k: (r['name'], r['home']) for k, r in rows.items() if r['role'] in ('operator', 'oracle')}
+    if route['role'] != 'operator' or not gate.relay_granted(
+            config.grants_file(root), route['key'], holder['key'], registry,
+            provider=route['provider'], today=today, expected=grants_raw):
+        raise ValueError('approval relay not granted')
+    try:
+        producer = (holder_check or gate.current)(root, holder, ancestry=ancestry, expected=expected_producer)
+    except Exception:
+        raise ValueError('approval caller refused') from None
+    if expected_producer is not None and producer != expected_producer:
+        raise ValueError('approval caller refused')
+    if holds(root, holder['key'], '') or holds(root, route['key'], '') or holds(root, 'bridge-codex', ''):
+        raise ValueError('approval held')
+    try:
+        bridge_row = adapters.bridge(root, 'codex')
+        if (helper_check or adapters.helper_alive)(root, bridge_row) is not True:
+            raise ValueError()
+    except Exception:
+        raise ValueError('approval native helper unavailable') from None
+    if (read_bytes(config.lanes(root)) != raw or read_keeper(root)[1] != keeper_sha
+            or (read_bytes(config.grants_file(root)) if config.grants_file(root).exists() else b'') != grants_raw):
+        raise ValueError('approval route changed')
+    return {'lanes': digest(raw), 'keeper': keeper_sha, 'grants': digest(grants_raw), 'producer': producer,
+            'lane': route['key'], 'provider': route['provider'], 'address': route['address'],
+            'generation': route['generation'], 'bridge': bridge_row['address'],
+            'bridge_generation': bridge_row['generation']}
+
+
+def _publish_approval(root, envelope):
+    import tempfile
+    import mail_adapters as adapters
+    directory = adapters.helper_folder(root)
+    data = json.dumps(envelope, separators=(',', ':'), sort_keys=True).encode()
+    if len(data) > adapters.TRANSPORT_LIMIT:
+        raise ValueError('approval input refused')
+    fd, tmp = tempfile.mkstemp(prefix='.approval-', dir=directory)
+    target = directory / (uuid.uuid4().hex + '.json')
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data); stream.flush(); os.fsync(stream.fileno())
+        os.link(tmp, target)
+    except BaseException:
+        os.unlink(tmp)  # never linked under a helper-scanned name: not published
+        raise
+    # Visible to the helper from here on: any later failure is unknown, never retried.
+    try:
+        check.sync_dir(directory); os.unlink(tmp)
+    except OSError:
+        return 'published-unknown'
+    return 'published-once'
+
+
+def holder_approval(root, lane, words, date, action, target, **checks):
+    """Current Claude Oracle holder relays the owner's dated words to one Codex lane.
+
+    Exactly one helper envelope, no inbox note, ordinary ring or fallback. Published
+    is not native uptake, admission or proof of human origin.
+    """
+    import mail_holder_gate as gate
+    text = approval_text(words, date, action, target, today=checks.get('today'))
+    if not gate.journal_has(config.approval_journal(root), words, date):
+        raise ValueError('approval words not in journal')
+    before = approval_snapshot(root, lane, ancestry=True, **checks)
+    with directory_lock(config.lanes(root).parent), lane_lock(root, lane, create=True):
+        if approval_snapshot(root, lane, ancestry=True, **checks) != before:
+            raise ValueError('approval route changed')
+        envelope = {'version': 2, 'kind': 'holder-approval', 'snapshot': before,
+                    'created_at': dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+                    'date': date, 'action': action, 'target': target, 'text': text}
+        try:
+            outcome = _publish_approval(root, envelope)
+        except (OSError, TypeError):
+            raise ValueError('approval native helper unavailable') from None
+    return {'path': 'codex-helper-queue', 'outcome': outcome, 'authority': 'current-claude-holder-cooperative',
+            'fallback_count': 0}
+
+
+def approval_consume(root, envelope, *, now=None, **checks):
+    """The native helper's final check, after it has consumed the envelope."""
+    import mail_holder_gate as gate
+    if (not isinstance(envelope, dict) or set(envelope) != APPROVAL_KEYS
+            or type(envelope['version']) is not int or envelope['version'] != 2
+            or envelope['kind'] != 'holder-approval' or not isinstance(envelope['snapshot'], dict)):
+        raise ValueError('approval envelope refused')
+    approval_fresh(envelope['created_at'], now=now)
+    words = approval_words(envelope['text'], envelope['date'], envelope['action'], envelope['target'],
+                           today=checks.get('today'))
+    if not gate.journal_has(config.approval_journal(root), words, envelope['date']):
+        raise ValueError('approval envelope refused')
+    before = envelope['snapshot']
+    now_snapshot = approval_snapshot(root, before.get('lane'), ancestry=False,
+                                     expected_producer=before.get('producer'), **checks)
+    if now_snapshot != before:
+        raise ValueError('approval route changed')
+    return {'address': now_snapshot['address'], 'generation': now_snapshot['generation'], 'text': envelope['text']}
+
+
 def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
     key(lane)
     from mail_lanes import resolve
@@ -442,7 +631,8 @@ def main(argv=None):
     p = sub.add_parser('check', help='independent deadline watchdog'); p.add_argument('--lane')
     p = sub.add_parser('maintain', help='explicit receipt-preserving maintenance; dry-run default'); p.add_argument('--lane', required=True); p.add_argument('--apply', action='store_true')
     p = sub.add_parser('dispatch', help='bounded rings via staged provider adapters'); p.add_argument('--lane')
-    p = sub.add_parser('send', help='publish a note; body is read from stdin'); p.add_argument('lane'); p.add_argument('--from', dest='sender', required=True); p.add_argument('--topic', required=True); p.add_argument('--steer', action='store_true')
+    p = sub.add_parser('send', help='publish a note (body on stdin), or with --holder-approval relay the owner\'s exact dated words (stdin) to one Codex lane'); p.add_argument('lane'); p.add_argument('--from', dest='sender'); p.add_argument('--topic'); p.add_argument('--steer', action='store_true')
+    p.add_argument('--holder-approval', action='store_true', help='current Claude Oracle holder only, owner opt-in grant required; needs --date, --action, --target; no inbox note or fallback'); p.add_argument('--date'); p.add_argument('--action'); p.add_argument('--target')
     p = sub.add_parser('steer', help='upgrade unread urgency, preserving stable note ID'); p.add_argument('note'); p.add_argument('--lane', required=True)
     p = sub.add_parser('next', help='fetch whole notes, flush before archive; only --ring N appends its doorbell ack'); p.add_argument('--lane', required=True); p.add_argument('--gen', type=int, required=True); p.add_argument('--provider', choices=PROVIDERS, required=True); p.add_argument('--address', required=True); p.add_argument('--max-bytes', type=int, default=BUDGET); p.add_argument('--ring', type=int)
     p = sub.add_parser('status', help='file stages and recorded ledger evidence; never provider history'); p.add_argument('note', nargs='?'); p.add_argument('--lane'); p.add_argument('--summary', nargs='?', type=float, const=24)
@@ -462,7 +652,20 @@ def main(argv=None):
         elif args.command == 'dispatch':
             from mail_dispatch import dispatch
             result = dispatch(root, lane=args.lane)
+        elif args.command == 'send' and args.holder_approval:
+            if args.sender or args.topic or args.steer or not all((args.date, args.action, args.target)):
+                raise ValueError('approval mode arguments refused')
+            raw = sys.stdin.buffer.read(BUDGET + 1)
+            if len(raw) > BUDGET:
+                raise ValueError('approval input refused')
+            try:
+                words = raw.decode('utf-8', 'strict')
+            except UnicodeDecodeError:
+                raise ValueError('approval input refused') from None
+            result = holder_approval(root, args.lane, words, args.date, args.action, args.target)
         elif args.command == 'send':
+            if args.date or args.action or args.target or not args.sender or not args.topic:
+                raise ValueError('send arguments refused')
             result = send(root, args.lane, args.sender, args.topic, sys.stdin.read(), steer=args.steer)
         elif args.command == 'steer':
             result = steer(root, args.lane, args.note)
@@ -476,7 +679,11 @@ def main(argv=None):
         print(json.dumps(result, sort_keys=True))
         return 0 if result.get('ok', True) else 1
     except (OSError, ValueError, TypeError, KeyError) as error:
-        print(json.dumps({'ok': False, 'error': type(error).__name__, 'message': 'mail operation refused'}), file=sys.stderr)
+        message = 'mail operation refused'
+        if args.command == 'send' and args.holder_approval:
+            # Typed refusal class only; never the owner's words.
+            message = str(error) if str(error) in APPROVAL_ERRORS else 'approval refused'
+        print(json.dumps({'ok': False, 'error': type(error).__name__, 'message': message}), file=sys.stderr)
         return 1
 
 

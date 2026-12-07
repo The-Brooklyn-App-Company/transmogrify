@@ -25,7 +25,10 @@ Next:
 - **Antigravity** as a third client, through the client-capabilities
   contract ([client capabilities](docs/operations/client-capabilities.md)),
   only once its mechanisms are measured.
-- 2.1 removes the deprecated `ops/lane.sh` alias.
+- Remove the deprecated `ops/lane.sh` alias (planned for 2.1; still shipped
+  in 2.1.0, removal deferred).
+- Close the four active native requirements recorded in the 2.1.0 exception
+  (below, "Release gate and recorded exceptions").
 - Linux hosts for the operations layer (systemd units) move from best effort
   to supported only after a live run.
 
@@ -401,6 +404,44 @@ that has never seen Transmogrify, and mobile reattachment after a Desktop
 restart.
 
 ## Release gate and recorded exceptions
+
+### 2.1.0 release record (2026-12-06, candidate)
+
+Scope: the CHANGELOG 2.1.0 entries, from the reviewed composition of
+[PR #39](https://github.com/The-Brooklyn-App-Company/transmogrify/pull/39) and
+[PR #40](https://github.com/The-Brooklyn-App-Company/transmogrify/pull/40).
+The additions ship as opt-in source and contracts. Worker lanes remain
+supported on Claude Code and Codex only; the Node.js 20 minimum and every
+measured compatibility pin are unchanged. No client approval setting, hook or
+schedule is activated by installing or upgrading.
+
+Evidence scope: synthetic fixtures and unit tests only. They exercise the
+source contracts, not native clients, actual model context or a fresh
+machine. Adopter scope: an adopter may enable each addition one at a time;
+none is active until installed and configured, and no adopter installation
+or acceptance has been verified.
+
+Activation follows the existing [release checklist](CONTRIBUTING.md#release-checklist);
+consumer upgrades and local settings remain separate acceptance stages.
+Rollback retains the `v2.0.1` tag and its exact site pin.
+
+Pending, not yet recorded: final tag and commit, CI and maintainer checks at
+that exact commit, publication, deployed site runtime and user acceptance.
+The maintainer adds those receipts after settlement.
+
+2026-12-06 release-owner exception: 2.1.0 ships with four native requirements
+open. They remain active requirements, not permanent limits:
+
+1. Waking a closed Claude Mailroom.
+2. Creating and recovering Antigravity operators.
+3. Mailroom-run cross-provider publishing.
+4. Proven instruction uptake on a genuine fresh start.
+
+The fresh-machine onboarding pass, live mailroom restart recovery,
+real-config grants probes, worker completions through the mailroom, and
+Antigravity or all-three native journeys also remain open under this
+exception; it does not claim the untested paths work. The deprecated
+`ops/lane.sh` alias still ships in 2.1.0; its removal is deferred.
 
 ### 2.0.1 release record (2026-11-24)
 

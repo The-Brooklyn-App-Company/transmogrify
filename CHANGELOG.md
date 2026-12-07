@@ -1,10 +1,29 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
 
-Source changes only; native hook delivery, actual model context, clean-machine
-execution and client adoption remain unproved. Installing or upgrading this
-source does not change client settings, grant policy or running hooks.
+Released 2026-12-06 on the release owner's dated exception
+([ROADMAP](ROADMAP.md#release-gate-and-recorded-exceptions)). Claude Code and
+Codex remain the supported worker-lane clients; the Node.js 20 minimum and
+every measured compatibility pin are unchanged.
+
+The additions below ship as opt-in source and contracts with synthetic
+evidence only: native hook delivery, actual model context, clean-machine
+execution, client adoption and Antigravity or all-three native acceptance
+remain unproved. Installing or upgrading does not change client settings,
+grant policy or running hooks.
+
+Four native requirements remain open and actively worked; they are not
+permanent limits:
+
+1. Waking a closed Claude Mailroom.
+2. Creating and recovering Antigravity operators.
+3. Mailroom-run cross-provider publishing.
+4. Proven instruction uptake on a genuine fresh start.
+
+Other fresh-machine and live-operations acceptance gaps also remain open
+under the same exception. The deprecated `ops/lane.sh` alias, announced for
+removal in 2.1, still ships; its removal is deferred.
 
 - **Portable skill inventory and sync** (K-10, K-14, K-15): add
   `ops/skills-sync.py` and the synthetic

@@ -29,9 +29,12 @@ you need:
   and local session helpers ([file delivery and session helpers](docs/operations/file-delivery.md))
   without activating everything at once.
 
-> **Status: 2.0.1.** Public `v2.0.1` supports Claude Code and Codex. The
-> workers layer carries measured receipts; much of the operations layer is
-> proven only against test-suite fakes. See the
+> **Status: 2.1.0.** Public `v2.1.0` supports Claude Code and Codex worker
+> lanes. The workers layer carries measured receipts; much of the operations
+> layer, and every 2.1.0 addition, is proven only against test-suite fakes or
+> synthetic fixtures. Antigravity and all-three native acceptance remain open,
+> including the [four active native requirements](#four-active-native-requirements).
+> See the
 > [support matrix](#support-matrix) and
 > [What is proven](docs/operations/README.md#what-is-proven).
 
@@ -40,22 +43,35 @@ you need:
 Transmogrify separates its **design target** from what a release has actually
 proven ([Product contract](docs/PRODUCT.md)):
 
-- **Released (`v2.0.1`, two clients):** Claude Code and Codex worker lanes,
+- **Released (`v2.1.0`, two clients):** Claude Code and Codex worker lanes,
   operations core, and experimental two-client mailroom, leases and grants as
   recorded in the [support matrix](#support-matrix).
-- **Local source (unreleased in this checkout, awaiting release gates):**
-  registry `agy` client support and model-family vs client distinction,
-  canonical mail note envelopes (`inbox-put.sh --from`), the opt-in local
-  history module (`modules/history/`), optional local session helpers
-  (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`), portable
-  skill manifest sync (`skills-sync.py`), and experimental Antigravity grants
-  projection (`grants.sh render-agy`). These are verified only on synthetic
-  fixtures and unit tests; they do not widen `v2.0.1` or imply live acceptance.
+- **Shipped in `v2.1.0` as opt-in source and contracts (synthetic evidence
+  only):** registry `agy` client support and model-family vs client
+  distinction, canonical mail note envelopes (`inbox-put.sh --from`), the
+  opt-in local history module (`modules/history/`), optional local session
+  helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`),
+  portable skill manifest sync (`skills-sync.py`), and experimental
+  Antigravity grants projection (`grants.sh render-agy`). These are verified
+  only on synthetic fixtures and unit tests; they do not widen worker-lane
+  support beyond Claude Code and Codex or imply live acceptance.
 - **Open acceptance (target):** live all-three-client (Claude Code, Codex,
   Antigravity) messaging, lifecycle, recovery and cross-app native-capability
   publication journeys, plus fresh-machine onboarding, live mailroom restart
   recovery and real-config grants probes. Configuration and synthetic tests do
   not establish live native support ([K-10](kit/KIT.md)).
+
+### Four active native requirements
+
+`v2.1.0` shipped under a dated release-owner exception
+([Roadmap](ROADMAP.md#release-gate-and-recorded-exceptions)) with these four
+native requirements still open. They are actively worked, not permanent
+limits:
+
+1. Waking a closed Claude Mailroom.
+2. Creating and recovering Antigravity operators.
+3. Mailroom-run cross-provider publishing.
+4. Proven instruction uptake on a genuine fresh start.
 
 **Three ownership layers:** the public **Kit** (this package) holds reusable
 rules, scripts, templates and synthetic fixtures; an optional private **Team**
@@ -87,7 +103,7 @@ in [Architecture](docs/operations/architecture.md) and
   faster path fails, automatic restoration of the fast path once healthy, and
   an explicit alarm and owner when a capability cannot recover
   ([K-37](kit/KIT.md), [Product contract](docs/PRODUCT.md#the-experience)).
-- **Coalescing (unreleased source):** the canonical mail dispatcher
+- **Coalescing (shipped source, synthetic evidence):** the canonical mail dispatcher
   (`ops/mail dispatch`) keeps one ring reservation per exact native target,
   shared across ordinary and urgent notes, fetch epochs, restarts and lanes;
   urgency selects steer where supported and a shorter alarm lease, sharing
@@ -111,8 +127,8 @@ in [Architecture](docs/operations/architecture.md) and
   clones with durable journals and harvest-before-retire custody
   ([SKILL.md](SKILL.md)).
 - **History as accurate evidence, not authority:** the opt-in local
-  [history module](modules/history/README.md) (local source, inactive until
-  installed and configured) archives local transcripts and canonical mail for
+  [history module](modules/history/README.md) (shipped in `v2.1.0`, inactive
+  until installed and configured) archives local transcripts and canonical mail for
   bounded exact-source lookup. Origin and lane labels are evidence about
   records, never fresh authentication or approval authority; recovery loads a
   bounded current-state digest and retrieves more on demand
@@ -147,7 +163,7 @@ From a source checkout instead, pinned to a release tag:
 ```bash
 git clone https://github.com/The-Brooklyn-App-Company/transmogrify.git
 cd transmogrify
-git checkout v2.0.1          # a release tag, never a branch
+git checkout v2.1.0          # a release tag, never a branch
 npm ci --ignore-scripts
 ./install.sh --dry-run
 ./install.sh
@@ -211,8 +227,8 @@ Dated receipts; anything not listed is unverified.
 | Grants renderers (Claude Code, Codex) | Test suite only | Fixture settings and fake Codex CLI; never run against real client config, 2026-11-20 |
 | First run (`bootstrap.sh`), operator routines, switches | Test suite + partial scratch run | Test suite with fakes; one live guided scratch-home run on maintainer host (host apply declined, in-app steps not walked); no clean account yet, 2026-11-20 |
 | macOS host setup (`install.sh host`) / Linux `sh` layer | macOS test + read-only check; Linux best effort | macOS read-only host check, 2026-11-19; Linux CI suite only, systemd units untested |
-| Local-source additions (registry `agy`/family distinction, canonical mail envelopes and per-target dispatch, Claude relay commissions, `version 4`/`5` Mailroom lifecycle, `ops/mail capability`, effort forwarding, opt-in `history` module, local session helpers, `skills-sync.py`, Antigravity grants projection) | Unreleased local source | Synthetic fixtures and unit tests only; not in `v2.0.1`; live native acceptance **unverified** ([Changelog](CHANGELOG.md#unreleased)) |
-| Antigravity and all-three messaging, lifecycle, recovery, and native-capability publication | Design target | Live acceptance **open** ([Product contract](docs/PRODUCT.md), [Roadmap](ROADMAP.md)) |
+| 2.1.0 source additions (registry `agy`/family distinction, canonical mail envelopes and per-target dispatch, Claude relay commissions, `version 4`/`5` Mailroom lifecycle, `ops/mail capability`, effort forwarding, opt-in `history` module, local session helpers, `skills-sync.py`, Antigravity grants projection) | Shipped in `v2.1.0`, opt-in source and contracts | Synthetic fixtures and unit tests only; live native acceptance **unverified** ([Changelog](CHANGELOG.md)) |
+| Antigravity and all-three messaging, lifecycle, recovery, and native-capability publication | Design target | Live acceptance **open**, including the [four active native requirements](#four-active-native-requirements) ([Product contract](docs/PRODUCT.md), [Roadmap](ROADMAP.md)) |
 
 Full proof tables: [What is proven](docs/operations/README.md#what-is-proven),
 [Protocol contract](docs/PROTOCOL.md) and

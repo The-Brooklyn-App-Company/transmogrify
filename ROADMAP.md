@@ -438,8 +438,8 @@ CI and Site checks passed at the release commit, as did the private-denylist
 check, package audit and both website build variants. The deployed landing
 page shows 2.1.0 and [`/start`](https://transmogrify.sh/start) pins that exact
 commit. Public readback verified 19 byte-identical files, the exact source
-`robots.txt` beneath Cloudflare's documented managed prefix, security headers
-and the 404 route. The normal maintainer skill installation is verified on
+`robots.txt` beneath [Cloudflare's managed prefix](https://developers.cloudflare.com/bots/additional-configurations/managed-robots-txt/),
+security headers and the 404 route. The normal maintainer skill installation is verified on
 Claude Code and Codex; previous installations are preserved.
 
 These are publication, served-artifact and filesystem-installation receipts.

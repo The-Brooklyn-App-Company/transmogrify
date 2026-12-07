@@ -10,21 +10,38 @@ distinct from short-lived, exact-owned **worker lanes**
 (`scripts/lane.js`, [SKILL.md](../../SKILL.md)). It is not a framework, a
 hosted service, a daemon or an agent runtime.
 
-Public `v2.1.0` covers Claude Code and Codex in any seat (kit 0.3.1 imported;
+Public `v2.2.0` covers Claude Code and Codex in any seat (kit 0.3.1 imported;
 [Changelog](../../CHANGELOG.md)). Optional modules let an adopter enable only
-what they need.
+what they need, and installing or upgrading changes no authority, live client
+settings, grant policy, hooks or schedules.
 
 The [product contract](../PRODUCT.md) and
 [release boundary](../../README.md#design-target-and-release-boundary) define
 the broader design target across Claude Code, Codex and Antigravity (including
-cross-app native capabilities and fourth-adapter seams). `v2.1.0` also ships,
-as opt-in source and contracts, registry `agy`/model-family separation,
-canonical mail envelopes, the opt-in [history module](../../modules/history/README.md),
-local [session helpers](file-delivery.md), portable skill sync
-(`ops/skills-sync.py`) and experimental Antigravity grants projection; all
-remain synthetic/unit-tested only until live acceptance passes. The
-[four active native requirements](../../README.md#four-active-native-requirements)
-remain open under the release owner's dated exception.
+cross-app native capabilities and fourth-adapter seams). As opt-in source and
+contracts (all synthetic/unit-tested only until live acceptance passes):
+
+- **`v2.2.0` additions:** owner opt-in holder-approval envelopes, distinct
+  urgent native-steer custody with queue-only coalescing, and concise operator
+  notes with send-target aliases, Oracle previews and explicit `ops/mail show`
+  lookup ([mailroom](mailroom.md)); lossless citation-based Codex grant
+  projection into project `AGENTS.md` and `.codex/config.toml` `[auto_review]`
+  (14,336-byte warning, hard 28,672-byte combined instruction cap) with exact
+  repeated-restriction factoring, typed lifecycle fields, explicit legacy
+  source/provider readers (foreign marker migration remains owner-reviewed),
+  weekly consolidation metadata reporting, bounded reads, transient preimage
+  cleanup and structured `grants.sh probe` observed-load comparison
+  ([grants](grants.md)).
+- **`v2.1.0` additions:** registry `agy`/model-family separation, canonical
+  mail envelopes, the opt-in [history module](../../modules/history/README.md),
+  local [session helpers](file-delivery.md), portable skill sync
+  (`ops/skills-sync.py`) and experimental Antigravity grants projection
+  (`grants.sh render-agy`). Antigravity remains experimental source and
+  contracts, not managed worker or lifecycle parity.
+
+The [four active native requirements](../../README.md#four-active-native-requirements)
+and other declared fresh-machine/native acceptance gaps remain open under the
+release owner's dated exception.
 
 ## Capability routing and replacement target
 
@@ -90,16 +107,22 @@ Overlays hold deltas only: a parameter, an added rule, or
   model-free watcher, supported CLI queue or cheap bridge turn
   ([K-37](../../kit/KIT.md)). Headless or CLI queue submission is permitted
   where verified and remains distinct from native observation, fetch and
-  recipient acceptance. Live restart recovery, automatic fast-path restoration
-  and universal recipient delivery remain unverified. The shipped canonical
-  `ops/mail` keeps one ring reservation per exact native target with explicit
-  settlement, preserves unknown outcomes and never replays an unknown send
+  recipient acceptance. Live restart recovery, under-3-second latency,
+  automatic full fast-path restoration, independent native consumption and
+  queue absence remain unverified. Canonical `ops/mail` keeps one ordinary ring
+  reservation per exact native target plus at most one distinct urgent steer
+  ring behind a reserved queue ring where steer is supported (coalescing on
+  queue-only transports), settles reservations explicitly, never replays an
+  unknown send, enforces concise operator notes with Oracle header previews and
+  `ops/mail show` lookup, and offers explicit opt-in holder-approval envelopes
   ([mailroom](mailroom.md#canonical-mail-dispatch-and-claude-relay),
-  [product contract](../PRODUCT.md#the-experience)).
+  [concise notes](mailroom.md#concise-canonical-notes-and-explicit-lookup),
+  [grants](grants.md#standing-release-authority-and-one-off-approvals)).
 - **Opt-in local modules:** local conversation history
   ([modules/history](../../modules/history/README.md)) and session helpers
-  ([file delivery](file-delivery.md)) ship inactive in `v2.1.0`; origin
-  and lane labels in history are evidence about records, not fresh authority.
+  ([file delivery](file-delivery.md)) have shipped inactive since `v2.1.0`;
+  origin and lane labels in history are evidence about records, not fresh
+  authority.
 - **Turnkey host:** `install.sh host --apply` sets App Nap, folders, both
   launchd units and both bridge homes, then lists the few in-app steps a
   person must do ([hosts](hosts-and-ci.md#always-on-host)).
@@ -214,6 +237,7 @@ Highest stage reached for each piece, with the client, version and date.
 | **New in 2.0:** `grants.sh` (grants file, Claude and Codex renderers, three-state check, switch gate) | Test suite with a fixture settings file and a fake Codex CLI only; never run against a real client config. The Codex mechanism (`[auto_review].policy` replaces the default; `config/read` readback) is from Codex 0.169.1 source and docs, not a live probe | 2026-11-20 |
 | `ops/examples/tracker-linear` | **Untested** sketch | |
 | **Shipped in 2.1.0 (opt-in source):** registry `agy`/model-family separation, canonical mail envelopes, opt-in `history` module, local session helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`), `skills-sync.py`, `grants.sh render-agy` | Synthetic fixtures and unit tests only | Live native format, hook uptake, restart recovery and all-three acceptance **unverified** ([history](../../modules/history/README.md), [file delivery](file-delivery.md), [grants](grants.md)) |
+| **Shipped in 2.2.0 (opt-in source):** opt-in holder-approval envelopes, distinct urgent native-steer custody and queue-only coalescing, concise notes/send aliases/Oracle previews/`ops/mail show`, citation-based Codex grant projection into `AGENTS.md` + `[auto_review]`, exact repeated-restriction factoring, typed lifecycle fields, weekly consolidation report, explicit legacy readers, bounded reads, transient preimage cleanup, `grants.sh probe` | Synthetic fixtures and unit tests only | Fresh native instruction uptake, real grant-covered action admission, fresh-desktop provenance, independent native consumption, queue absence and all-three acceptance **unverified** ([mailroom](mailroom.md), [grants](grants.md), [Changelog](../../CHANGELOG.md)) |
 | **Design target:** all-three (Claude Code, Codex, Antigravity) messaging, lifecycle, recovery and cross-app native-capability publication | **Open** | [Product contract](../PRODUCT.md); not claimed from configuration or tests |
 
 ## Repository layout
@@ -222,7 +246,7 @@ Highest stage reached for each piece, with the client, version and date.
 kit/KIT.md         the rules, stable IDs
 docs/operations/   the operations guides (this folder)
 ops/               bootstrap, install, operator, switch, tick, relay, mailroom,
-                   worker-run, review-run, cross-review, status, inbox-put,
+                   mail, worker-run, review-run, cross-review, status, inbox-put,
                    check, drift-check, recover-context, grants, hist,
                    skills-sync.py, for-owner, clock-stamp.sh, journal-add,
                    lib/, units/

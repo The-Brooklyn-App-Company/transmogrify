@@ -26,9 +26,9 @@ Next:
   contract ([client capabilities](docs/operations/client-capabilities.md)),
   only once its mechanisms are measured.
 - Remove the deprecated `ops/lane.sh` alias (planned for 2.1; still shipped
-  in 2.1.0, removal deferred).
-- Close the four active native requirements recorded in the 2.1.0 exception
-  (below, "Release gate and recorded exceptions").
+  in 2.1.0 and 2.2.0, removal deferred).
+- Close the four active native requirements recorded in the release-owner
+  exception (below, "Release gate and recorded exceptions").
 - Linux hosts for the operations layer (systemd units) move from best effort
   to supported only after a live run.
 
@@ -404,6 +404,62 @@ that has never seen Transmogrify, and mobile reattachment after a Desktop
 restart.
 
 ## Release gate and recorded exceptions
+
+### 2.2.0 release boundary (2026-12-07)
+
+Scope: the CHANGELOG 2.2.0 messaging and grant source additions—owner opt-in
+holder-approval envelopes, distinct urgent native-steer custody and queue-only
+coalescing, concise operator notes with send-target aliases, Oracle header
+previews and explicit `ops/mail show` lookup, lossless citation-based Codex
+grant projection into project `AGENTS.md` and `.codex/config.toml`
+`[auto_review]` (14,336-byte warning, hard 28,672-byte combined instruction
+cap), exact repeated-restriction factoring, typed lifecycle fields, explicit
+legacy source/provider readers (with owner-reviewed foreign producer marker
+migration), weekly consolidation metadata reporting, bounded reads, transient
+preimage cleanup and structured `grants.sh probe` observed-load comparison.
+
+Worker lanes remain supported on Claude Code and Codex only; Antigravity source
+and contracts remain experimental, not managed worker or lifecycle parity. The
+Node.js 20 minimum, runtimes, dependency selections and every measured
+compatibility pin are unchanged. Installing or upgrading activates no
+authority, live client setting, grant policy, hook or schedule. The deprecated
+`ops/lane.sh` alias still ships; its removal remains deferred.
+
+Review status and parked findings: no P0 or P1 findings remained in the final
+scoped review. That is not an unqualified clean review; two P2 items remain
+parked:
+
+- Preliminary instruction-budget checks may refuse an otherwise safe
+  ancestor-shrinking batch before crediting the ancestor's post-render byte
+  reduction.
+- The repeated-restriction factoring estimate can grow rendered output when
+  short repeated restrictions are factored.
+
+Evidence, validation and publication boundary: every 2.2.0 messaging and grant
+addition is backed only by synthetic fixtures and unit tests. Tests,
+configuration and source contracts do not establish under-3-second latency,
+automatic full recovery, all-three acceptance, fresh-desktop provenance, real
+grant-covered action admission, independent native consumption or native
+queue/UI absence. This entry records the source and acceptance boundary only;
+release validation, tagging, public fetch verification, site deployment and
+maintainer installation receipts remain separate checklist steps
+([release checklist](CONTRIBUTING.md#release-checklist)) and are not claimed
+here. Rollback retains the `v2.1.0` tag
+(`64055baaa8bb5f39e549837ed1744f2ac9394b5e`) and its exact site pin.
+
+Open acceptance under the existing release-owner exception (first recorded
+2026-12-06): these four native requirements remain open and actively worked,
+not permanent limits:
+
+1. Waking a closed Claude Mailroom.
+2. Creating and recovering Antigravity operators.
+3. Mailroom-run cross-provider publishing.
+4. Proven instruction uptake on a genuine fresh start.
+
+Other declared fresh-machine onboarding, live mailroom restart recovery,
+real-config grants probes, worker completions through the mailroom, and
+Antigravity or all-three native acceptance gaps also remain open under the
+existing exception; it does not claim untested paths work.
 
 ### 2.1.0 release record (2026-12-06)
 

@@ -20,4 +20,4 @@ module: prose
    you can fetch, review and merge.
 
 Prefer a terminal? Clone the repository, check out the release tag
-`v2.1.0`, then run `npm ci --ignore-scripts` and `./install.sh`.
+`v2.2.0`, then run `npm ci --ignore-scripts` and `./install.sh`.

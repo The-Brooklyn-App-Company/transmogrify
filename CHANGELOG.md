@@ -1,30 +1,128 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
 
-- **Bounded standing grants** (K-08, K-10, K-14, K-15): render the same
-  operative grant clauses into Codex project instructions and reviewer policy,
-  citing approval dates and source headings while retaining verbatim words in
-  the canonical source. Preflight the whole batch, preserve foreign bytes and
-  modes, refuse combined instructions above 28 KiB and warn on grant text
-  from 14 KiB. Configurable legacy readers preserve explicit expiry
-  and actor limits; they do not adopt another producer's managed markers.
-- **Grant lifecycle and maintenance** (K-08, K-10, K-22): distinguish general
-  and expiring one-off grants, require a reason for new categories, share
-  exclusions with explicit applicability and derive typed Claude entries
-  mechanically from canonical clauses. The existing weekly review includes a
-  deterministic byte/overlap/expiry report. Successful render checks remove
-  only their own transient preimage; unknown and historical backups stay put.
-- **Instruction-load evidence** (K-10, K-11): compare a structured result
-  from an independently authorized fresh startup against the exact current
-  grant tail using the existing accepted-state ledger. Load observations and
-  real action admission remain separate; no model, restart or authority is
-  created by the probe. New setup templates contain inactive proposed
-  categories until the owner records actual approval.
+2026-12-07 minor release under the existing release-owner exception
+([ROADMAP](ROADMAP.md#release-gate-and-recorded-exceptions)). Claude Code and
+Codex remain the supported worker-lane clients; Antigravity source and
+contracts remain experimental, not managed worker or lifecycle parity. The
+Node.js 20 minimum, runtimes, dependency selections and every measured
+compatibility pin are unchanged.
 
-These grant changes have synthetic fixture coverage. Fresh native uptake,
-approval admission, provider adoption and the four native requirements below
-remain separate acceptance work; a source update does not complete them.
+Installing or upgrading changes no authority, live client settings, grant
+policy, hooks or schedules. The additions below ship as opt-in source and
+contracts with synthetic fixture and unit-test coverage only: live native
+instruction uptake, real grant-covered action admission, fresh-desktop
+provenance, independent native consumption, native queue absence, under-3-second
+latency, automatic full recovery, clean-machine onboarding and Antigravity or
+all-three acceptance remain unproved.
+
+Four native requirements remain open under the release-owner exception and are
+actively worked, not permanent limits:
+
+1. Waking a closed Claude Mailroom.
+2. Creating and recovering Antigravity operators.
+3. Mailroom-run cross-provider publishing.
+4. Proven instruction uptake on a genuine fresh start.
+
+Other declared fresh-machine and live-operations acceptance gaps also remain
+open under the same exception. The deprecated `ops/lane.sh` alias still ships;
+its removal remains deferred.
+
+- **Owner opt-in holder-approval envelopes** (K-01, K-03, K-08, K-28):
+  `ops/mail send LANE --holder-approval --date DATE --action ACTION --target TARGET`
+  reads the owner's verbatim words on stdin and publishes one exact-body
+  envelope over the native Codex Mailroom helper (`codex-mail-helper.cjs`
+  invoking `codex queue --thread ADDRESS --message BODY`). Refuses before any
+  write unless the grants file validates with one live `authority` grant
+  (`codex: yes`) covering the target operator lane, the exact words appear in
+  the configured owner journal (`x_mail_approval_journal`, default
+  `JOURNAL.md`) under a non-future `DATE`, the caller matches the live Claude
+  Oracle holder ancestry, holds are clear and the helper generation is live.
+  The helper consumes and rechecks within 120 seconds, never replays unknown
+  outcomes, refuses the approval shape on ordinary Oracle mail to Codex lanes and returns
+  typed refusals for unsupported holders or targets. Delivery confirms file or
+  queue acceptance only, not recipient reading, human origin or action
+  admission ([Grants](docs/operations/grants.md#standing-release-authority-and-one-off-approvals)).
+- **Distinct urgent native-steer custody and queue-only coalescing** (K-28,
+  K-37): canonical `ops/mail dispatch` keeps one ordinary ring reservation per
+  exact native target plus at most one distinct urgent `steer` ring behind a
+  reserved queue ring on steer-capable providers without releasing, replacing
+  or replaying the queue ring. Each urgent note identity buys at most one steer
+  ring across restarts, fetch epochs and compaction unless its prior attempt
+  was proved not-sent or not-started; later notes of any urgency coalesce while
+  a steer ring is reserved. Queue-only transports (including Antigravity file
+  transport) coalesce urgent notes onto the single queue reservation with a
+  shorter alarm lease. Per-ring custody and relay claims stay isolated across
+  urgent and ordinary delivery
+  ([Mailroom](docs/operations/mailroom.md#canonical-mail-dispatch-and-claude-relay)).
+- **Concise canonical notes, send aliases, Oracle previews and explicit lookup**
+  (K-09, K-10, K-35): `ops/mail send` accepts an exact lane key, unique
+  case-insensitive display name, or unique key/name prefix (while fetch and
+  lookup keep exact lane and tuple requirements) and enforces a 1,200 UTF-8
+  byte concise operator note contract (single-sentence summary, `Needs`,
+  `Stage` with `seen:`/`inferred:`, at most six top-level bullets, one
+  `Evidence: PATH` line). Internal typed capability, lifecycle and relay
+  publishers use the shared library publisher with exact lane keys. For the
+  Oracle lane, `ops/mail next` shows the Note-ID and three header lines
+  (placing switch-in next actions in those visible headers and emitting bounded
+  metadata for legacy/nonconforming notes), while `ops/mail show ID --lane ...`
+  reads a full note within a 1 MiB bound under caller/keeper and hold admission
+  without archiving or recording consumption
+  ([Mailroom](docs/operations/mailroom.md#concise-canonical-notes-and-explicit-lookup)).
+- **Lossless citation-based Codex grant projection and budgets** (K-08, K-10,
+  K-14, K-15): `grants.sh render-codex` projects the same citation-based
+  operative grant clauses into both each home's `.codex/config.toml`
+  `[auto_review]` policy and its managed `<!-- GRANTS:BEGIN ... -->`..`<!-- GRANTS:END -->`
+  block in `AGENTS.md`, citing approval dates and source headings while
+  retaining verbatim words in canonical `GRANTS.md` and factoring exact
+  repeated restrictions by grant applicability. Preflights the whole batch
+  before writing, preserves foreign bytes and file modes, bounds file reads,
+  warns on grant text from 14,336 UTF-8 bytes, enforces a hard 28,672 UTF-8
+  byte cap on the conservative global plus `.git`-bounded project instruction
+  chain (unwaived by larger `project_doc_max_bytes`), refuses unmanaged or
+  foreign producer markers (marker migration remains owner-reviewed), and adds
+  count-only `grants.sh check-instructions`
+  ([Grants](docs/operations/grants.md#rendering)).
+- **Grant lifecycle, explicit legacy readers, weekly consolidation report and
+  transient preimage cleanup** (K-08, K-10, K-22): distinguish `general` and
+  expiring `one-off` grants (bounded to 14 days from newest words date),
+  require `why-new-id` for new categories, share top-level exclusions with
+  optional `[only: ...]` applicability and derive typed Claude `autoMode.allow`
+  entries mechanically from canonical clauses. Explicit opt-in legacy readers
+  (`grants_source_format=legacy-standing` and `grants_providers_source`)
+  preserve finite expiries and actor limits without silently migrating older
+  sources or adopting foreign producer markers. `grants.sh report` emits a
+  deterministic metadata-only byte/overlap/expiry/duplication report wired into
+  the existing weekly cross-review (`ops/cross-review.sh`). Renderers retain at
+  most one transient `*.bak-current-grants` preimage and remove only that
+  call's unchanged preimage after consistency/readback checks pass, leaving
+  historical and externally changed backups untouched. New
+  `ops/templates/oracle/GRANTS.md` categories ship inactive until the owner
+  records real approval
+  ([Grants](docs/operations/grants.md#lifecycle-and-deterministic-maintenance)).
+- **Structured observed-load comparison** (K-10, K-11): `grants.sh probe`
+  prints a prompt for an independently authorized fresh Codex startup and
+  compares a bounded structured JSON result (`grant_ids`, `final_grant_id`,
+  `final_exclusion`, `source_sha256`) against the exact current grant tail
+  using `GRANTS-ACCEPTED.tsv` (`check --require-accepted` gates on recorded
+  acceptance). No model, restart or authority is created by the probe; observed
+  instruction load remains separate from real grant-covered action admission
+  and provider parity
+  ([Grants](docs/operations/grants.md#fresh-load-result-and-acceptance)).
+
+### Known issues
+
+No P0 or P1 findings remained in the final scoped review (not an unqualified
+clean review); two P2 items remain parked:
+
+- **Preliminary budget check on ancestor-shrinking batches:** an otherwise safe
+  batch that shrinks an ancestor home's managed `GRANTS` block can be refused
+  during preliminary instruction-budget checks before the ancestor's
+  post-render byte reduction is credited.
+- **Short repeated restriction factoring:** the repeated-restriction factoring
+  estimate can grow rendered output when short repeated
+  restrictions are factored into a shared block.
 
 ## 2.1.0
 

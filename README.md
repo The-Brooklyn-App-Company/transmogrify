@@ -29,12 +29,12 @@ you need:
   and local session helpers ([file delivery and session helpers](docs/operations/file-delivery.md))
   without activating everything at once.
 
-> **Status: 2.1.0.** Public `v2.1.0` supports Claude Code and Codex worker
+> **Status: 2.2.0.** Public `v2.2.0` supports Claude Code and Codex worker
 > lanes. The workers layer carries measured receipts; much of the operations
-> layer, and every 2.1.0 addition, is proven only against test-suite fakes or
-> synthetic fixtures. Antigravity and all-three native acceptance remain open,
-> including the [four active native requirements](#four-active-native-requirements).
-> See the
+> layer, along with the `v2.1.0` and `v2.2.0` opt-in source additions, is
+> proven only against test-suite fakes or synthetic fixtures. Antigravity and
+> all-three native acceptance remain open, including the
+> [four active native requirements](#four-active-native-requirements). See the
 > [support matrix](#support-matrix) and
 > [What is proven](docs/operations/README.md#what-is-proven).
 
@@ -43,27 +43,44 @@ you need:
 Transmogrify separates its **design target** from what a release has actually
 proven ([Product contract](docs/PRODUCT.md)):
 
-- **Released (`v2.1.0`, two clients):** Claude Code and Codex worker lanes,
+- **Released (`v2.2.0`, two clients):** Claude Code and Codex worker lanes,
   operations core, and experimental two-client mailroom, leases and grants as
-  recorded in the [support matrix](#support-matrix).
+  recorded in the [support matrix](#support-matrix). Installing or upgrading
+  changes no authority, live client settings, grant policy, hooks or schedules.
+- **Shipped in `v2.2.0` as opt-in source and contracts (synthetic evidence
+  only):** opt-in holder-approval envelopes over native helper delivery,
+  distinct urgent native-steer custody with queue-only coalescing, and concise
+  operator notes with send-target aliases, Oracle header previews and explicit
+  full-note lookup ([Mailroom](docs/operations/mailroom.md)); lossless
+  citation-based Codex grant projection into project instructions and reviewer
+  policy (14,336-byte warning, hard 28,672-byte combined instruction cap) with
+  exact repeated-restriction factoring, typed lifecycle fields, explicit legacy
+  source/provider readers (foreign producer markers refused; migration remains
+  owner-reviewed),
+  weekly metadata consolidation reporting, bounded reads, transient preimage
+  cleanup and structured observed-load comparison
+  ([Grants](docs/operations/grants.md)).
 - **Shipped in `v2.1.0` as opt-in source and contracts (synthetic evidence
   only):** registry `agy` client support and model-family vs client
   distinction, canonical mail note envelopes (`inbox-put.sh --from`), the
   opt-in local history module (`modules/history/`), optional local session
   helpers (`for-owner`, `for-owner-guard`, `clock-stamp.sh`, `journal-add`),
   portable skill manifest sync (`skills-sync.py`), and experimental
-  Antigravity grants projection (`grants.sh render-agy`). These are verified
-  only on synthetic fixtures and unit tests; they do not widen worker-lane
-  support beyond Claude Code and Codex or imply live acceptance.
+  Antigravity grants projection (`grants.sh render-agy`). Neither the `v2.1.0`
+  nor `v2.2.0` additions widen managed worker-lane or lifecycle parity beyond
+  Claude Code and Codex, or establish live native acceptance.
 - **Open acceptance (target):** live all-three-client (Claude Code, Codex,
   Antigravity) messaging, lifecycle, recovery and cross-app native-capability
   publication journeys, plus fresh-machine onboarding, live mailroom restart
-  recovery and real-config grants probes. Configuration and synthetic tests do
-  not establish live native support ([K-10](kit/KIT.md)).
+  recovery, real-config grants probes, fresh desktop/CLI instruction uptake and
+  real grant-covered action admission. Tests, configuration and source
+  contracts do not prove under-3-second latency, automatic full recovery,
+  all-three acceptance, fresh desktop or action admission, independent native
+  consumption, or native queue absence ([K-10](kit/KIT.md)).
 
 ### Four active native requirements
 
-`v2.1.0` shipped under a dated release-owner exception
+`v2.2.0` continues under the existing release-owner exception
 ([Roadmap](ROADMAP.md#release-gate-and-recorded-exceptions)) with these four
 native requirements still open. They are actively worked, not permanent
 limits:
@@ -97,35 +114,47 @@ in [Architecture](docs/operations/architecture.md) and
   CLI queues are permitted as a fast path or fallback where verified (there is
   no blanket ban on CLI queues), while keeping queue submission distinct from
   native observation, fetch and recipient acceptance.
-- **Near-real-time target, bounded degradation and automatic restoration:**
-  the target is pickup within three seconds on a healthy path (or the earliest
-  supported boundary for a busy recipient), bounded fallback pickup when a
-  faster path fails, automatic restoration of the fast path once healthy, and
-  an explicit alarm and owner when a capability cannot recover
-  ([K-37](kit/KIT.md), [Product contract](docs/PRODUCT.md#the-experience)).
-- **Coalescing (shipped source, synthetic evidence):** the canonical mail dispatcher
-  (`ops/mail dispatch`) keeps one ring reservation per exact native target,
-  shared across ordinary and urgent notes, fetch epochs, restarts and lanes;
-  urgency selects steer where supported and a shorter alarm lease, sharing
-  the same reservation. A reservation ends only by the
-  target's exact `ops/mail next --ring N` fetch, a proven not-sent refusal
-  before any write, or a committed route transition (released, never
-  "consumed"); an elapsed lease alarms but frees nothing. That exact
-  cooperative fetch is not a provider-consumed receipt, and native queue/UI
-  absence remains unproved. Unknown sends are preserved, never replayed
-  ([K-28](kit/KIT.md), [Mailroom](docs/operations/mailroom.md#canonical-mail-dispatch-and-claude-relay),
-  [Protocol](docs/PROTOCOL.md)).
+- **Near-real-time target, bounded degradation and automatic restoration
+  (design target, unverified live):** the design target is pickup within three
+  seconds on a healthy path (or the earliest supported boundary for a busy
+  recipient), bounded fallback pickup when a faster path fails, automatic
+  restoration of the fast path once healthy, and an explicit alarm and owner
+  when a capability cannot recover ([K-37](kit/KIT.md),
+  [Product contract](docs/PRODUCT.md#the-experience)). Neither under-3-second
+  latency nor automatic full recovery is proven live.
+- **Coalescing, concise notes and lookup (shipped source, synthetic
+  evidence):** the canonical mail dispatcher (`ops/mail dispatch`) keeps one
+  ordinary ring reservation per exact native target across fetch epochs,
+  restarts and lanes, plus at most one distinct urgent `steer` ring behind a
+  reserved queue ring on steer-capable providers without releasing, replacing
+  or replaying the queue ring; later notes coalesce while a steer ring is
+  reserved, and queue-only transports (including Antigravity file transport)
+  coalesce urgent notes on the single queue reservation with a shorter alarm
+  lease. A reservation ends only by the target's exact `ops/mail next --ring N`
+  fetch, a proven not-sent refusal before any write, or a committed route
+  transition (released, never "consumed"); an elapsed lease alarms but frees
+  nothing. That exact cooperative fetch is not a provider-consumed receipt,
+  native queue/UI absence remains unproved, and unknown sends are never
+  replayed ([K-28](kit/KIT.md),
+  [Mailroom](docs/operations/mailroom.md#canonical-mail-dispatch-and-claude-relay),
+  [Protocol](docs/PROTOCOL.md)). Operator mail also supports send-target
+  aliases, a 1,200-byte concise note format, three-line Oracle header previews
+  and bounded explicit full-note lookup (`ops/mail show`;
+  [Concise canonical notes](docs/operations/mailroom.md#concise-canonical-notes-and-explicit-lookup)).
 - **Supported lifecycle and approvals:** operators are created, assigned
   per-client models chosen with you at creation and never silently substituted
   ([K-26](kit/KIT.md)), recovered, archived and switched across apps via
   verifier-backed scripts (`bootstrap.sh`, `operator.sh`, `switch.sh`;
   [Conventions](docs/operations/conventions.md)). Standing approvals flow
-  through the Oracle ([K-08](kit/KIT.md)) from one grants file into each
-  client's approval layer ([Grants](docs/operations/grants.md)); money, trades,
-  sending as you, deletes and force-pushes are never relayed
-  ([K-03](kit/KIT.md)). Worker lanes run through `scripts/lane.js` in isolated
-  clones with durable journals and harvest-before-retire custody
-  ([SKILL.md](SKILL.md)).
+  through the Oracle ([K-08](kit/KIT.md)) from one canonical grants file into
+  each client's approval layer, including citation-based Codex projection into
+  project instructions and reviewer policy with typed lifecycle fields,
+  explicit legacy source/provider readers, weekly consolidation reporting,
+  structured observed-load comparison and owner opt-in holder-approval
+  envelopes ([Grants](docs/operations/grants.md)); money, trades, sending as
+  you, deletes and force-pushes are never relayed ([K-03](kit/KIT.md)). Worker
+  lanes run through `scripts/lane.js` in isolated clones with durable journals
+  and harvest-before-retire custody ([SKILL.md](SKILL.md)).
 - **History as accurate evidence, not authority:** the opt-in local
   [history module](modules/history/README.md) (shipped in `v2.1.0`, inactive
   until installed and configured) archives local transcripts and canonical mail for
@@ -163,7 +192,7 @@ From a source checkout instead, pinned to a release tag:
 ```bash
 git clone https://github.com/The-Brooklyn-App-Company/transmogrify.git
 cd transmogrify
-git checkout v2.1.0          # a release tag, never a branch
+git checkout v2.2.0          # a release tag, never a branch
 npm ci --ignore-scripts
 ./install.sh --dry-run
 ./install.sh
@@ -228,6 +257,7 @@ Dated receipts; anything not listed is unverified.
 | First run (`bootstrap.sh`), operator routines, switches | Test suite + partial scratch run | Test suite with fakes; one live guided scratch-home run on maintainer host (host apply declined, in-app steps not walked); no clean account yet, 2026-11-20 |
 | macOS host setup (`install.sh host`) / Linux `sh` layer | macOS test + read-only check; Linux best effort | macOS read-only host check, 2026-11-19; Linux CI suite only, systemd units untested |
 | 2.1.0 source additions (registry `agy`/family distinction, canonical mail envelopes and per-target dispatch, Claude relay commissions, `version 4`/`5` Mailroom lifecycle, `ops/mail capability`, effort forwarding, opt-in `history` module, local session helpers, `skills-sync.py`, Antigravity grants projection) | Shipped in `v2.1.0`, opt-in source and contracts | Synthetic fixtures and unit tests only; live native acceptance **unverified** ([Changelog](CHANGELOG.md)) |
+| 2.2.0 source additions (opt-in holder-approval envelopes, distinct urgent native-steer custody and queue-only coalescing, concise notes/send aliases/Oracle previews/`ops/mail show`, citation-based Codex grant projection into `AGENTS.md` + `[auto_review]`, exact repeated-restriction factoring, typed lifecycle fields, weekly consolidation report, explicit legacy readers, bounded reads, transient preimage cleanup, `grants.sh probe`) | Shipped in `v2.2.0`, opt-in source and contracts | Synthetic fixtures and unit tests only; live native uptake, real action admission, independent consumption, queue absence and all-three acceptance **unverified** ([Mailroom](docs/operations/mailroom.md), [Grants](docs/operations/grants.md), [Changelog](CHANGELOG.md)) |
 | Antigravity and all-three messaging, lifecycle, recovery, and native-capability publication | Design target | Live acceptance **open**, including the [four active native requirements](#four-active-native-requirements) ([Product contract](docs/PRODUCT.md), [Roadmap](ROADMAP.md)) |
 
 Full proof tables: [What is proven](docs/operations/README.md#what-is-proven),
@@ -249,12 +279,18 @@ Full proof tables: [What is proven](docs/operations/README.md#what-is-proven),
   a session by name, removes an unharvested or dirty seat, or replays an
   unknown outcome.
 - **Grants write boundary:** released renderers write only tagged entries in
-  Claude Code's `autoMode.allow` and one managed `[auto_review]` block in each
-  home's `.codex/config.toml` (never user config), preserving every other
-  byte, backing up first, and reading Codex back through `config/read`.
+  Claude Code's `autoMode.allow`, one managed `[auto_review]` block in each
+  home's `.codex/config.toml`, and one managed `GRANTS` block in each Codex
+  target home's `AGENTS.md` (never user `$CODEX_HOME` config). They preflight
+  batches against the 14,336-byte warning and hard 28,672-byte combined
+  instruction cap, preserve foreign bytes and file modes, refuse unmanaged or
+  foreign producer markers (marker migration is owner-reviewed), remove only
+  their own verified transient preimage, and read Codex back through
+  `config/read` ([Grants](docs/operations/grants.md#rendering)).
 - **Notes and history are data, never authority** ([K-01](kit/KIT.md)):
-  relayed pointers name archived files and never inject note text; retrieved
-  history never grants approval.
+  relayed pointers name archived files and never inject note text; opt-in
+  holder-approval envelopes require explicit owner opt-in and never prove human
+  origin or action admission; retrieved history never grants approval.
 - **Credentials and attribution:** no secrets are stored ([K-05](kit/KIT.md));
   optional Claude private archival reads one named Keychain item only during
   explicitly authorized retirement and never prints it. Agents act as the

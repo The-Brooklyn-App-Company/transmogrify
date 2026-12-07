@@ -312,6 +312,123 @@ class TestCodex(Base):
         self.assertEqual(st["files_changed"], 0)
 
 
+class TestRunRollbackAndForkRefresh(Base):
+    ALPHA = "0a000000-0000-7000-8000-000000000001"
+    BETA = "0a000000-0000-7000-8000-000000000002"
+    CHILD = "0a000000-0000-7000-8000-0000000000f1"
+
+    def _attribution(self, path=None):
+        c = self.db(path)
+        try:
+            return sorted(c.execute(
+                "SELECT %s, COALESCE(c.path, ''), COALESCE(o.rel, '') FROM event e JOIN sess s ON s.id=e.sess "
+                "LEFT JOIN cwd c ON c.id=e.cwd LEFT JOIN obj o ON o.id=e.obj" % cli.EID).fetchall())
+        finally:
+            c.close()
+
+    def _sessions(self, path=None):
+        c = self.db(path)
+        try:
+            return sorted(c.execute("SELECT client, sid, cwd, lane, scope FROM sess").fetchall())
+        finally:
+            c.close()
+
+    def _malformed_then_valid(self, order):
+        """A file whose transaction fails after its session/cwd/object rows were inserted,
+        followed in the same run by valid files."""
+        bad, recs = make.codex_session(self.codex, tid=self.ALPHA, name="rollout-a.jsonl")
+        with open(bad, "w") as f:
+            f.write(json.dumps(recs[0]) + "\n")
+            f.write(json.dumps(dict(timestamp="2030-02-03T08:00:05.000Z", ordinal=100, type="turn_context",
+                                    payload={"turn_id": "bad-turn", "cwd": ["invalid-path-value"]})) + "\n")
+        beta, _ = make.codex_session(self.codex, tid=self.BETA, name="rollout-b.jsonl")
+        alpha, _ = make.codex_session(self.codex, tid=self.ALPHA, name="rollout-c.jsonl")
+        paths = dict(bad=bad, beta=beta, alpha=alpha)
+        ing = Ingester(self.cfg())
+        st = ing.run(ing.resolve([paths[k] for k in order]))
+        ing.db.close()
+        self.assertEqual(st["errors"], 1)
+        self.assertEqual(st.get("identity_conflicts", 0), 0)
+        self.assertEqual((st["events"], st["dup_events"]), (2 * len(recs), 0))
+
+        c = self.db()
+        per = dict(c.execute("SELECT s.sid, COUNT(*) FROM event e JOIN sess s ON s.id=e.sess GROUP BY s.sid"))
+        self.assertEqual(per, {self.ALPHA: len(recs), self.BETA: len(recs)})
+        for sql in ("SELECT COUNT(*) FROM event e LEFT JOIN sess s ON s.id=e.sess WHERE s.id IS NULL",
+                    "SELECT COUNT(*) FROM event e LEFT JOIN cwd c ON c.id=e.cwd WHERE e.cwd IS NOT NULL AND c.id IS NULL",
+                    "SELECT COUNT(*) FROM event e LEFT JOIN obj o ON o.id=e.obj WHERE e.obj IS NOT NULL AND o.id IS NULL",
+                    "SELECT COUNT(*) FROM sess WHERE post_dirty=1"):
+            self.assertEqual(c.execute(sql).fetchone()[0], 0, sql)
+        rels = dict(c.execute("SELECT s.sid, GROUP_CONCAT(DISTINCT o.rel) FROM event e JOIN sess s ON s.id=e.sess "
+                              "JOIN obj o ON o.id=e.obj GROUP BY s.sid"))
+        self.assertTrue(rels[self.ALPHA].startswith("codex/rollout-c/"), rels)
+        self.assertTrue(rels[self.BETA].startswith("codex/rollout-b/"), rels)
+        self.assertEqual(c.execute("SELECT DISTINCT c.path FROM event e JOIN cwd c ON c.id=e.cwd").fetchall(),
+                         [("/workspace/demo/beta",)])
+        c.close()
+
+        # The failed file keeps its raw bytes and no cursor, so it is retried and fails the
+        # same way; the earlier valid rows are untouched.
+        ing = Ingester(self.cfg())
+        self.assertTrue(ing.archive.read_manifest("codex", "rollout-a", repair=False))
+        self.assertIsNone(ing._cursor(bad))
+        before = self._attribution()
+        st = ing.run(ing.resolve([paths[k] for k in order]))
+        self.assertIsNone(ing._cursor(bad))
+        ing.db.close()
+        self.assertEqual((st["errors"], st["events"]), (1, 0))
+        self.assertEqual(self._attribution(), before)
+
+        # The same valid files indexed into a fresh database from the shared archive agree.
+        clean = os.path.join(self.tmp, "clean.db")
+        ing = Ingester(self.cfg(db=clean))
+        st = ing.run(ing.resolve([beta, alpha]))
+        ing.db.close()
+        self.assertEqual(st["errors"], 0)
+        self.assertEqual(self._attribution(clean), before)
+        self.assertEqual(self._sessions(clean), self._sessions())
+
+    def test_failed_file_rollback_does_not_misattribute_later_files(self):
+        self._malformed_then_valid(("bad", "beta", "alpha"))
+
+    def test_failed_file_after_success_keeps_earlier_commit(self):
+        self._malformed_then_valid(("beta", "bad", "alpha"))
+
+    def _fork_aliases(self, path=None):
+        c = self.db(path)
+        try:
+            return sorted(c.execute(
+                "SELECT e.native, e.block, rs.sid || ':' || r.native || ':' || r.block FROM event e "
+                "JOIN sess s ON s.id=e.sess JOIN event r ON r.id=e.alias_of JOIN sess rs ON rs.id=r.sess "
+                "WHERE s.sid=?", (self.CHILD,)).fetchall())
+        finally:
+            c.close()
+
+    def test_parent_growth_refreshes_existing_fork_aliases(self):
+        parent, recs = make.codex_session(self.codex, tid=self.ALPHA)
+        with open(parent, "w") as f:
+            f.write(json.dumps(recs[0]) + "\n")
+        child = make.codex_fork(self.codex, recs, parent=self.ALPHA)
+        self.assertEqual(self.ingest()["errors"], 0)
+        child_mtime = os.stat(child).st_mtime_ns
+        with open(parent, "a") as f:
+            for r in recs[1:]:
+                f.write(json.dumps(r) + "\n")
+        st = self.ingest()
+        self.assertEqual((st["errors"], st["files_changed"]), (0, 1))   # the child is not re-read
+        self.assertEqual(os.stat(child).st_mtime_ns, child_mtime)
+        newdb = os.path.join(self.tmp, "rebuilt.db")
+        self.assertEqual(rebuild(self.cfg(), newdb)["errors"], 0)
+        incremental = self._fork_aliases()
+        self.assertEqual(incremental, self._fork_aliases(newdb))
+        self.assertEqual(len(incremental), len(recs))
+        self.assertTrue(all(target.startswith(self.ALPHA + ":") for _, _, target in incremental))
+        own = self.ev("s.sid=? AND e.text LIKE 'In the fork%'", (self.CHILD,))
+        self.assertEqual([r["alias_of"] for r in own], [None])
+        self.assertEqual(self.db().execute("SELECT alias_state FROM sess WHERE sid=?", (self.CHILD,)).fetchone(),
+                         ("done",))
+
+
 AGENT_PATS = [re.compile(r"^\s*<task-notification>", re.S)]
 INJECTED_PATS = [re.compile(r"^\s*<system-reminder>", re.S), re.compile(r"^# AGENTS\.md instructions for ", re.S)]
 

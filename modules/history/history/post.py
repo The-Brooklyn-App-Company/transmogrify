@@ -90,10 +90,18 @@ def _ordinal(native):
 
 
 def alias_forks(db, sess_ids):
-    """Rule 2 for Codex-style forks. Parents are processed before children."""
+    """Rule 2 for Codex-style forks. Parents are processed before children.
+
+    A child whose parent gained events is matched again: its replay may now extend past
+    what the parent held when the child was last matched. Grandchildren need no revisit;
+    their matches depend only on their own parent's rows, and flatten() moves their
+    targets to the root."""
+    q = ",".join(str(int(i)) for i in sess_ids)
     rows = db.execute(
-        "SELECT id, client, sid, parent_sid, fork_end FROM sess WHERE parent_kind='fork' AND parent_sid IS NOT NULL "
-        "AND (alias_state IS NULL OR alias_state='pending' OR id IN (%s))" % ",".join(str(int(i)) for i in sess_ids)
+        "SELECT s.id, s.client, s.sid, s.parent_sid, s.fork_end FROM sess s "
+        "WHERE s.parent_kind='fork' AND s.parent_sid IS NOT NULL "
+        "AND (s.alias_state IS NULL OR s.alias_state='pending' OR s.id IN (%s) OR EXISTS("
+        "SELECT 1 FROM sess p WHERE p.client=s.client AND p.sid=s.parent_sid AND p.id IN (%s)))" % (q, q)
     ).fetchall()
     by_sid = {(r[1], r[2]): r for r in rows}
 

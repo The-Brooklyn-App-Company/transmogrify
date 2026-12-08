@@ -33,7 +33,7 @@ them true to the registry.
 
 | App | Active | Inactive | The Mailroom |
 | --- | --- | --- | --- |
-| Claude | Operators active on Claude are **pinned**, titled with the operator's registry name | Parked operators sit in a sidebar section named **Inactive Operators** | Titled **Mailroom**; it may sit nested under the Oracle |
+| Claude | Operators active on Claude are **pinned**, **top-level** (never nested under the session that created them) and titled with the operator's registry name | Parked operators sit in a sidebar section named **Inactive Operators** | Titled **Mailroom**; it may sit nested under the Oracle |
 | Codex | Threads of operators active on Codex are **pinned** | Parked threads are unpinned | Titled **Mailroom**, **pinned** |
 
 Both bridges are titled "Mailroom"; the registry keys `mailroom-claude`
@@ -41,6 +41,13 @@ and `mailroom-codex` tell them apart. Titles, pins and sections are set in
 each app, by the human or by that side's own tools; no script writes them.
 `install.sh host` lists them as in-app steps, and `switch.sh verify` will not
 close a switch until they are marked done.
+
+A Claude session that starts an operator from inside another session gets a
+linked child, nested under itself and titled with whatever the creator typed.
+So the creator gives the new session the registry name as its title when it
+creates it, then detaches it at once; only the parent session can detach a
+child. Mark the pin step done only when the session is top-level and carries
+the exact registry name.
 
 ## Operator routines
 

@@ -157,6 +157,28 @@ class MailCheck(unittest.TestCase):
         self.assertEqual(self.state()['owners_notified'],['alpha'])
         self.assertEqual(self.pushes,[])
 
+    def owner_note_fetched_before_state_saved(self, retained):
+        p=self.note(1860)
+        self.hold_owned('alpha',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')
+        self.run_check()
+        owner=next(n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name)
+        # Crash between publication and custody, then the owner fetches (archives) the note.
+        path=self.root/'inbox/state/alpha.check.json';s=self.state();s['owners_notified']=[];path.write_text(json.dumps(s))
+        bucket=M.hashlib.sha256(owner.name[:-3].encode()).hexdigest()[:2]
+        archive=self.root/'inbox/sent/alpha'/(('.receipts-v1/'+bucket) if retained else '')
+        archive.mkdir(parents=True);owner.rename(archive/owner.name)
+        result=self.run_check(now=NOW+dt.timedelta(minutes=10))
+        self.assertTrue(result['ok'])
+        self.assertEqual([n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name],[])
+        self.assertEqual(self.state()['owners_notified'],['alpha'])
+        self.assertEqual(self.pushes,[])
+
+    def test_owner_note_archived_flat_before_custody_is_not_republished(self):
+        self.owner_note_fetched_before_state_saved(retained=False)
+
+    def test_owner_note_archived_retained_before_custody_is_not_republished(self):
+        self.owner_note_fetched_before_state_saved(retained=True)
+
     def test_unread_owner_note_is_an_ordinary_unread_deadline(self):
         p=self.note(1860)
         self.hold_owned('alpha',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')

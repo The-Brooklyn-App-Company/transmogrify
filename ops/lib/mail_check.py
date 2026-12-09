@@ -198,24 +198,29 @@ def scan_lane(root, lane, now):
     return finding
 
 
-def publish_diagnostic_note(root, name, text):
-    directory = config.inbox(root) / config.oracle_key()
+def publish_once(root, lane, name, text):
+    """Publish a fixed note identity unless that lane already archived it (flat or retained receipt)."""
+    directory = config.inbox(root) / lane
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
-        raise ValueError('diagnostic directory unsafe')
+        raise ValueError('note directory unsafe')
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)  # same inode lock as Oracle fetch
-        archive = config.sent(root) / config.oracle_key()
+        fcntl.flock(fd, fcntl.LOCK_EX)  # same inode lock as that lane's fetch
+        archive = config.sent(root) / lane
         bucket = hashlib.sha256(name[:-3].encode()).hexdigest()[:2]
         for path in (archive/name, archive/'.receipts-v1'/bucket/name):
             if os.path.lexists(path):
                 regular(path)
                 return False
-        publish_note(root, config.oracle_key(), text, note_id=name)
+        publish_note(root, lane, text, note_id=name)
         return True
     finally:
         os.close(fd)
+
+
+def publish_diagnostic_note(root, name, text):
+    return publish_once(root, config.oracle_key(), name, text)
 
 
 def publish_diagnostic(root, lane, path, now, *, recovered=False):
@@ -489,10 +494,10 @@ def check(root, *, now=None, push=None, lane=None, clock=None):
                     continue
                 owner_note = state['oracle_note'].replace('-mail-check-overdue-', '-mail-hold-review-', 1)
                 try:
-                    publish_note(root, owner, '# Hold review due: ' + lane + '\n\n'
+                    # An already-archived receipt means the owner fetched it before a crash; never republish.
+                    publish_once(root, owner, owner_note, '# Hold review due: ' + lane + '\n\n'
                                  + 'A hold you own on lane ' + lane + ' passed its review time. Retire it, or extend it '
-                                 + 'with a dated reason in your NOTES. The hold stays in force; nothing was replayed or unparked.\n',
-                                 note_id=owner_note)
+                                 + 'with a dated reason in your NOTES. The hold stays in force; nothing was replayed or unparked.\n')
                 except FileExistsError:
                     try:
                         regular(config.inbox(root) / owner / owner_note)  # same episode note survived a crash

@@ -10,6 +10,8 @@ owner is an existing lane inbox not under a lane-wide hold. An owner note
 left unread becomes an ordinary unread deadline under the existing rules.
 Invalid hold metadata, scan errors and overdue unheld notes push as before.
 Hold owners that are not lane-shaped names are not echoed in check output.
+An owner note the owner already fetched is never republished, even after
+a crash before the watchdog saved its state.
 No other behavior, dependency, runtime or compatibility pin changes.
 
 ## 2.2.0

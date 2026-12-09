@@ -157,27 +157,52 @@ class MailCheck(unittest.TestCase):
         self.assertEqual(self.state()['owners_notified'],['alpha'])
         self.assertEqual(self.pushes,[])
 
-    def owner_note_fetched_before_state_saved(self, retained):
+    def owner_note_seen_before_state_saved(self, where, steered=False):
         p=self.note(1860)
         self.hold_owned('alpha',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')
         self.run_check()
         owner=next(n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name)
-        # Crash between publication and custody, then the owner fetches (archives) the note.
+        # Crash between publication and custody; the owner may steer and/or fetch the note first.
         path=self.root/'inbox/state/alpha.check.json';s=self.state();s['owners_notified']=[];path.write_text(json.dumps(s))
-        bucket=M.hashlib.sha256(owner.name[:-3].encode()).hexdigest()[:2]
-        archive=self.root/'inbox/sent/alpha'/(('.receipts-v1/'+bucket) if retained else '')
-        archive.mkdir(parents=True);owner.rename(archive/owner.name)
+        stem=owner.name[:-3];final=stem+('--steer.md' if steered else '.md')
+        bucket=M.hashlib.sha256(stem.encode()).hexdigest()[:2]
+        folder={'unread':self.root/'inbox/alpha','flat':self.root/'inbox/sent/alpha',
+                'retained':self.root/'inbox/sent/alpha/.receipts-v1'/bucket}[where]
+        folder.mkdir(parents=True,exist_ok=True);owner.rename(folder/final)
         result=self.run_check(now=NOW+dt.timedelta(minutes=10))
         self.assertTrue(result['ok'])
-        self.assertEqual([n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name],[])
+        expected=[final] if where=='unread' else []
+        self.assertEqual(sorted(n.name for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name),expected)
         self.assertEqual(self.state()['owners_notified'],['alpha'])
         self.assertEqual(self.pushes,[])
 
     def test_owner_note_archived_flat_before_custody_is_not_republished(self):
-        self.owner_note_fetched_before_state_saved(retained=False)
+        self.owner_note_seen_before_state_saved('flat')
 
     def test_owner_note_archived_retained_before_custody_is_not_republished(self):
-        self.owner_note_fetched_before_state_saved(retained=True)
+        self.owner_note_seen_before_state_saved('retained')
+
+    def test_steered_owner_note_unread_or_archived_is_not_republished(self):
+        for where in ('unread','flat','retained'):
+            with self.subTest(where=where):
+                self.tearDown_scenario()
+                self.owner_note_seen_before_state_saved(where,steered=True)
+
+    def tearDown_scenario(self):
+        shutil.rmtree(self.root);self.pushes=[]
+        for d in ('inbox/state','inbox/logs','inbox/oracle','inbox/alpha'):
+            (self.root/d).mkdir(parents=True)
+
+    def test_publish_once_rejects_invalid_lane_or_name_before_touching_disk(self):
+        for lane,name in (('state','x.md'),('../x','x.md'),('alpha','../x.md'),('alpha','x.txt')):
+            with self.subTest(lane=lane,name=name), self.assertRaises(ValueError):
+                M.publish_once(self.root,lane,name,'text')
+        self.assertFalse((self.root/'x').exists())
+        self.assertEqual(list((self.root/'inbox/alpha').iterdir()),[])
+
+    def test_note_suffixes_match_mail_cli(self):
+        import mail_cli
+        self.assertEqual(set(M.NOTE_SUFFIXES),set(mail_cli.MODES)|set(mail_cli.LEGACY_SUFFIXES))
 
     def test_unread_owner_note_is_an_ordinary_unread_deadline(self):
         p=self.note(1860)

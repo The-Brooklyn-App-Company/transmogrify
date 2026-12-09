@@ -21,6 +21,8 @@ UTC = dt.timezone.utc
 ET = ZoneInfo(os.environ.get('AO_MAIL_TIMEZONE', 'UTC'))
 KEY = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$')
 RESERVED = {'state', 'logs', 'sent', 'doorbell'}
+# Filename mode suffixes mail_cli may put on a note identity (MODES plus legacy suffixes); keep in step.
+NOTE_SUFFIXES = ('queue', 'steer', 'approve', 'inline')
 
 
 def iso(value):
@@ -199,7 +201,9 @@ def scan_lane(root, lane, now):
 
 
 def publish_once(root, lane, name, text):
-    """Publish a fixed note identity unless that lane already archived it (flat or retained receipt)."""
+    """Publish a fixed note identity unless that lane already holds or archived it under any alias."""
+    if not KEY.fullmatch(lane) or lane in RESERVED or not basename(name):
+        raise ValueError('invalid note publication')
     directory = config.inbox(root) / lane
     directory.mkdir(parents=True, exist_ok=True)
     if directory.is_symlink():
@@ -208,8 +212,14 @@ def publish_once(root, lane, name, text):
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)  # same inode lock as that lane's fetch
         archive = config.sent(root) / lane
-        bucket = hashlib.sha256(name[:-3].encode()).hexdigest()[:2]
-        for path in (archive/name, archive/'.receipts-v1'/bucket/name):
+        stem = name[:-3]
+        bucket = hashlib.sha256(stem.encode()).hexdigest()[:2]
+        # mail steer renames <stem>.md to <stem>--steer.md in place; the exact name stays a no-replace link.
+        aliases = [stem + '--' + suffix + '.md' for suffix in NOTE_SUFFIXES]
+        paths = [directory/alias for alias in aliases]
+        for alias in [name] + aliases:
+            paths += [archive/alias, archive/'.receipts-v1'/bucket/alias]
+        for path in paths:
             if os.path.lexists(path):
                 regular(path)
                 return False

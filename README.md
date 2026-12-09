@@ -29,7 +29,7 @@ you need:
   and local session helpers ([file delivery and session helpers](docs/operations/file-delivery.md))
   without activating everything at once.
 
-> **Status: 2.2.0.** Public `v2.2.0` supports Claude Code and Codex worker
+> **Status: 2.2.1.** Public `v2.2.1` supports Claude Code and Codex worker
 > lanes. The workers layer carries measured receipts; much of the operations
 > layer, along with the `v2.1.0` and `v2.2.0` opt-in source additions, is
 > proven only against test-suite fakes or synthetic fixtures. Antigravity and
@@ -192,7 +192,7 @@ From a source checkout instead, pinned to a release tag:
 ```bash
 git clone https://github.com/The-Brooklyn-App-Company/transmogrify.git
 cd transmogrify
-git checkout v2.2.0          # a release tag, never a branch
+git checkout v2.2.1          # a release tag, never a branch
 npm ci --ignore-scripts
 ./install.sh --dry-run
 ./install.sh

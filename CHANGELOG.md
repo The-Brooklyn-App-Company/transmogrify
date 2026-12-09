@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.1
+
+2026-12-09 patch release. The Mailroom v1 watchdog (`ops/lib/mail_check.py`)
+no longer sends a phone push when a hold's review date passes. A due hold
+review still opens the lane alert and its Oracle note, and now also sends
+one "Hold review due" note per episode to the hold's owner lane, when that
+owner is an existing lane inbox not under a lane-wide hold. An owner note
+left unread becomes an ordinary unread deadline under the existing rules.
+Invalid hold metadata, scan errors and overdue unheld notes push as before.
+Hold owners that are not lane-shaped names are not echoed in check output.
+No other behavior, dependency, runtime or compatibility pin changes.
+
 ## 2.2.0
 
 2026-12-07 minor release under the existing release-owner exception

@@ -29,6 +29,14 @@ owner must compare/adopt those units and retire any legacy producers under
 their own scope, then prove canonical delivery. Neither a rendered duty nor
 the host checklist claims v1 jobs are loaded or ready.
 
+The v1 watchdog (`mail check`) owns unread and hold deadlines. An overdue
+unheld note opens an Oracle note and, past its threshold, one push. A hold
+whose review date has passed opens the same Oracle note and, once per
+episode, a "Hold review due" note to the hold's owner lane (an existing lane
+inbox not under a lane-wide hold); it never pushes. An owner note left unread
+becomes an ordinary unread deadline. Invalid hold metadata is still a fault
+that can push. Holds never auto-release.
+
 For v1 the owner must review/migrate routing with the existing
 `ops/mail migrate plan --lanes FILE` and
 `ops/mail migrate apply --plan FILE --quiesced` flow, honoring its exact

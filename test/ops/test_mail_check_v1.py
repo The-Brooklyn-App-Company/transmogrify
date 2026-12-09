@@ -137,6 +137,93 @@ class MailCheck(unittest.TestCase):
         a=self.run_check()['lanes'][0]
         self.assertEqual((a['held'],a['overdue'],a['hold_review']),(1,0,1))
         self.assertEqual(h.read_bytes(),before)
+        self.assertEqual(self.pushes,[])  # a due hold review never pages the owner's phone
+        self.assertEqual(len(list((self.root/'inbox/oracle').glob('*.md'))),1)
+
+    def hold_owned(self, owner, review, name):
+        p=self.root/'inbox/state'/name
+        p.write_text(json.dumps({'owner':owner,'reason':'test review hold','review_at':M.iso(review)}))
+        return p
+
+    def test_due_hold_review_notes_owner_and_oracle_once_without_push(self):
+        p=self.note(1860)
+        self.hold_owned('alpha',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')
+        for minutes in (0,10,20):
+            self.run_check(now=NOW+dt.timedelta(minutes=minutes))
+        owner=[n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-alpha-' in n.name]
+        self.assertEqual(len(owner),1)
+        self.assertIn('passed its review time',owner[0].read_text())
+        self.assertEqual(len(list((self.root/'inbox/oracle').glob('*.md'))),1)
+        self.assertEqual(self.state()['owners_notified'],['alpha'])
+        self.assertEqual(self.pushes,[])
+
+    def test_unread_owner_note_is_an_ordinary_unread_deadline(self):
+        p=self.note(1860)
+        self.hold_owned('alpha',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')
+        self.run_check()
+        owner=next(n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name)
+        stamp=NOW.timestamp()
+        os.utime(owner,(stamp,stamp))
+        self.run_check(now=NOW+dt.timedelta(minutes=29))
+        self.assertEqual(self.pushes,[])
+        self.run_check(now=NOW+dt.timedelta(minutes=31))
+        self.assertEqual(len(self.pushes),1)  # the owner ignored the note: unread deadline
+
+    def test_oracle_owned_or_unknown_owner_gets_only_the_oracle_note(self):
+        p=self.note(1860)
+        self.hold_owned('oracle',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')
+        self.hold_owned('no-such-lane',NOW-dt.timedelta(hours=1),'hold-alpha.json')
+        self.run_check()
+        self.assertEqual([n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name],[])
+        self.assertFalse((self.root/'inbox/no-such-lane').exists())
+        self.assertEqual(len(list((self.root/'inbox/oracle').glob('*.md'))),1)
+        self.assertEqual(self.pushes,[])
+
+    def test_owner_note_rules_case_lane_hold_staggered_and_oracle_lane(self):
+        (self.root/'inbox/beta').mkdir();(self.root/'inbox/gamma').mkdir()
+        p=self.note(1860)
+        self.hold_owned('Oracle',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')
+        self.hold_owned('State',NOW-dt.timedelta(hours=1),'note-hold-alpha--x.md.json')
+        self.hold_owned('beta',NOW-dt.timedelta(hours=1),'note-hold-alpha--y.md.json')
+        self.hold_owned('gamma',NOW+dt.timedelta(minutes=10),'note-hold-alpha--z.md.json')
+        self.hold_owned('gamma',NOW+dt.timedelta(hours=9),'hold-gamma.json')
+        self.run_check()
+        self.assertEqual(len(list((self.root/'inbox/beta').glob('*.md'))),1)
+        self.assertEqual(list((self.root/'inbox/state').glob('*.md')),[])
+        self.assertEqual(len(list((self.root/'inbox/oracle').glob('*.md'))),1)
+        (self.root/'inbox/state/hold-gamma.json').unlink()
+        self.run_check(now=NOW+dt.timedelta(minutes=11))  # gamma due later in the same episode
+        self.assertEqual(len(list((self.root/'inbox/gamma').glob('*.md'))),1)
+        self.run_check(now=NOW+dt.timedelta(minutes=12))
+        self.assertEqual(len(list((self.root/'inbox/beta').glob('*.md'))),1)
+        self.assertEqual(self.state()['owners_notified'],['beta','gamma'])
+        self.assertEqual(self.pushes,[])
+
+    def test_lane_wide_self_owned_hold_gets_no_trapped_owner_note(self):
+        self.note(1860)
+        self.hold_owned('alpha',NOW-dt.timedelta(hours=1),'hold-alpha.json')
+        self.run_check()
+        self.assertEqual([n for n in (self.root/'inbox/alpha').glob('*.md') if '-mail-hold-review-' in n.name],[])
+        self.assertEqual(len(list((self.root/'inbox/oracle').glob('*.md'))),1)
+
+    def test_oracle_lane_hold_owned_by_oracle_still_notes_oracle(self):
+        p=self.note(1860,lane='oracle')
+        self.hold_owned('oracle',NOW-dt.timedelta(hours=1),'note-hold-oracle--'+p.name+'.json')
+        self.run_check(lane='oracle')
+        self.assertEqual(len([n for n in (self.root/'inbox/oracle').glob('*.md') if '-mail-hold-review-oracle-' in n.name]),1)
+
+    def test_held_urgent_note_with_due_review_does_not_page(self):
+        p=self.note(1860,name='20261202T000000Z-test-topic-abc--steer.md')
+        self.hold_owned('test-owner',NOW-dt.timedelta(hours=1),'note-hold-alpha--'+p.name+'.json')
+        a=self.run_check()['lanes'][0]
+        self.assertEqual((a['held'],a['hold_review'],a['urgent']),(1,1,True))
+        self.assertEqual(self.pushes,[])
+
+    def test_invalid_hold_metadata_still_pages_as_a_fault(self):
+        self.note(1860,name='20261202T000000Z-test-topic-abc--steer.md')
+        (self.root/'inbox/logs/hold-alpha').write_text('no owner or review')
+        self.run_check()
+        self.run_check(now=NOW+dt.timedelta(minutes=31))
         self.assertEqual(len(self.pushes),1)
 
     def test_unknown_hold_fails_held_and_alerts_metadata_without_payload(self):

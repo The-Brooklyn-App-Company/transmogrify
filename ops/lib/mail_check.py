@@ -128,9 +128,9 @@ def hold_metadata(path):
         exceptions = data.get('except', [])
         if not isinstance(exceptions, list) or any(not basename(n) for n in exceptions):
             raise ValueError('hold exceptions invalid')
-        return {'review': review, 'except': set(exceptions), 'valid': True}
+        return {'review': review, 'except': set(exceptions), 'valid': True, 'owner': data['owner'].strip()}
     except (OSError, ValueError, TypeError):
-        return {'review': None, 'except': set(), 'valid': False}
+        return {'review': None, 'except': set(), 'valid': False, 'owner': None}
 
 
 def scan_lane(root, lane, now):
@@ -149,15 +149,17 @@ def scan_lane(root, lane, now):
                 holds.append((name, hold_metadata(path)))
     holds.extend((None,{'review':None,'except':set(),'valid':False}) for path in config.legacy_hold_paths(root,lane) if os.path.lexists(path))
     finding = {'unread': 0, 'held': 0, 'overdue': 0, 'urgent': False, 'push_due': False,
-               'hold_review': 0, 'hold_metadata': 0, 'scan_errors': 0, 'unknown_urgent': False}
+               'hold_review': 0, 'hold_metadata': 0, 'scan_errors': 0, 'unknown_urgent': False,
+               'hold_owners': []}
     threshold = 900 if lane == config.oracle_key() else 1800
     for _, hold in holds:
         if not hold['valid']:
             finding['hold_metadata'] += 1
         elif hold['review'] <= now:
+            # A due review is housekeeping: owner and Oracle notes, never a phone push.
             finding['hold_review'] += 1
-            if (now - hold['review']).total_seconds() >= threshold and not night:
-                finding['push_due'] = True
+            if KEY.fullmatch(hold['owner']) and hold['owner'] not in finding['hold_owners']:
+                finding['hold_owners'].append(hold['owner'])  # lane-shaped owners only; free text never emitted
     folder = inbox / lane
     try:
         if folder.is_symlink():
@@ -183,7 +185,6 @@ def scan_lane(root, lane, now):
                 if urgent(path.name) and any(not h['valid'] or h['review'] <= now for h in applicable):
                     finding['urgent'] = True
                     finding['unknown_urgent'] |= any(not h['valid'] for h in applicable)
-                    finding['push_due'] |= any(h['valid'] and (now - h['review']).total_seconds() >= threshold for h in applicable)
                 continue
             written = min(st.st_mtime, getattr(st, 'st_birthtime', st.st_mtime))
             age = max(0, now.timestamp() - written)
@@ -353,6 +354,9 @@ def validate_state(value, lane):
     if not isinstance(episode, str) or not re.fullmatch('[0-9a-f]{32}', episode):
         raise ValueError('episode invalid')
     instant(value.get('opened_at'))
+    notified = value.get('owners_notified', [])
+    if not isinstance(notified, list) or any(not isinstance(o, str) or not KEY.fullmatch(o) for o in notified):
+        raise ValueError('owner notification custody invalid')
     if type(value.get('oracle_notified')) is not bool:
         raise ValueError('notification custody invalid')
     expected = r'\d{8}T\d{6}Z-mail-check-overdue-' + re.escape(lane) + '-' + episode + r'\.md'
@@ -472,6 +476,36 @@ def check(root, *, now=None, push=None, lane=None, clock=None):
                         result['ok'] = False
                 except (OSError, ValueError):
                     result['ok'] = False
+            # Owner note: exact existing lane inbox (no case aliasing), not already told this
+            # episode, and not under a lane-wide hold (a held note would page on unhold).
+            inboxes = {p.name for p in config.inbox(root).iterdir()
+                       if KEY.fullmatch(p.name) and p.name not in RESERVED and p.is_dir() and not p.is_symlink()}
+            for owner in current['hold_owners']:
+                if (owner not in inboxes or owner in state.get('owners_notified', [])
+                        or (owner == config.oracle_key() and lane != config.oracle_key())
+                        or os.path.lexists(state_dir / ('hold-' + owner + '.json'))
+                        or os.path.lexists(config.inbox(root) / 'logs' / ('hold-' + owner))
+                        or any(os.path.lexists(p) for p in config.legacy_hold_paths(root, owner))):
+                    continue
+                owner_note = state['oracle_note'].replace('-mail-check-overdue-', '-mail-hold-review-', 1)
+                try:
+                    publish_note(root, owner, '# Hold review due: ' + lane + '\n\n'
+                                 + 'A hold you own on lane ' + lane + ' passed its review time. Retire it, or extend it '
+                                 + 'with a dated reason in your NOTES. The hold stays in force; nothing was replayed or unparked.\n',
+                                 note_id=owner_note)
+                except FileExistsError:
+                    try:
+                        regular(config.inbox(root) / owner / owner_note)  # same episode note survived a crash
+                    except (OSError, ValueError):
+                        result['ok'] = False
+                        row['owner_note'] = 'publication-failed'
+                        continue
+                except (OSError, ValueError):
+                    result['ok'] = False
+                    row['owner_note'] = 'publication-failed'
+                    continue
+                state.setdefault('owners_notified', []).append(owner)
+                atomic_json(path, state)
             night = now.astimezone(ET).hour >= 23 or now.astimezone(ET).hour < 7
             def record_push(event, detail, at):
                 try:

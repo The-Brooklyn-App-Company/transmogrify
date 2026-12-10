@@ -300,7 +300,7 @@ class ProjectionTests(unittest.TestCase):
             'wrong actor': header.replace('actor=alpha', 'actor=beta'),
             'stale policy hash': header.replace(g.sha(policy), '1' * 64),
             'stale baseline hash': header.replace(self.base['sha'], '2' * 64),
-            'stale cli': header.replace('cli=fixture', 'cli=other'),
+            'missing cli': re.sub(r' cli=\S+', '', header),
             'missing header': None,
         }
         self.assertTrue(g.codex_state(self.src, self.reg, 'alpha', resolve=False)['rendered'][0])
@@ -322,6 +322,10 @@ class ProjectionTests(unittest.TestCase):
                 self.assertEqual(path.read_text(), original)
                 self.assertEqual((self.home() / 'AGENTS.md').read_bytes(), agents)
                 self.assertTrue(g.codex_state(self.src, self.reg, 'alpha', resolve=False)['rendered'][0])
+        # A CLI-only difference (every Codex update) is not stale: same policy, baseline and source.
+        path.write_text(original.replace(header + '\n', header.replace('cli=fixture', 'cli=other') + '\n', 1))
+        self.assertTrue(g.codex_state(self.src, self.reg, 'alpha', resolve=False)['rendered'][0])
+        path.write_text(original)
 
     def test_rerender_preserves_comment_and_table_after_managed_config_block(self):
         g.render_codex(self.src, self.reg, 'alpha', readback=False)

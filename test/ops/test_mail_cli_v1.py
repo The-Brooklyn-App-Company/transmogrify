@@ -177,6 +177,68 @@ class MailCLI(unittest.TestCase):
         M.hold(self.root,'alpha','owner','test','2000-01-01T00:00:00Z')
         with self.assertRaises(FileExistsError):M.hold(self.root,'alpha','owner','replacement','2000-01-01T00:00:00Z')
 
+    def test_hold_review_date_cap_and_long_reason(self):
+        hold_file = self.root / 'inbox/state/hold-alpha.json'
+        # Exact 14-day boundary is allowed without --long-reason.
+        at_cap = M.check.iso(NOW + dt.timedelta(days=14))
+        created = M.hold(self.root, 'alpha', 'owner', 'pause', at_cap, now=NOW)
+        self.assertTrue(created['held'])
+        self.assertNotIn('long_reason', created)
+        stored = json.loads(hold_file.read_text())
+        self.assertEqual(stored['review_at'], at_cap)
+        self.assertNotIn('long_reason', stored)
+        hold_file.unlink()
+
+        # Exact boundary + 1 minute without --long-reason is refused with no file written.
+        over_cap = M.check.iso(NOW + dt.timedelta(days=14, minutes=1))
+        with self.assertRaises(ValueError) as ctx:
+            M.hold(self.root, 'alpha', 'owner', 'pause', over_cap, now=NOW)
+        self.assertIn('14-day', str(ctx.exception))
+        self.assertIn('--long-reason', str(ctx.exception))
+        self.assertFalse(hold_file.exists())
+
+        # CLI path: 14 days + 1 minute past real now without --long-reason refused, no file written.
+        real_now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        cli_over = M.check.iso(real_now + dt.timedelta(days=14, minutes=1))
+        refused = self.cli('hold', 'alpha', '--owner', 'owner', '--reason', 'pause', '--review-at', cli_over, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        err = json.loads(refused.stderr)
+        self.assertIn('14-day', err['message'])
+        self.assertIn('--long-reason', err['message'])
+        self.assertFalse(hold_file.exists())
+
+        # Whitespace-only --long-reason counts as missing and is refused.
+        for blank in ('', '   ', '\t\n'):
+            with self.subTest(blank=blank):
+                refused_blank = self.cli(
+                    'hold', 'alpha', '--owner', 'owner', '--reason', 'pause',
+                    '--review-at', cli_over, '--long-reason', blank, check=False,
+                )
+                self.assertNotEqual(refused_blank.returncode, 0)
+                self.assertFalse(hold_file.exists())
+
+        # Same past-cap date with --long-reason "x" succeeds and stores long_reason in JSON.
+        accepted = json.loads(
+            self.cli(
+                'hold', 'alpha', '--owner', 'owner', '--reason', 'pause',
+                '--review-at', cli_over, '--long-reason', 'x',
+            ).stdout
+        )
+        self.assertEqual(accepted['long_reason'], 'x')
+        self.assertTrue(hold_file.exists())
+        stored_long = json.loads(hold_file.read_text())
+        self.assertEqual(stored_long['long_reason'], 'x')
+        self.assertEqual(stored_long['review_at'], cli_over)
+        hold_file.unlink()
+
+        # CLI path: review_at at now + 14 days (exact boundary) succeeds without --long-reason.
+        cli_at_cap = M.check.iso(dt.datetime.now(dt.timezone.utc).replace(microsecond=0) + dt.timedelta(days=14))
+        ok = json.loads(
+            self.cli('hold', 'alpha', '--owner', 'owner', '--reason', 'pause', '--review-at', cli_at_cap).stdout
+        )
+        self.assertTrue(ok['held'])
+        self.assertNotIn('long_reason', json.loads(hold_file.read_text()))
+
     def test_output_short_write_or_flush_failure_leaves_note_unread(self):
         a=self.send();path=self.root/'inbox/alpha'/a['filename']
         class Short(io.BytesIO):

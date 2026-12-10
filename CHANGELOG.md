@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **14-day cap on new hold review dates** (K-07): `ops/mail hold`
+  (`ops/lib/mail_cli.py`) now refuses `--review-at` dates more than 14 days
+  after creation unless the caller passes a non-empty `--long-reason TEXT`
+  explaining why a longer hold is required, which is stored in the hold JSON
+  as `long_reason`. Existing hold files and `ops/lib/mail_check.py`
+  validation are unchanged.
+
 ## 2.2.1
 
 2026-12-09 patch release. The Mailroom v1 watchdog (`ops/lib/mail_check.py`)

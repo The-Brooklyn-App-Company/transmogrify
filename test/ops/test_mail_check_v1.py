@@ -131,6 +131,21 @@ class MailCheck(unittest.TestCase):
         self.assertEqual(self.run_check()['lanes'][0]['overdue'],1)
         self.assertNotEqual(h.read_bytes(),before) # changed only by this explicit test setup
 
+    def test_existing_long_hold_sixty_days_out_scans_valid_without_alert(self):
+        self.note(1860)
+        # Pre-existing hold 60 days out with no long_reason stays valid in mail_check.
+        self.hold(NOW+dt.timedelta(days=60))
+        a=self.run_check()['lanes'][0]
+        self.assertEqual((a['held'],a['overdue'],a['hold_review'],a['hold_metadata'],a['alarm']),(1,0,0,0,'clear'))
+        self.assertEqual(self.pushes,[])
+        self.assertEqual(list((self.root/'inbox/oracle').glob('*.md')),[])
+        # A long hold with long_reason also scans valid and never emits its text.
+        p=self.root/'inbox/state/hold-alpha.json'
+        data=json.loads(p.read_text());data['long_reason']='PRIVATE_LONG_REASON';p.write_text(json.dumps(data))
+        b=self.run_check()['lanes'][0]
+        self.assertEqual((b['held'],b['overdue'],b['hold_review'],b['hold_metadata'],b['alarm']),(1,0,0,0,'clear'))
+        self.assertNotIn('PRIVATE_LONG_REASON',json.dumps(b))
+
     def test_expired_hold_alerts_without_lifting_or_opening_note(self):
         self.note(1860)
         h=self.hold(NOW-dt.timedelta(hours=1));before=h.read_bytes()

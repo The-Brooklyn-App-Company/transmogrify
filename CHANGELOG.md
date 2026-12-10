@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Mailroom watchdog episode push gating and Resolved push** (K-28, K-37):
+  `ops/lib/mail_check.py` requires an open overdue episode to persist for at
+  least 10 minutes (`EPISODE_PUSH_SECONDS = 600`) before sending its single
+  phone push; self-clearing episodes under that threshold never push. Once an
+  alert push is accepted for an episode, clearing that episode sends a single
+  crash-safe, retry-bounded "Resolved" push (never repeated while open or after
+  clear). Hold-review behavior from `2.2.1` is unchanged.
+- **Urgent steer behind partial-fetch leftovers** (K-28, K-37):
+  `ops/lib/mail_dispatch.py` evaluates `partial-fetch-drain-grace` for a
+  pending urgent `steer` ring against the unsteered urgent note timestamps so a
+  newly arrived steer note behind a reserved queue ring is not delayed behind
+  an older leftover queue note, and adds a same-minute queue-then-steer replay
+  fixture on synthetic lane `alpha`.
+
 ## 2.2.1
 
 2026-12-09 patch release. The Mailroom v1 watchdog (`ops/lib/mail_check.py`)

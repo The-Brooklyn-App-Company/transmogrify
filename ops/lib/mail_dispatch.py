@@ -668,9 +668,14 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None
                 return result
         oldest = min(min(st.st_mtime, getattr(st, 'st_birthtime', st.st_mtime)) for _, st in pending)
         # File-time evidence of leftovers, not an authenticated/actual read time.
+        # A brand-new unsteered urgent note arriving after the prior ring is not a leftover.
+        unsteered_set = set(unsteered)
+        unsteered_times = [(mail.identity(p.name), min(st.st_mtime, getattr(st, 'st_birthtime', st.st_mtime)))
+                           for p, st in pending if mail.identity(p.name) in unsteered_set]
+        watermark_time = max(t for _, t in unsteered_times) if (steer_due and unsteered_times) else oldest
         leftover = (observed['read_observed_at'] is not None and observed['drain_pending_before'] is not None
-                    and oldest < check.instant(observed['read_observed_at']).timestamp()
-                    and oldest <= observed['drain_pending_before'])
+                    and watermark_time < check.instant(observed['read_observed_at']).timestamp()
+                    and watermark_time <= observed['drain_pending_before'])
         if leftover and (now-check.instant(observed['read_observed_at'])).total_seconds() < DRAIN_GRACE:
             result['reason'] = 'partial-fetch-drain-grace'
             return result
@@ -681,7 +686,12 @@ def _dispatch_lane_locked(root, lane, adapter_factory, now, alarm, recovery=None
             # Same canonical fetch text with the next ring number; its exact ack settles only
             # this ring. The queue ring stays reserved until its own exact ack, a proven
             # not-sent/not-started outcome or a committed transition.
-            attempt('urgent', 1, STEER_LEASE, unsteered[0])
+            steer_token = unsteered[0]
+            if observed['drain_pending_before'] is not None:
+                newer = [token for token, written in unsteered_times if written > observed['drain_pending_before']]
+                if newer:
+                    steer_token = newer[0]
+            attempt('urgent', 1, STEER_LEASE, steer_token)
             return result
         # One fetch drains all pending notes; every arrival coalesces into this ring.
         attempt('first', 1, base)

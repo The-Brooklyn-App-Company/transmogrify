@@ -45,6 +45,12 @@ class MailCheck(unittest.TestCase):
             return rc
         return M.check(self.root, now=now, push=push, lane=lane)
 
+    def open_episode(self, lane='alpha', now=NOW):
+        """Open an overdue episode 10 minutes before `now`; verify no premature push."""
+        before = len(self.pushes)
+        self.run_check(lane=lane, now=now - dt.timedelta(seconds=M.EPISODE_PUSH_SECONDS))
+        self.assertEqual(len(self.pushes), before)
+
     def state(self, lane='alpha'):
         return json.loads((self.root / 'inbox/state' / (lane + '.check.json')).read_text())
 
@@ -71,6 +77,7 @@ class MailCheck(unittest.TestCase):
     def test_thirty_one_minute_note_works_without_dispatcher_helpers_ledger_or_history(self):
         self.note(1860)
         (self.root/'inbox/logs/supervise-pause').touch()
+        self.open_episode()
         self.assertTrue(self.run_check()['ok'])
         self.assertEqual(len(self.pushes), 1)
         self.assertEqual(self.state()['push_status'], 'accepted')
@@ -80,20 +87,28 @@ class MailCheck(unittest.TestCase):
 
     def test_read_clears_and_new_episode_can_alert(self):
         p = self.note(1860)
+        self.open_episode()
         self.run_check()
+        self.assertEqual(len(self.pushes), 1)
         sent = self.root/'inbox/sent/alpha'
         sent.mkdir(parents=True)
         p.rename(sent/p.name)
-        a = self.run_check()['lanes'][0]
-        self.assertEqual(a['alarm'], 'clear')
+        a = self.run_check(now=NOW+dt.timedelta(minutes=1))['lanes'][0]
+        self.assertEqual((a['alarm'], a['push']), ('clear', 'resolved'))
         self.assertFalse((self.root/'inbox/state/alpha.check.json').exists())
-        self.note(1860, name='new.md')
-        self.run_check()
         self.assertEqual(len(self.pushes), 2)
+        self.assertIn('Resolved', self.pushes[1])
+        self.note(1860, name='new.md', now=NOW+dt.timedelta(minutes=2))
+        self.run_check(now=NOW+dt.timedelta(minutes=2))
+        self.assertEqual(len(self.pushes), 2)
+        self.run_check(now=NOW+dt.timedelta(minutes=12))
+        self.assertEqual(len(self.pushes), 3)
 
     def test_oracle_own_note_pushes_at_fifteen_without_recursive_note(self):
         self.note(900, lane='oracle')
         self.run_check(lane='oracle')
+        self.assertEqual(self.pushes, [])
+        self.run_check(lane='oracle', now=NOW+dt.timedelta(minutes=10))
         self.assertEqual(len(self.pushes), 1)
         self.assertEqual(len(list((self.root/'inbox/oracle').glob('*.md'))), 1)
 
@@ -110,15 +125,18 @@ class MailCheck(unittest.TestCase):
                         p.write_text('private')
                         os.utime(p,(now.timestamp()-1860,now.timestamp()-1860))
                         pushes=[]
+                        M.check(root,now=now-dt.timedelta(minutes=10),push=lambda m:pushes.append(m) or 0,lane='alpha')
+                        self.assertEqual(pushes,[])
                         M.check(root,now=now,push=lambda m:pushes.append(m) or 0,lane='alpha')
                         self.assertEqual(len(pushes),1 if expected or is_urgent else 0)
 
     def test_night_deferred_routine_push_occurs_once_at_seven(self):
-        night=dt.datetime(2020,12,2,6,59,tzinfo=M.ET)
+        night=dt.datetime(2020,12,2,6,50,tzinfo=M.ET)
         self.note(1860,now=night)
         self.run_check(now=night)
+        self.run_check(now=dt.datetime(2020,12,2,6,59,tzinfo=M.ET))
         self.assertEqual(self.pushes,[])
-        self.run_check(now=night+dt.timedelta(minutes=1))
+        self.run_check(now=dt.datetime(2020,12,2,7,0,tzinfo=M.ET))
         self.assertEqual(len(self.pushes),1)
 
     def test_valid_hold_remains_held_and_except_is_explicit(self):
@@ -299,6 +317,7 @@ class MailCheck(unittest.TestCase):
 
     def test_unknown_push_retries_after_five_minutes_until_accepted(self):
         self.note(1860)
+        self.open_episode()
         self.assertFalse(self.run_check(rc=3)['ok'])
         self.assertEqual(self.state()['push_status'],'unknown')
         self.run_check(now=NOW+dt.timedelta(seconds=299))
@@ -310,7 +329,7 @@ class MailCheck(unittest.TestCase):
         self.assertEqual(len(self.pushes),2)
 
     def test_legacy_interrupted_attempt_waits_five_minutes(self):
-        self.note(901);self.run_check()
+        self.note(901,now=NOW-dt.timedelta(minutes=10));self.open_episode()
         p=self.root/'inbox/state/alpha.check.json';s=self.state();s['push_status']='attempting';p.write_text(json.dumps(s))
         self.note(1860,name='second.md')
         self.assertFalse(self.run_check()['ok'])
@@ -323,6 +342,7 @@ class MailCheck(unittest.TestCase):
 
     def test_explicit_failed_push_retries_every_five_minutes_until_accepted(self):
         self.note(1860)
+        self.open_episode()
         for i in range(5):
             self.assertFalse(self.run_check(rc=2,now=NOW+dt.timedelta(minutes=5*i))['ok'])
         self.assertEqual(len(self.pushes),5)
@@ -384,6 +404,7 @@ class MailCheck(unittest.TestCase):
     def test_long_existing_and_noncanonical_note_basenames_are_counted(self):
         self.note(1860,name='20261202T000000Z-'+('a'*220)+'.md')
         self.note(1860,name='legacy note with spaces.md')
+        self.open_episode()
         a=self.run_check()['lanes'][0]
         self.assertEqual(a['unread'],2)
         self.assertEqual(a['overdue'],2)
@@ -430,6 +451,7 @@ class MailCheck(unittest.TestCase):
 
     def test_safe_push_exception_is_unknown_and_interval_limited(self):
         self.note(1860)
+        self.open_episode()
         def boom(message):self.pushes.append(message);raise TimeoutError('private provider detail')
         a=M.check(self.root,now=NOW,push=boom,lane='alpha')
         self.assertFalse(a['ok']);self.assertEqual(self.state()['push_status'],'unknown')
@@ -439,6 +461,7 @@ class MailCheck(unittest.TestCase):
 
     def test_attempt_time_is_durable_before_call_and_crash_retry_is_rate_limited(self):
         self.note(1860)
+        self.open_episode()
         def crash(message):
             s=self.state()
             self.assertEqual(s['push_status'],'attempting')
@@ -457,6 +480,7 @@ class MailCheck(unittest.TestCase):
 
     def test_ledger_failure_never_blocks_push_or_resets_accepted_custody(self):
         self.note(1860)
+        self.open_episode()
         with patch.object(M,'append_ledger',side_effect=PermissionError('private details')):
             a=self.run_check()
         self.assertFalse(a['ok'])
@@ -470,6 +494,7 @@ class MailCheck(unittest.TestCase):
     def test_unknown_retry_obeys_night_urgency_and_resumes_in_daytime(self):
         night=dt.datetime(2020,12,2,22,55,tzinfo=M.ET)
         self.note(1860,now=night)
+        self.open_episode(now=night)
         self.run_check(now=night,rc=3)
         self.run_check(now=night+dt.timedelta(minutes=5))
         self.assertEqual(len(self.pushes),1)
@@ -497,7 +522,9 @@ class MailCheck(unittest.TestCase):
                 from types import SimpleNamespace
                 return SimpleNamespace(st_mtime=NOW.timestamp()+600,st_birthtime=NOW.timestamp()-1860)
             return st
-        with patch.object(M,'regular',side_effect=stat_with_birth):a=self.run_check()
+        with patch.object(M,'regular',side_effect=stat_with_birth):
+            self.open_episode()
+            a=self.run_check()
         self.assertEqual(a['lanes'][0]['overdue'],1)
         self.assertEqual(len(self.pushes),1)
         def stat_without_birth(p):
@@ -511,6 +538,7 @@ class MailCheck(unittest.TestCase):
 
     def test_push_helper_timeout_is_bounded_and_becomes_retryable_unknown(self):
         self.note(1860)
+        self.open_episode()
         with patch.dict(os.environ,{'AO_MAIL_PUSH':'/synthetic/push'}), patch.object(M.subprocess,'run',side_effect=subprocess.TimeoutExpired('helper',60)) as run:
             a=M.check(self.root,now=NOW,lane='alpha')
         self.assertFalse(a['ok']);self.assertEqual(self.state()['push_status'],'unknown')
@@ -539,6 +567,7 @@ class MailCheck(unittest.TestCase):
 
     def test_actual_attempt_clock_is_per_lane_and_outcomes_are_actual_time(self):
         self.note(1860,lane='alpha');self.note(1860,lane='beta')
+        self.open_episode(lane='alpha');self.open_episode(lane='beta')
         clock=[NOW];attempts=[]
         def push(message):
             lane='alpha' if 'lane alpha;' in message else 'beta'
@@ -565,6 +594,7 @@ class MailCheck(unittest.TestCase):
         start=dt.datetime(2020,12,2,22,59,tzinfo=M.ET)
         self.note(1860,lane='alpha',name='first--steer.md',now=start)
         self.note(1860,lane='beta',name='routine.md',now=start)
+        self.open_episode(lane='alpha',now=start);self.open_episode(lane='beta',now=start)
         clock=[start];calls=[]
         def push(message):
             calls.append(message);clock[0]+=dt.timedelta(minutes=1);return 3
@@ -594,12 +624,15 @@ class MailCheck(unittest.TestCase):
             self.assertEqual(self.pushes,[])
         self.run_check(now=NOW+dt.timedelta(minutes=6,seconds=59))
         self.assertEqual(self.pushes,[])
-        self.run_check(now=NOW+dt.timedelta(minutes=7))
+        self.run_check(now=NOW+dt.timedelta(minutes=11,seconds=59))
+        self.assertEqual(self.pushes,[])
+        self.run_check(now=NOW+dt.timedelta(minutes=12))
         self.assertEqual(len(self.pushes),1)
         self.assertEqual(len(list(state.parent.glob('alpha.check.json.bad-*'))),3)
 
     def test_heartbeat_exists_at_pass_start_before_slow_outbound_call(self):
         self.note(1860)
+        self.open_episode()
         clock=[NOW]
         seen=[]
         def push(message):
@@ -647,6 +680,96 @@ class MailCheck(unittest.TestCase):
         self.run_check(lane='alpha')
         M.publish_diagnostic(self.root,'watchdog',directory,NOW)
         self.assertEqual(list((self.root/'inbox/oracle').glob('*.md')),[])
+
+    def test_short_overdue_episode_clearing_after_two_minutes_never_pushes(self):
+        for lane, age in (('alpha', 1860), ('oracle', 900)):
+            with self.subTest(lane=lane):
+                self.tearDown_scenario()
+                note = self.note(age, lane=lane)
+                first = self.run_check(lane=lane, now=NOW)['lanes'][0]
+                self.assertEqual((first['alarm'], first['push'], first['push_deferred']),
+                                 ('open', 'none', 'episode-persistence'))
+                self.run_check(lane=lane, now=NOW + dt.timedelta(minutes=1))
+                self.assertEqual(self.pushes, [])
+                sent = self.root / 'inbox/sent' / lane
+                sent.mkdir(parents=True, exist_ok=True)
+                note.rename(sent / note.name)
+                cleared = self.run_check(lane=lane, now=NOW + dt.timedelta(minutes=2))['lanes'][0]
+                self.assertEqual((cleared['alarm'], cleared['push']), ('clear', 'none'))
+                self.assertEqual(self.pushes, [])
+                self.assertFalse((self.root / 'inbox/state' / (lane + '.check.json')).exists())
+
+    def test_persistent_episode_pushes_once_then_resolved_once_on_clear(self):
+        note = self.note(1860, lane='alpha')
+        self.run_check(lane='alpha', now=NOW)
+        self.run_check(lane='alpha', now=NOW + dt.timedelta(minutes=2))
+        self.run_check(lane='alpha', now=NOW + dt.timedelta(minutes=9, seconds=59))
+        self.assertEqual(self.pushes, [])
+        alert = self.run_check(lane='alpha', now=NOW + dt.timedelta(minutes=10))['lanes'][0]
+        self.assertEqual((alert['alarm'], alert['push']), ('open', 'accepted'))
+        self.assertEqual(len(self.pushes), 1)
+        self.assertIn('unresolved for lane alpha', self.pushes[0])
+        for minutes in (11, 20, 60):
+            self.run_check(lane='alpha', now=NOW + dt.timedelta(minutes=minutes))
+        self.assertEqual(len(self.pushes), 1)
+        sent = self.root / 'inbox/sent/alpha'
+        sent.mkdir(parents=True, exist_ok=True)
+        note.rename(sent / note.name)
+        cleared = self.run_check(lane='alpha', now=NOW + dt.timedelta(minutes=61))['lanes'][0]
+        self.assertEqual((cleared['alarm'], cleared['push']), ('clear', 'resolved'))
+        self.assertEqual(len(self.pushes), 2)
+        self.assertIn('Resolved', self.pushes[1])
+        self.assertIn('lane alpha', self.pushes[1])
+        self.assertFalse((self.root / 'inbox/state/alpha.check.json').exists())
+        for minutes in (62, 70):
+            again = self.run_check(lane='alpha', now=NOW + dt.timedelta(minutes=minutes))['lanes'][0]
+            self.assertEqual((again['alarm'], again['push']), ('clear', 'none'))
+        self.assertEqual(len(self.pushes), 2)
+
+    def test_resolved_push_retries_after_failure_or_crash_and_never_duplicates(self):
+        note = self.note(1860, lane='alpha')
+        self.open_episode()
+        self.run_check(now=NOW)
+        self.assertEqual(len(self.pushes), 1)
+        note.unlink()
+        # Crash mid-Resolved push leaves attempting custody durable and rate-limits retry.
+        def crash(message):
+            s = self.state()
+            self.assertEqual(s['resolved_status'], 'attempting')
+            raise SystemExit('simulated crash')
+        with self.assertRaises(SystemExit):
+            M.check(self.root, now=NOW + dt.timedelta(minutes=1), push=crash, lane='alpha')
+        self.assertFalse(self.run_check(now=NOW + dt.timedelta(minutes=5, seconds=59))['ok'])
+        self.assertEqual(len(self.pushes), 1)
+        self.assertFalse(self.run_check(rc=2, now=NOW + dt.timedelta(minutes=6))['ok'])
+        self.assertEqual(len(self.pushes), 2)
+        self.assertEqual(self.state()['resolved_status'], 'failed')
+        # Reopening before retry clears resolved_status without repeating the alert push.
+        note2 = self.note(1860, name='reopened.md', now=NOW + dt.timedelta(minutes=7))
+        self.run_check(now=NOW + dt.timedelta(minutes=7))
+        self.assertEqual(len(self.pushes), 2)
+        self.assertNotIn('resolved_status', self.state())
+        note2.unlink()
+        # Clearing again succeeds once; ledger failure after unlink never causes a repeat.
+        with patch.object(M, 'append_ledger', side_effect=PermissionError('ledger down')):
+            res = self.run_check(now=NOW + dt.timedelta(minutes=8))
+        self.assertFalse(res['ok'])
+        self.assertEqual(len(self.pushes), 3)
+        self.assertIn('Resolved', self.pushes[2])
+        self.assertFalse((self.root / 'inbox/state/alpha.check.json').exists())
+        self.assertTrue(self.run_check(now=NOW + dt.timedelta(minutes=20))['ok'])
+        self.assertEqual(len(self.pushes), 3)
+
+    def test_hold_review_only_episode_persisting_and_clearing_never_pushes(self):
+        note = self.note(1860)
+        hold = self.hold_owned('test-owner', NOW - dt.timedelta(hours=1), 'hold-alpha.json')
+        for minutes in (0, 10, 25):
+            self.run_check(now=NOW + dt.timedelta(minutes=minutes))
+        hold.unlink()
+        note.unlink()
+        cleared = self.run_check(now=NOW + dt.timedelta(minutes=26))['lanes'][0]
+        self.assertEqual((cleared['alarm'], cleared['push']), ('clear', 'none'))
+        self.assertEqual(self.pushes, [])
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

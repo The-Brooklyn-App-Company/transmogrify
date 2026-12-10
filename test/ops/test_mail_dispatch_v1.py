@@ -752,5 +752,58 @@ class Dispatch(unittest.TestCase):
                          ('queue','steer','queue-only-no-steer-or-approval-turn',D.STEER_LEASE,2))
         self.assertEqual([c[1] for c in self.adapter.calls],['queue','queue'])
 
+    def test_same_minute_queue_then_steer_replay_emits_two_rings(self):
+        # Synthetic 17:00-17:03Z replay on lane "alpha": a queue note is rung,
+        # then a steer note arrives within the same minute while the queue ring
+        # is still pending -> two rings (queue, then steer), steer never folded.
+        for provider in ('codex', 'claude'):
+            with self.subTest(provider=provider):
+                self.setUp()
+                self.row['active_provider'] = provider
+                self.write_table()
+                base = dt.datetime(2026, 12, 7, 17, 0, tzinfo=dt.timezone.utc)
+                q_at = base + dt.timedelta(seconds=5)
+                q = M.send(self.root, 'alpha', 'oracle', 'Routine update', 'queue body', now=q_at)
+                os.utime(self.root/'inbox/alpha'/q['filename'], (q_at.timestamp(), q_at.timestamp()))
+                r1 = D.dispatch(self.root, lane='alpha', now=base + dt.timedelta(seconds=15),
+                                adapter_factory=lambda *a: self.adapter)['lanes'][0]
+                self.assertEqual([(a['class'], a['mode'], a['ring']) for a in r1['attempts']], [('first', 'queue', 1)])
+                s_at = base + dt.timedelta(seconds=40)
+                s = M.send(self.root, 'alpha', 'oracle', 'Urgent redirect', 'steer body', steer=True, now=s_at)
+                os.utime(self.root/'inbox/alpha'/s['filename'], (s_at.timestamp(), s_at.timestamp()))
+                r2 = D.dispatch(self.root, lane='alpha', now=base + dt.timedelta(minutes=1),
+                                adapter_factory=lambda *a: self.adapter)['lanes'][0]
+                self.assertEqual([(a['class'], a['mode'], a['ring']) for a in r2['attempts']], [('urgent', 'steer', 2)])
+                # Subsequent ticks within the 17:00-17:03Z window emit no extra rings.
+                for minute in (2, 3):
+                    later = D.dispatch(self.root, lane='alpha', now=base + dt.timedelta(minutes=minute),
+                                       adapter_factory=lambda *a: self.adapter)['lanes'][0]
+                    self.assertEqual((later['attempts'], later['reason']), ([], 'ring-lease-active'))
+                self.assertEqual([(c[1], c[2].endswith('--ring 1'), c[2].endswith('--ring 2')) for c in self.adapter.calls],
+                                 [('queue', True, False), ('steer', False, True)])
+                attempts = [(e['note'], json.loads(e['detail'])['class'], json.loads(e['detail'])['mode'],
+                             json.loads(e['detail'])['ring'])
+                            for e in M.ledger_events(self.root) if e['event'] == 'ring-attempt']
+                self.assertEqual(attempts, [(q['id'], 'first', 'queue', 1), (s['id'], 'urgent', 'steer', 2)])
+                custody = D.ring_history(M.ledger_events(self.root), L.resolve(L.read_lanes(self.table), 'alpha'))
+                self.assertEqual(sorted(r['ring'] for r in custody['reserved']), [1, 2])
+                self.assertEqual(custody['steered'], {s['id']})
+
+    def test_new_steer_behind_leftover_queue_note_is_not_delayed_by_drain_grace(self):
+        # Partial fetch leaves an older queue note unread while Ring 1 stays reserved;
+        # a brand-new steer note arriving after the prior ring must still get its own steer ring immediately.
+        p1 = self.send('x' * 20000)
+        q = self.send('y' * 20000)
+        for note in (p1, q):
+            os.utime(self.root/'inbox/alpha'/note['filename'], (NOW.timestamp(), NOW.timestamp()))
+        self.run_dispatch(5)
+        self.assertEqual(len(self.fetch()['read']), 1)  # partial manual fetch leaves q unread
+        s_at = NOW + dt.timedelta(seconds=40)
+        s = M.send(self.root, 'alpha', 'sender', 'urgent', 'steer now', steer=True, now=s_at)
+        os.utime(self.root/'inbox/alpha'/s['filename'], (s_at.timestamp(), s_at.timestamp()))
+        lane = self.run_dispatch(60)['lanes'][0]
+        self.assertEqual([(a['class'], a['mode'], a['ring']) for a in lane['attempts']], [('urgent', 'steer', 2)])
+        self.assertEqual([c[1] for c in self.adapter.calls], ['queue', 'steer'])
+
 
 if __name__=='__main__': unittest.main()

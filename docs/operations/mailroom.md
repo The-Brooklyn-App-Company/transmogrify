@@ -30,7 +30,9 @@ their own scope, then prove canonical delivery. Neither a rendered duty nor
 the host checklist claims v1 jobs are loaded or ready.
 
 The v1 watchdog (`mail check`) owns unread and hold deadlines. An overdue
-unheld note opens an Oracle note and, past its threshold, one push. A hold
+unheld note opens an Oracle note and, once both past its threshold and open for
+at least 10 minutes, one push, followed by a single "Resolved" push when that
+episode clears; self-clearing episodes under 10 minutes never push. A hold
 whose review date has passed opens the same Oracle note and, once per
 episode, a "Hold review due" note to the hold's owner lane (an existing lane
 inbox not under a lane-wide hold); it never pushes. An owner note left unread

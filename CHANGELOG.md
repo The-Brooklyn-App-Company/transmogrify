@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Update compatible site dependencies to published patched versions.
+
 - **14-day cap on new hold review dates** (K-07): `ops/mail hold`
   (`ops/lib/mail_cli.py`) now refuses `--review-at` dates more than 14 days
   after creation unless the caller passes a non-empty `--long-reason TEXT`

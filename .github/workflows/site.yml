@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Astro 7 requires Node >=22.12; the test runner strips TypeScript
+        # Astro 7.4 requires Node >=22.23.4; the test runner strips TypeScript
         # natively from 22.18 onward.
         node: [22, 24]
     steps:

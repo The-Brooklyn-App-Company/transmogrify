@@ -266,7 +266,27 @@ def claude_record(address, *, sessions=None, alive=None, metadata_only=False):
     return row
 
 
-def claude_send(record,text,*,sessions=None,socket_factory=socket.socket,sleep=time.sleep):
+# Display name on a direct peer-socket ring. Advisory text only, never authority, and
+# never a Mailroom, bridge or owner identity. A ring is per recipient lane and may
+# cover notes from several senders, so the sender lane is named only when the caller
+# passes exactly one valid lane key taken from a trusted route; never from note
+# content (a note's From: line is caller-asserted). Anything else, including no
+# sender, gets the neutral label. The dispatcher's adapter call (ring ADDRESS MODE
+# TEXT ATTEMPT) carries no sender, so its rings are neutral.
+DIRECT_LABEL = 'Mail (direct)'
+
+
+def direct_label(from_lanes=None):
+    if not isinstance(from_lanes, (list, tuple, set, frozenset)):
+        return DIRECT_LABEL
+    try:
+        lanes = {mail.key(lane) for lane in from_lanes}
+    except (TypeError, ValueError):
+        return DIRECT_LABEL
+    return 'Mail from '+lanes.pop()+' (direct)' if len(lanes) == 1 else DIRECT_LABEL
+
+
+def claude_send(record,text,*,from_lanes=None,sessions=None,socket_factory=socket.socket,sleep=time.sleep):
     # Reuse the exact existing peer-protocol auth/message framing; no transcript.
     sessions=sessions or Path.home()/'.claude/sessions'
     sock_path=record['messagingSocketPath']
@@ -274,8 +294,7 @@ def claude_send(record,text,*,sessions=None,socket_factory=socket.socket,sleep=t
     token=check.json_file(keyfile,limit=4096)['peerToken']
     if not isinstance(token,str) or not token:raise TransportError('peer-key')
     own=os.environ.get('CLAUDE_CODE_MESSAGING_SOCKET')
-    # Truthful mechanical sender: never a Mailroom, bridge or owner identity.
-    attrs=(' from='+quoteattr('uds:'+own) if own else '')+' from-name="Mail transport"'
+    attrs=(' from='+quoteattr('uds:'+own) if own else '')+' from-name='+quoteattr(direct_label(from_lanes))
     message={'msgV':1,'msg_id':str(uuid.uuid4()),'type':'user','priority':'next',
              'message':{'role':'user','content':'<cross-session-message'+attrs+'>\n'+text+'\n</cross-session-message>'}}
     if own:message['from']='uds:'+own
@@ -296,7 +315,9 @@ def claude_send(record,text,*,sessions=None,socket_factory=socket.socket,sleep=t
         channel.close()
 
 
-def claude_ring(root,address,mode,text,attempt,*,resolver=claude_record,sender=claude_send):
+def claude_ring(root,address,mode,text,attempt,*,resolver=claude_record,sender=claude_send,from_lanes=None):
+    # from_lanes: sender lane keys from a trusted route, for the direct-ring display name
+    # only (direct_label); it never changes routing, mode, holds or the fallback.
     validate(address,mode,text,attempt,'claude')
     if os.environ.get('AO_MAIL_CLAUDE_SOCKET') != 'socket':
         raise TransportError('socket-not-opted-in')
@@ -309,7 +330,7 @@ def claude_ring(root,address,mode,text,attempt,*,resolver=claude_record,sender=c
             if str(error)!='cold-target':raise
         else:
             try:
-                sender(record,text)
+                sender(record,text) if from_lanes is None else sender(record,text,from_lanes=from_lanes)
                 return {'path':'claude-socket','reason':'requested','fallback_count':0,'outcome':'submitted'}
             except TransportError as error:
                 if str(error)!='socket-connect':raise  # ambiguous write never causes another send in this call

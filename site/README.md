@@ -30,9 +30,9 @@ site/
 
 ## Requirements
 
-Node.js **22.18 or newer**. Astro 7 requires ≥ 22.12, and the test suite runs
-`.ts` files directly through Node's native type stripping, which is on by
-default from 22.18.
+Node.js **22.23.4 or newer**, which Astro 7.4 requires. (The test suite runs
+`.ts` files directly through Node's native type stripping, on by default from
+22.18.)
 
 ## Local development
 

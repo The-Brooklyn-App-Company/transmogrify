@@ -1143,6 +1143,16 @@ def codex_citation(w):
     return "%s; %s" % (w["date"], w["prov"])
 
 
+def codex_citations(words):
+    """Distinct citation lines for a grant in first-seen source order."""
+    out = []
+    for w in words:
+        c = codex_citation(w)
+        if c not in out:
+            out.append(c)
+    return out
+
+
 def shared_exclusions_text(src, key):
     bullets = shared_exclusions_for(src, key)
     return "\n".join(["## Shared exclusions", ""] + ["- " + b for b in bullets]) if bullets else ""
@@ -1160,7 +1170,7 @@ def codex_expected_clauses(src, reg, key):
         out.append({
             "id": g["id"],
             "title": g["title"],
-            "citations": [codex_citation(w) for w in g["words"]],
+            "citations": codex_citations(g["words"]),
             "expires": g["expires"],
             "sections": sections,
         })

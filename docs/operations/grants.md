@@ -72,9 +72,10 @@ consent). Afterwards, re-render by hand whenever the grants file changes.
      canonical grants file, and the citation-only operative clauses (with exact repeated restrictions factored by grant applicability)
      (`Allowed:`, `Limits:`, `Does NOT cover:`) of the live grants that name
      that actor. Full owner quote bodies stay verbatim in `GRANTS.md` (and
-     remain validated verbatim in each `Claude:` entry); Codex renders
-     date + provenance citations (`The owner's words (cited): ...`) instead
-     of repeating quote bodies, while keeping every applicable clause,
+     remain validated verbatim in each `Claude:` entry); Codex renders each
+     distinct date + provenance citation once per grant in source order
+     (`The owner's words (cited): ...`) instead of repeating quote bodies or
+     identical citation lines, while keeping every applicable clause,
      `[only: ...]` qualifier, and `@include` / `[no-include]` exclusion
      unchanged. A local policy replaces the default rather than adding to it
      (observed in the Codex 0.169.1 source, 2026-11-19), so the baseline is

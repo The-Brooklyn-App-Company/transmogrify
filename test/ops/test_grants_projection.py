@@ -65,6 +65,142 @@ class ProjectionTests(unittest.TestCase):
         self.assertNotEqual(g.sha(old), g.sha(new))
         self.assertNotIn('and tell me tomorrow.', new)
 
+    def test_identical_citations_dedupe_once_per_grant_preserving_order(self):
+        base_text = (ROOT / 'test/ops/fixtures/GRANTS.example.md').read_text()
+        word_a = '2026-01-02 | JOURNAL.md "2026-01-02 merges"'
+        word_b = '2026-01-05 | JOURNAL.md "2026-01-05 followup"'
+        word_c = '2026-01-08 | JOURNAL.md "2026-01-08 release"'
+        cit_a = '2026-01-02; JOURNAL.md "2026-01-02 merges"'
+        cit_b = '2026-01-05; JOURNAL.md "2026-01-05 followup"'
+        cit_c = '2026-01-08; JOURNAL.md "2026-01-08 release"'
+        old_word = '- words: %s | Merge your own reviewed pull requests once checks are green, and tell me after.' % word_a
+        new_words = '\n'.join([
+            old_word,
+            '- words: %s | Keep one reviewed pull request per merge.' % word_b,
+            '- words: %s | Report each completed merge in your next note.' % word_a,
+            '- words: %s | Release merges still wait for an explicit yes.' % word_c,
+            '- words: %s | Never skip green checks before merging.' % word_a,
+        ])
+        text_fixture = base_text.replace(old_word, new_words, 1)
+        old_claude = 'each at its reviewed head. Does NOT cover:'
+        new_claude = (
+            'each at its reviewed head ("Keep one reviewed pull request per merge."; '
+            '"Report each completed merge in your next note."; '
+            '"Release merges still wait for an explicit yes."; '
+            '"Never skip green checks before merging."). Does NOT cover:'
+        )
+        text_fixture = text_fixture.replace(old_claude, new_claude, 1)
+        # Add the same citation A to cheap-calls to prove dedupe is per grant, not global.
+        old_cheap = '- words: 2026-01-03 | JOURNAL.md "2026-01-03 spend" | You can run paid calls under a dollar each without asking, as long as you report them.'
+        text_fixture = text_fixture.replace(
+            old_cheap,
+            old_cheap + '\n- words: %s | Small fixture runs stay under a dollar too.' % word_a,
+            1,
+        ).replace(
+            'reported in the next brief. Does NOT cover: one dollar',
+            'reported in the next brief ("Small fixture runs stay under a dollar too."). Does NOT cover: one dollar',
+            1,
+        )
+        src = g.validate(g.parse_text(text_fixture), self.reg)
+        before = copy.deepcopy(src)
+        rendered, _ = g.codex_grants_text(src, self.reg, 'alpha')
+        block, _, _ = g.codex_agents_block(src, self.reg, 'alpha')
+        policy, _ = g.codex_policy(src, self.reg, 'alpha', self.base)
+        self.assertEqual(src, before)
+        self.assertEqual(len(src['grants'][0]['words']), 5)
+
+        chunks = re.split(r'^### Grant `([^`]+)`: [^\n]+\n', rendered, flags=re.M)
+        by_grant = dict(zip(chunks[1::2], chunks[2::2]))
+        def cited_lines(chunk):
+            lines = chunk.splitlines()
+            start = lines.index("The owner's words (cited):") + 1
+            out = []
+            for line in lines[start:]:
+                if not line:
+                    break
+                out.append(line)
+            return out
+
+        want_merges = ['- (' + cit_a + ')', '- (' + cit_b + ')', '- (' + cit_c + ')']
+        self.assertEqual(cited_lines(by_grant['own-merges']), want_merges)
+        self.assertEqual(
+            cited_lines(by_grant['cheap-calls']),
+            ['- (2026-01-03; JOURNAL.md "2026-01-03 spend")', '- (' + cit_a + ')'],
+        )
+        self.assertEqual(block.count('- (' + cit_a + ')'), 2)
+        self.assertEqual(policy.count('- (' + cit_a + ')'), 2)
+        self.assertEqual(g.codex_expected_clauses(src, self.reg, 'alpha')[0]['citations'], [cit_a, cit_b, cit_c])
+
+        # Verifier refuses reinserted duplicate or reordered citation lines.
+        duplicated = rendered.replace('- (' + cit_a + ')\n', '- (' + cit_a + ')\n- (' + cit_a + ')\n', 1)
+        with self.assertRaises(g.Fail):
+            g.verify_codex_clauses(src, self.reg, 'alpha', duplicated)
+        reordered = rendered.replace(
+            '- (' + cit_b + ')\n- (' + cit_c + ')',
+            '- (' + cit_c + ')\n- (' + cit_b + ')',
+            1,
+        )
+        with self.assertRaises(g.Fail):
+            g.verify_codex_clauses(src, self.reg, 'alpha', reordered)
+
+    def test_citation_dedupe_byte_savings_and_sha_invalidation(self):
+        base_text = (ROOT / 'test/ops/fixtures/GRANTS.example.md').read_text()
+        word_a = '2026-01-02 | JOURNAL.md "2026-01-02 merges"'
+        cit_a = '2026-01-02; JOURNAL.md "2026-01-02 merges"'
+        old_word = '- words: %s | Merge your own reviewed pull requests once checks are green, and tell me after.' % word_a
+        triple_words = '\n'.join([
+            old_word,
+            '- words: %s | Second quote from the same journal entry.' % word_a,
+            '- words: %s | Third quote from the same journal entry.' % word_a,
+        ])
+        triple_text_src = base_text.replace(old_word, triple_words, 1).replace(
+            'each at its reviewed head. Does NOT cover:',
+            'each at its reviewed head ("Second quote from the same journal entry."; '
+            '"Third quote from the same journal entry."). Does NOT cover:',
+            1,
+        )
+        single_src = g.validate(g.parse_text(base_text), self.reg)
+        triple_src = g.validate(g.parse_text(triple_text_src), self.reg)
+
+        single_rendered, _ = g.codex_grants_text(single_src, self.reg, 'alpha')
+        triple_rendered, _ = g.codex_grants_text(triple_src, self.reg, 'alpha')
+        dup_line = '- (' + cit_a + ')\n'
+        expected_saving = 2 * len(dup_line.encode('utf-8'))
+        undeduplicated = triple_rendered.replace(dup_line, dup_line * 3, 1)
+
+        self.assertEqual(triple_rendered.count('- (' + cit_a + ')'), 1)
+        self.assertEqual(len(undeduplicated.encode('utf-8')) - len(triple_rendered.encode('utf-8')), expected_saving)
+        self.assertEqual(len(triple_rendered.encode('utf-8')), len(single_rendered.encode('utf-8')))
+        self.assertEqual(
+            g.plan_codex_target(triple_src, self.reg, 'alpha')['grants_bytes'],
+            len(single_rendered.encode('utf-8')),
+        )
+        self.assertEqual(
+            g.build_report(triple_src, self.reg)['lanes']['alpha']['codex_grant_text_bytes'],
+            len(single_rendered.encode('utf-8')),
+        )
+        with self.assertRaises(g.Fail):
+            g.verify_codex_clauses(triple_src, self.reg, 'alpha', undeduplicated)
+
+        # Source digest still invalidates rendered policy and AGENTS block when a deduplicated quote changes.
+        single_policy, _ = g.codex_policy(single_src, self.reg, 'alpha', self.base)
+        triple_policy, _ = g.codex_policy(triple_src, self.reg, 'alpha', self.base)
+        single_block, _, _ = g.codex_agents_block(single_src, self.reg, 'alpha')
+        triple_block, _, _ = g.codex_agents_block(triple_src, self.reg, 'alpha')
+        self.assertNotEqual(g.sha(triple_policy), g.sha(single_policy))
+        self.assertNotEqual(g.sha(triple_block), g.sha(single_block))
+
+        edited_src = g.validate(
+            g.parse_text(triple_text_src.replace('Third quote from the same journal entry.', 'Third quote revised for audit.')),
+            self.reg,
+        )
+        edited_rendered, _ = g.codex_grants_text(edited_src, self.reg, 'alpha')
+        edited_policy, _ = g.codex_policy(edited_src, self.reg, 'alpha', self.base)
+        edited_block, _, _ = g.codex_agents_block(edited_src, self.reg, 'alpha')
+        self.assertEqual(len(edited_rendered.encode('utf-8')), len(triple_rendered.encode('utf-8')))
+        self.assertNotEqual(g.sha(edited_policy), g.sha(triple_policy))
+        self.assertNotEqual(g.sha(edited_block), g.sha(triple_block))
+
     def test_factoring_preserves_each_actor_clause_order_and_reference_applicability(self):
         src = copy.deepcopy(self.src)
         repeated = 'Keep this exact synthetic restriction and its exceptions. ' * 12

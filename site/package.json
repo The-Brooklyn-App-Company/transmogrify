@@ -32,6 +32,6 @@
     "@astrojs/check": "0.9.12",
     "esbuild": "0.28.2",
     "linkedom": "0.18.15",
-    "typescript": "5.9.3"
+    "typescript": "7.0.2"
   }
 }

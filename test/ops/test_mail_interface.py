@@ -211,5 +211,130 @@ class MailInterface(unittest.TestCase):
             rendered = M.oracle_preview(raw, len(raw), 'alpha', token)
             self.assertIn(b'Legacy or nonconforming', rendered)
 
+    def _add_bridge_row(self):
+        rows = L.read_lanes(self.table)
+        rows['bridge-claude'] = dict(zip(L.FIELDS, (
+            'bridge-claude', 'Relay Host', '/synthetic/bridge', 'bridge', 'claude',
+            'local_99999999-9999-4999-8999-999999999999', '', '', 1)))
+        self.table.write_bytes(L.encode_lanes(rows))
+
+    def test_bridge_note_lint_table(self):
+        self._add_bridge_row()
+        def note(sender, summary, *, needs='none', bullet=None):
+            lines = [sender + ' → alpha: ' + summary, 'Needs: ' + needs,
+                     'Stage: working — seen: lease expired']
+            if bullet:
+                lines.append(bullet)
+            lines.append('Evidence: records/dispatch.json')
+            return '\n'.join(lines) + '\n'
+
+        refused_cases = [
+            ('imperative-click-approve', 'bridge-antigravity', 'Stall',
+             note('bridge-antigravity', 'Click Approve on the pending prompt.')),
+            ('imperative-tap-allow-bullet', 'bridge-antigravity', 'Stall',
+             note('bridge-antigravity', 'Lane alpha is stalled.', bullet='- Tap Allow in the permission dialog.')),
+            ('imperative-press-confirm', 'bridge-claude', 'Stall',
+             note('bridge-claude', 'Please press the Confirm button.')),
+            ('imperative-click-quoted', 'bridge-codex', 'Stall',
+             note('bridge-codex', 'Please click "Approve" to unblock the lane.')),
+            ('imperative-press-control-numbered', 'Bridge', 'Stall',
+             note('Bridge', 'Lane alpha is waiting.', bullet='1. Press the on-screen control in the modal.')),
+            ('imperative-approve-prompt-by-role-name', 'Relay Host', 'Stall',
+             note('Relay Host', 'Approve the pending native prompt.')),
+            ('imperative-allow-dialog-bullet', 'mailroom-agy', 'Stall',
+             note('mailroom-agy', 'Lane alpha is waiting.', bullet='- Please allow the pending permission dialog.')),
+            ('imperative-accept-permission', 'bridge-claude', 'Stall',
+             note('bridge-claude', 'Accept the pending permission in the app.')),
+            ('needs-unblock-click', 'bridge-codex', 'Stall',
+             note('bridge-codex', 'Lane alpha is stalled.', needs='unblock: click Approve')),
+            ('needs-decision-allow-prompt', 'bridge-antigravity', 'Stall',
+             note('bridge-antigravity', 'Lane alpha is stalled.', needs='decision: allow the pending native prompt')),
+            ('imperative-topic-click', 'bridge-antigravity', 'Click the Allow button',
+             note('bridge-antigravity', 'Lane alpha is stalled.')),
+        ]
+        self.assertGreaterEqual(len(refused_cases), 8)
+        for name, sender, topic, body in refused_cases:
+            with self.subTest(case=name):
+                proc = self.cli('send', 'alpha', '--from', sender, '--topic', topic,
+                                body=body.encode(), check=False)
+                self.assertEqual(proc.returncode, 1, proc.stderr.decode())
+                self.assertIn('non-mail native actions', json.loads(proc.stderr)['message'])
+                with self.assertRaisesRegex(ValueError, 'non-mail native actions'):
+                    M.send(self.root, 'alpha', sender, topic, body, now=NOW)
+        self.assertEqual(self.unread('alpha'), [])
+
+        accepted_cases = [
+            ('factual-could-not-open-app', 'bridge-antigravity', 'Stall status',
+             note('bridge-antigravity', 'Lane alpha could not open the app.')),
+            ('factual-waiting-approval-prompt', 'bridge-antigravity', 'Stall status',
+             note('bridge-antigravity', 'The target is waiting on an approval prompt.')),
+            ('factual-window-closed', 'bridge-claude', 'Stall status',
+             note('bridge-claude', 'The session window was closed.')),
+            ('factual-stall-needs-none', 'bridge-antigravity', 'Stall status',
+             note('bridge-antigravity', 'Conversation stalled after lease expiry.',
+                  needs='none', bullet='- No ring sent; unread mail remains queued.')),
+            ('factual-owner-click-prose', 'bridge-codex', 'Stall status',
+             note('bridge-codex', 'Lane alpha is stalled.',
+                  bullet='- Waiting for the owner to click Approve on the pending prompt.')),
+            ('factual-owner-did-not-approve', 'Relay Host', 'Stall status',
+             note('Relay Host', 'Lane alpha is stalled.',
+                  bullet='- Owner did not approve the pending permission dialog before timeout.')),
+            ('factual-needs-decision-mentioning-prompt', 'bridge-claude', 'Stall status',
+             note('bridge-claude', 'Lane alpha is stalled.',
+                  needs='decision: reassign task or wait while alpha is waiting on an approval prompt')),
+            ('factual-needs-unblock-closed-window', 'bridge-codex', 'Stall status',
+             note('bridge-codex', 'Lane alpha is stalled.',
+                  needs='unblock: inspect why the session window was closed')),
+            ('neutral-non-ui-approve-pr', 'bridge-antigravity', 'Release',
+             note('bridge-antigravity', 'Approve the PR after checks pass.',
+                  needs='decision: approve the release checklist')),
+            ('neutral-non-ui-accept-handoff', 'mailroom-codex', 'Handoff',
+             note('mailroom-codex', 'Accept the handoff receipt and allow the queue to drain.')),
+            ('neutral-prohibition-do-not-click', 'Bridge', 'Policy',
+             note('Bridge', 'Do not click Approve from an automated lane.')),
+            ('non-bridge-operator-refused-wording', 'alpha', 'UI test',
+             note('alpha', 'Click Approve on the pending prompt.',
+                  needs='unblock: approve the pending permission dialog')),
+            ('non-bridge-oracle-refused-wording', 'oracle', 'UI test',
+             note('oracle', 'Please tap Allow on the staging dialog.',
+                  needs='unblock: click Approve')),
+        ]
+        self.assertGreaterEqual(len(accepted_cases), 10)
+        for index, (name, sender, topic, body) in enumerate(accepted_cases, start=1):
+            with self.subTest(case=name):
+                proc = self.cli('send', 'alpha', '--from', sender, '--topic', topic,
+                                body=body.encode(), check=True)
+                self.assertEqual(json.loads(proc.stdout)['lane'], 'alpha')
+                self.assertEqual(len(self.unread('alpha')), index)
+
+    def test_bridge_note_lint_runs_once_per_send(self):
+        self._add_bridge_row()
+        factual = ('bridge-antigravity → alpha: Lane alpha could not open the app.\n'
+                   'Needs: none\nStage: working — seen: lease expired\nEvidence: records/dispatch.json\n')
+        refused = ('bridge-antigravity → alpha: Click Approve on the pending prompt.\n'
+                   'Needs: none\nStage: working — seen: lease expired\nEvidence: records/dispatch.json\n')
+        with patch.object(M, 'lint_bridge_note', wraps=M.lint_bridge_note) as spy:
+            M.send(self.root, 'alpha', 'bridge-antigravity', 'Status', factual, now=NOW)
+            self.assertEqual(spy.call_count, 1)
+            spy.reset_mock()
+            with patch('sys.stdin', io.StringIO(factual)), patch('sys.stdout', io.StringIO()), patch('sys.stderr', io.StringIO()):
+                rc = M.main(['--root', str(self.root), 'send', 'alpha', '--from', 'bridge-antigravity', '--topic', 'Status'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(spy.call_count, 1)
+            spy.reset_mock()
+            before = self.unread('alpha')
+            with patch('sys.stdin', io.StringIO(refused)), patch('sys.stdout', io.StringIO()), patch('sys.stderr', io.StringIO()) as err:
+                rc = M.main(['--root', str(self.root), 'send', 'alpha', '--from', 'bridge-antigravity', '--topic', 'Stall'])
+            self.assertEqual(rc, 1)
+            self.assertIn('non-mail native actions', json.loads(err.getvalue())['message'])
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(self.unread('alpha'), before)
+            spy.reset_mock()
+            with M.lane_lock(self.root, 'alpha'):
+                with self.assertRaisesRegex(ValueError, 'non-mail native actions'):
+                    M._send_locked(self.root, 'alpha', 'bridge-antigravity', 'Stall', refused, now=NOW)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(self.unread('alpha'), before)
+
 
 if __name__ == '__main__': unittest.main()

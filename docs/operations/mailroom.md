@@ -465,6 +465,18 @@ at most six top-level bullets. Validation checks structure and byte bounds;
 a source tuple, header or body claim supplies no authentication or authority.
 The complete original body remains in the durable note and receipt.
 
+Bridge and Mailroom senders (rows with role `bridge` in `LANES.tsv`, or
+`bridge` / `mailroom` sender labels) pass an additional send-path lint before
+publication: notes containing imperative lines that tell the recipient to
+click, tap, or press an on-screen control or to approve, allow, or accept a
+pending native prompt, dialog, or permission—or `Needs: unblock:` /
+`Needs: decision:` lines asking for such a click or approval—are refused before
+any inbox write. Factual Bridge status and stall reports (for example, that a
+lane could not open an app, is waiting on an approval prompt, or had its
+session window closed, with `Needs: none` or a non-click decision) and notes
+from non-Bridge senders remain accepted. This lint is a mechanical send-path
+guard, not sender authentication or a semantic classifier.
+
 For the configured Oracle lane, `mail next` prints the stable Note-ID and only
 the first three body lines. Legacy/nonconforming notes print bounded factual
 metadata and an explicit lookup pointer. It still flushes before archiving,

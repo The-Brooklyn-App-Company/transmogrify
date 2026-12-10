@@ -33,8 +33,5 @@
     "esbuild": "0.28.2",
     "linkedom": "0.18.15",
     "typescript": "5.9.3"
-  },
-  "overrides": {
-    "sharp": "0.35.5"
   }
 }

@@ -15,7 +15,8 @@ and native tool admission.
 
 - `ops/lib/mail_switch.py` makes no native app, UI, provider CLI or network
   calls. It writes only the existing resumable checklist
-  (`inbox/logs/switch-<lane>.state`), the strict route table (`LANES.tsv`), the
+  (`inbox/logs/switch-<lane>.state`) and, after an inverse, its archived sibling
+  (`inbox/logs/switch-<lane>.inversed-<gen>-<digest>.state`), the strict route table (`LANES.tsv`), the
   Oracle keeper (`ORACLE-LOCK`) during paired primary switches, durable retired
   address custody (`inbox/logs/retired-addresses.tsv`) and canonical mail
   envelopes (`ops/lib/mail_cli.py`).
@@ -110,7 +111,8 @@ Creation readback requires exact fields `address`, `home`, `role`, `model`,
 non-primary switch (`version 1` or `version 4`) back to its recorded `from`
 route. It is never automatic: without `--inverse`, a switch back still refuses
 with `different-switch-open`. It adds no caller identity check: as for any
-switch, authority is whoever runs it with `--apply`, plus the existing guards.
+switch, caller authorization remains external; `--apply` enables mutation under
+the existing guards.
 
 - **Refused cases:** a primary lane or `version 5` checklist
   (`primary-switch-inverse-refused`, or the existing operator-only refusal when

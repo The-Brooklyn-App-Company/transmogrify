@@ -138,6 +138,7 @@ test('--all resumes only registry-owned active lanes', async (t) => {
     assert.equal(request.method, 'thread/resume');
     assert.equal(request.params.threadId, 'owned-thread');
     assert.equal(request.params.cwd, providerCwd(fixture));
+    assert.deepEqual(request.params.config, { sandbox_workspace_write: { writable_roots: [] } });
     return { result: {
       cwd: providerCwd(fixture),
       thread: { id: 'owned-thread', cwd: providerCwd(fixture), status: stopped },

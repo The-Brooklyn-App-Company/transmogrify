@@ -551,7 +551,16 @@ function updateLaneFromInspection(options, lane, inspected, env) {
   }, env);
 }
 
+// Codex adds a turn's writableRoots to the thread's configured writable roots,
+// and a turn cannot remove a configured root (measured on Codex 0.173 through
+// app-server: see docs/PROTOCOL.md). Every request that starts or loads a lane
+// thread sends this override so the thread itself has no configured roots.
+function seatOnlyConfig() {
+  return { sandbox_workspace_write: { writable_roots: [] } };
+}
+
 module.exports = {
+  seatOnlyConfig,
   UNDISPATCHED_RESUME_STATES,
   SOURCE_KINDS,
   RETIRED_STATES,

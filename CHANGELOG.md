@@ -8,8 +8,11 @@
   (`config.sandbox_workspace_write.writable_roots = []`), and every turn,
   including resume and recovery, sends an explicit seat-only policy. Worktree
   and external seats get no extra root; managed clones keep only their own
-  `.git` grant. A lane started before this change keeps its configured roots
-  until its app-server restarts.
+  `.git` grant. Measured on Codex 0.173.0-alpha.4.1: a turn writing to a
+  formerly configured root is refused. A thread that is already loaded (for
+  example, a lane started before this change) keeps its configured roots while
+  it stays loaded; restarting the app-server and resuming through Transmogrify
+  clears them.
 
 - Update compatible site dependencies to published patched versions.
 

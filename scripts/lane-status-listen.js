@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-const { runtimeUrl } = require('./lib/codex-runtime');
+const { runtimeUrl, seatOnlyConfig } = require('./lib/codex-runtime');
 
 // Wait for a status transition on exact registry-owned Codex lanes. `--all`
 // means every active lane bound to the selected runtime, never every thread
@@ -304,6 +304,8 @@ async function subscribeActiveThreads() {
       threadId: lane.providerId,
       cwd: lane.seat.path,
       excludeTurns: true,
+      // A thread that unloaded after the snapshot would otherwise reload its configured roots.
+      config: seatOnlyConfig(),
     });
     const thread = assertProviderSeat(lane, resumed, 'thread/resume', true);
     if (thread.id !== lane.providerId || !thread.status) {

@@ -49,7 +49,7 @@ const {
 const {
   TransmogrifyError, assertPendingMutation, assertProviderSeat, assertRuntimeIdentity,
   assertSeatIdentity, findTurnByClientMessage, inspectThread, markLaneDeliveryUnknown,
-  messageDigest, observedLaneState, ownedLane, readModelCatalog, runtimeUrl, turnReceiptVerificationBounds,
+  messageDigest, observedLaneState, ownedLane, readModelCatalog, runtimeUrl, seatOnlyConfig, turnReceiptVerificationBounds,
   updateLaneFromInspection, verifiedUserMessageTurnReceipt, withClient,
 } = require('./codex-runtime');
 const { reconcile, recover } = require('./codex-recover');
@@ -476,17 +476,10 @@ function completionWatch(ctx, client, threadId) {
   return completion;
 }
 
-// Codex adds a turn's writableRoots to the thread's configured writable roots;
-// a turn cannot remove a configured root (measured on Codex 0.173 through
-// app-server: see docs/PROTOCOL.md). So every thread/start and thread/resume
-// also sends a config override that empties the configured list, and the turn
-// policy then adds the only extra root a seat may have. Linked worktrees share
-// operator metadata, and external seats have no managed write grant. Only an
-// identity-checked managed clone may write its own .git.
-function seatOnlyConfig() {
-  return { sandbox_workspace_write: { writable_roots: [] } };
-}
-
+// Every thread/start and thread/resume sends seatOnlyConfig() (codex-runtime),
+// and the turn policy then adds the only extra root a seat may have. Linked
+// worktrees share operator metadata, and external seats have no managed write
+// grant. Only an identity-checked managed clone may write its own .git.
 function turnSandbox(seat) {
   const writableRoots = [];
   if (seat?.kind === 'clone' && seat.managed === true) {

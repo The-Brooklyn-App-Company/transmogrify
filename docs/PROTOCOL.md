@@ -288,19 +288,23 @@ external seats. An identity-checked managed clone instead grants exactly
 `.git/worktrees/<name>` stays read-only; the operator handles commits there.
 The temporary-directory defaults remain enabled.
 
-**Measured on Codex 0.173 (app-server).** A turn's `writableRoots` are added to
+**Measured on Codex 0.173.0-alpha.4.1 (app-server), 2026-12-10.** A turn's `writableRoots` are added to
 the thread's configured `sandbox_workspace_write.writable_roots`. A turn
 cannot remove a configured root: with one configured root, turns sending `[]`
 or a different root still wrote there. The thread-level `config` override
-empties the configured list: the thread then reports no writable roots, and a
-turn's own root (a managed clone's `.git`) still applies. `command/exec` with
-the same policy shape enforces exactly the roots it is given. After an
-app-server restart, a resumed thread reports the configured roots again unless
-`thread/resume` repeats the override. On a thread that is already loaded,
-`thread/resume` does not clear roots, so a lane started by an older adapter
-keeps its configured roots until that server restarts. Fake-client tests
-verify the request fields; the runtime behavior above came from a local probe,
-not from CI.
+empties the configured list, and the thread then reports no writable roots.
+With the override and the turn policy together, a command in a turn was
+refused when writing to the formerly configured root ("Operation not
+permitted"), while a write to the turn's own root (a managed clone's `.git`),
+or inside the seat, succeeded. `command/exec` with the same policy shape
+enforces exactly the roots it is given. A resumed thread reports the
+configured roots again unless `thread/resume` repeats the override. On a
+thread that is already loaded, `thread/resume` does not clear roots: they
+remain while it stays loaded. In the probe they cleared after the app-server
+restarted and the thread was resumed with the override. This applies to a lane
+started by an older adapter, and to any lane another client loads without the
+override. Fake-client tests verify the request fields; the runtime behavior
+above came from a local probe, not from CI.
 
 ### Unreceipted spawns
 

@@ -1400,11 +1400,15 @@ def split_managed(text):
     return "\n".join(lines), block
 
 
+def managed_header(key, policy, base, src):
+    return "# actor=%s policy_sha256=%s baseline_sha256=%s cli=%s source_sha256=%s" % (
+        key, sha(policy), base["sha"], base["cli"], src["sha"])
+
+
 def managed_block(key, policy, base, src):
     return "\n".join([
         BEGIN,
-        "# actor=%s policy_sha256=%s baseline_sha256=%s cli=%s source_sha256=%s" % (
-            key, sha(policy), base["sha"], base["cli"], src["sha"]),
+        managed_header(key, policy, base, src),
         "[auto_review]",
         "policy = " + toml_string(policy),
         END])
@@ -2140,6 +2144,8 @@ def codex_state(src, reg, key, resolve=True):
         if got != want:
             st["rendered"] = (False, "disk policy %s differs from the rendering %s (grants file or baseline changed?)" % (
                 short(sha(got)) if got else "undecodable", short(st["sha"])))
+        elif blk.split("\n", 2)[1] != managed_header(key, want, base, src):
+            st["rendered"] = (False, "stale header in %s (render again to refresh provenance)" % path)
         elif agents_disk is None or agents_blk is None:
             st["rendered"] = (False, "no managed GRANTS block in %s" % agents_path)
         elif agents_blk != want_agents_blk:

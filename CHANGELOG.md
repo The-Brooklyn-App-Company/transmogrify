@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Codex grants provenance check** (K-08, K-10): `grants.sh check` and
+  its gate refuse a stale, missing or malformed config provenance header,
+  even when the policy and managed `AGENTS.md` block still match. Re-rendering
+  restores the current header without changing the rendered format.
+
 - Update compatible site dependencies to published patched versions.
 
 - **14-day cap on new hold review dates** (K-07): `ops/mail hold`

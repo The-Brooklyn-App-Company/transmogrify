@@ -285,6 +285,44 @@ class ProjectionTests(unittest.TestCase):
         g.render_codex(self.src, self.reg, 'alpha', readback=False)
         self.assertEqual((self.home() / 'AGENTS.md').read_bytes(), snapshot)
 
+    def test_codex_state_refuses_header_drift_and_rerender_repairs_it(self):
+        g.render_codex(self.src, self.reg, 'alpha', readback=False)
+        path = self.home() / '.codex/config.toml'
+        original = path.read_text()
+        agents = (self.home() / 'AGENTS.md').read_bytes()
+        _, block = g.split_managed(original)
+        policy = g.block_policy(block)
+        header = block.split('\n')[1]
+        mutations = {
+            'stale source hash': header.replace(self.src['sha'], '0' * 64),
+            'missing source hash': re.sub(r' source_sha256=\S+', '', header),
+            'malformed source hash': re.sub(r'source_sha256=\S+', 'source_sha256=invalid', header),
+            'wrong actor': header.replace('actor=alpha', 'actor=beta'),
+            'stale policy hash': header.replace(g.sha(policy), '1' * 64),
+            'stale baseline hash': header.replace(self.base['sha'], '2' * 64),
+            'stale cli': header.replace('cli=fixture', 'cli=other'),
+            'missing header': None,
+        }
+        self.assertTrue(g.codex_state(self.src, self.reg, 'alpha', resolve=False)['rendered'][0])
+        for label, changed_header in mutations.items():
+            with self.subTest(label=label):
+                changed = original.replace(header + '\n', '' if changed_header is None else changed_header + '\n', 1)
+                self.assertNotEqual(changed, original)
+                path.write_text(changed)
+                self.assertEqual(g.block_policy(g.split_managed(changed)[1]), policy)
+                self.assertEqual((self.home() / 'AGENTS.md').read_bytes(), agents)
+                with patch.object(g, 'app_server_read') as readback:
+                    for resolve in (False, True):
+                        state = g.codex_state(self.src, self.reg, 'alpha', resolve=resolve)
+                        self.assertFalse(state['rendered'][0])
+                        self.assertIn('stale header', state['rendered'][1])
+                        self.assertEqual(state['resolved'][0], False if resolve else None)
+                    readback.assert_not_called()
+                g.render_codex(self.src, self.reg, 'alpha', readback=False)
+                self.assertEqual(path.read_text(), original)
+                self.assertEqual((self.home() / 'AGENTS.md').read_bytes(), agents)
+                self.assertTrue(g.codex_state(self.src, self.reg, 'alpha', resolve=False)['rendered'][0])
+
     def test_rerender_preserves_comment_and_table_after_managed_config_block(self):
         g.render_codex(self.src, self.reg, 'alpha', readback=False)
         path = self.home() / '.codex/config.toml'

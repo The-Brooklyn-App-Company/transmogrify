@@ -23,6 +23,8 @@ KEY = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,99}$')
 RESERVED = {'state', 'logs', 'sent', 'doorbell'}
 # Filename mode suffixes mail_cli may put on a note identity (MODES plus legacy suffixes); keep in step.
 NOTE_SUFFIXES = ('queue', 'steer', 'approve', 'inline')
+# Minimum open-episode duration before any phone push; self-clearing episodes under this never push.
+EPISODE_PUSH_SECONDS = 600
 
 
 def iso(value):
@@ -380,9 +382,12 @@ def validate_state(value, lane):
     status = value.get('push_status')
     if status not in ('none', 'attempting', 'accepted', 'failed', 'unknown', 'unconfigured'):
         raise ValueError('push custody invalid')
-    for field in ('push_at', 'push_attempt_at'):
+    for field in ('push_at', 'push_attempt_at', 'resolved_at', 'resolved_attempt_at'):
         if field in value:
             instant(value[field])
+    resolved_status = value.get('resolved_status', 'none')
+    if resolved_status not in ('none', 'attempting', 'failed', 'unknown'):
+        raise ValueError('resolved push custody invalid')
 
 
 def check(root, *, now=None, push=None, lane=None, clock=None):
@@ -460,14 +465,78 @@ def check(root, *, now=None, push=None, lane=None, clock=None):
             if diagnostic:
                 row['diagnostic'] = diagnostic
                 row['state_recovered'] = True
+            def record_push(event, detail, at):
+                try:
+                    append_ledger(root, at, lane, event, state['oracle_note'], detail)
+                except (OSError, ValueError):
+                    result['ok'] = False
+                    row['ledger'] = 'append-failed'
+                    row['ledger_diagnostic'] = publish_diagnostic(root, lane, config.inbox(root) / 'mail-ledger.tsv', now)
+            configured_push = push is not None or bool(os.environ.get('AO_MAIL_PUSH'))
             if not current['active']:
                 # Only open-alarm markers persist. Fetch/read is evidenced by the inbox becoming clear.
+                # An episode whose alert push was accepted sends one Resolved push on clear.
+                if state.get('active') and state.get('push_status') == 'accepted':
+                    resolved_status = state.get('resolved_status', 'none')
+                    if resolved_status != 'none' and 'resolved_attempt_at' not in state:
+                        state['resolved_attempt_at'] = state.get('resolved_at', iso(now))
+                    if resolved_status == 'attempting':
+                        state['resolved_status'] = 'unknown'
+                        atomic_json(path, state)
+                        record_push('push-outcome', 'resolved-unknown-interrupted', moment())
+                        resolved_status = 'unknown'
+                    stamps = [instant(state[k]) for k in ('resolved_attempt_at', 'resolved_at') if k in state]
+                    last_resolved = max(stamps) if stamps else None
+                    attempt_at = moment()
+                    interval_ready = last_resolved is None or (attempt_at - last_resolved).total_seconds() >= 300
+                    if not configured_push:
+                        if os.path.lexists(path):
+                            path.unlink()
+                            sync_dir(state_dir)
+                        row.update(alarm='clear', push='unconfigured',
+                                   push_configuration='not-configured; no outbound attempt or retry')
+                        result['lanes'].append(row)
+                        continue
+                    if resolved_status in ('none', 'failed', 'unknown') and interval_ready:
+                        state['resolved_status'] = 'attempting'
+                        state['resolved_attempt_at'] = iso(attempt_at)
+                        atomic_json(path, state)  # attempt timestamp survives a crash BEFORE the outbound call
+                        record_push('push-attempt', 'resolved-started', attempt_at)
+                        try:
+                            rc = (push or (lambda message: push_existing(root, message)))('Resolved: mail deadline cleared for lane ' + lane + '.')
+                        except Exception:
+                            rc = 3
+                        outcome_at = moment()
+                        if rc == 0:
+                            if os.path.lexists(path):
+                                path.unlink()
+                                sync_dir(state_dir)
+                            record_push('push-outcome', 'resolved-accepted', outcome_at)
+                            row.update(alarm='clear', push='resolved')
+                            result['lanes'].append(row)
+                            continue
+                        state['resolved_status'] = 'failed' if rc in (2, 4) else 'unknown'
+                        state['resolved_at'] = iso(outcome_at)
+                        atomic_json(path, state)
+                        record_push('push-outcome', 'resolved-' + state['resolved_status'], outcome_at)
+                        result['ok'] = False
+                        row.update(alarm='clear', push='resolved-' + state['resolved_status'])
+                        result['lanes'].append(row)
+                        continue
+                    if resolved_status in ('failed', 'unknown') and not interval_ready:
+                        row['push_retry_at'] = iso(last_resolved + dt.timedelta(minutes=5))
+                    result['ok'] = False
+                    row.update(alarm='clear', push='resolved-' + resolved_status)
+                    result['lanes'].append(row)
+                    continue
                 if os.path.lexists(path):
                     path.unlink()
                     sync_dir(state_dir)
                 row.update(alarm='clear', push='none')
                 result['lanes'].append(row)
                 continue
+            for field in ('resolved_status', 'resolved_attempt_at', 'resolved_at'):
+                state.pop(field, None)
             if not state.get('active'):
                 episode = uuid.uuid4().hex
                 state = {'version': 1, 'active': True, 'episode': episode, 'opened_at': iso(now),
@@ -522,13 +591,6 @@ def check(root, *, now=None, push=None, lane=None, clock=None):
                 state.setdefault('owners_notified', []).append(owner)
                 atomic_json(path, state)
             night = now.astimezone(ET).hour >= 23 or now.astimezone(ET).hour < 7
-            def record_push(event, detail, at):
-                try:
-                    append_ledger(root, at, lane, event, state['oracle_note'], detail)
-                except (OSError, ValueError):
-                    result['ok'] = False
-                    row['ledger'] = 'append-failed'
-                    row['ledger_diagnostic'] = publish_diagnostic(root, lane, config.inbox(root) / 'mail-ledger.tsv', now)
 
             status = state.get('push_status')
             if status not in ('none','unconfigured') and 'push_attempt_at' not in state:
@@ -545,16 +607,20 @@ def check(root, *, now=None, push=None, lane=None, clock=None):
             # Recheck source authority and night eligibility at this lane's actual attempt, not pass start.
             source_now = scan_lane(root, lane, attempt_at)
             attempt_night = attempt_at.astimezone(ET).hour >= 23 or attempt_at.astimezone(ET).hour < 7
-            unknown_due = (source_now['scan_errors'] or source_now['hold_metadata']) and (attempt_at - instant(state['opened_at'])).total_seconds() >= (900 if lane == config.oracle_key() else 1800) and (not attempt_night or source_now['unknown_urgent'])
-            eligible = source_now['push_due'] or unknown_due
+            episode_age = (attempt_at - instant(state['opened_at'])).total_seconds()
+            unknown_due = (source_now['scan_errors'] or source_now['hold_metadata']) and episode_age >= (900 if lane == config.oracle_key() else 1800) and (not attempt_night or source_now['unknown_urgent'])
+            due = source_now['push_due'] or unknown_due
+            persisted = episode_age >= EPISODE_PUSH_SECONDS
+            eligible = due and persisted
             interval_ready = last_attempt is None or (attempt_at - last_attempt).total_seconds() >= 300
             recovery_grace = recent_bad_state(state_dir, lane, attempt_at)
-            if eligible and recovery_grace:
+            if due and recovery_grace:
                 row['push_deferred'] = 'recent-state-recovery'
-            configured_push = push is not None or bool(os.environ.get('AO_MAIL_PUSH'))
+            elif due and not persisted:
+                row['push_deferred'] = 'episode-persistence'
             if status == 'unconfigured' and configured_push:
                 status=state['push_status']='none'
-            if eligible and not configured_push:
+            if due and not configured_push:
                 state['push_status']='unconfigured'
                 row['push_configuration']='not-configured; no outbound attempt or retry'
             elif eligible and not recovery_grace and status in ('none', 'failed', 'unknown') and interval_ready:

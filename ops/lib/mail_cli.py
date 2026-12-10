@@ -397,14 +397,60 @@ def approval_consume(root, envelope, *, now=None, **checks):
     return {'address': now_snapshot['address'], 'generation': now_snapshot['generation'], 'text': envelope['text']}
 
 
-def refuse_file_approval(root, lane, sender, body):
+BRIDGE_SENDER = re.compile(r'(?i)^(?:bridge|mailroom)(?:[-_/\s].*)?$')
+_IMPERATIVE_LEAD = (
+    r'(?im)^[ \t]*'
+    r'(?:[^→\n]+ → [^:→\n]+:[ \t]+|(?:[-*+]|[0-9]+[.)])[ \t]+)?'
+    r'(?:[A-Za-z0-9_-]+,[ \t]+)?(?:please[ \t]+)?'
+)
+_CLICK_CONTROL = (
+    r'(?:click|tap|press)[ \t]+(?:on[ \t]+)?(?:the[ \t]+)?'
+    r'(?:(?:native|pending|approval|permission|confirmation|in-app|desktop|ui|on-screen)[ \t]+)*'
+    r'(?:["\'`][^"\'`\n]{1,32}["\'`]'
+    r'|(?:approve|allow|accept|confirm|continue|proceed|run|ok|yes|deny|reject|dismiss|cancel)\b'
+    r'|(?:[A-Za-z0-9_-]+[ \t]+)?(?:button|control|prompt|dialog|modal|popup|banner|checkbox|toggle)\b)'
+)
+_APPROVE_PROMPT = (
+    r'(?:approve|allow|accept)[ \t]+(?:(?:the|this|that|a)[ \t]+)?'
+    r'(?:(?:pending|native|in-app|desktop|ui|approval|permission|confirmation|tool|command)[ \t]+)*'
+    r'(?:prompt|dialog|modal|permission)\b'
+)
+BRIDGE_NATIVE_ACTION_PATTERNS = (
+    re.compile(_IMPERATIVE_LEAD + _CLICK_CONTROL),
+    re.compile(_IMPERATIVE_LEAD + _APPROVE_PROMPT),
+    re.compile(r'(?im)^Needs:[ \t]*(?:unblock|decision):[^\n]*\b(?:' + _CLICK_CONTROL + '|' + _APPROVE_PROMPT + ')'),
+)
+
+
+def is_bridge_sender(lanes, sender):
+    """Identify Bridge/Mailroom senders by lane role or bridge/mailroom prefix."""
+    label = sender.strip() if isinstance(sender, str) else ''
+    if not label:
+        return False
+    folded = label.casefold()
+    for row in (lanes or {}).values():
+        if row.get('role') == 'bridge' and folded in (row['key'].casefold(), row['name'].casefold()):
+            return True
+    return bool(BRIDGE_SENDER.fullmatch(label))
+
+
+def lint_bridge_note(sender, body, *, topic='', lanes=None):
+    """Refuse Bridge notes explicitly asking a lane for non-mail native actions."""
+    if not is_bridge_sender(lanes, sender):
+        return
+    combined = ((topic + '\n' + body) if topic else body).replace('\r\n', '\n')
+    if any(pattern.search(combined) for pattern in BRIDGE_NATIVE_ACTION_PATTERNS):
+        raise ValueError('bridge notes may not ask a lane for non-mail native actions')
+
+
+def refuse_file_approval(root, lane, sender, body, *, lanes=None):
     """Keep the documented owner-approval shape off ordinary Oracle file mail.
 
     This is a routing guard, never sender authentication or a semantic permission classifier.
     The dedicated holder mode validates authority independently.
     """
     from mail_lanes import resolve
-    route = resolve(read_lanes(config.lanes(root)), lane)
+    route = resolve(read_lanes(config.lanes(root)) if lanes is None else lanes, lane)
     if (sender.strip().casefold() == config.oracle_key().casefold() and route['provider'] == 'codex'
             and re.search(r"(?i)(?:the owner's words\s*\(verbatim\)|owner[ ,(]+verbatim)", body)):
         raise ValueError('owner approvals require --holder-approval; ordinary file mail refused')
@@ -427,9 +473,11 @@ def send(root, lane, sender, topic, body, *, steer=False, now=None, reserved_ide
 
 def _send_locked(root, lane, sender, topic, body, *, steer=False, now=None, reserved_identity=None, route_claim=None):
     key(lane)
-    refuse_file_approval(root, lane, sender, body)
+    lanes = read_lanes(config.lanes(root))
+    refuse_file_approval(root, lane, sender, body, lanes=lanes)
     if not sender.strip() or not topic.strip() or any('\n' in x or '\r' in x for x in (sender, topic)):
         raise ValueError('from and topic must be nonempty single lines')
+    lint_bridge_note(sender, body, topic=topic, lanes=lanes)
     now = now or dt.datetime.now(check.UTC)
     token = reserved_identity or now.strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex
     if reserved_identity is not None and not re.fullmatch(r'[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}', reserved_identity):

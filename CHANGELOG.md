@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- **Bridge note send lint** (K-09, K-37): canonical mail send (`ops/lib/mail_cli.py`)
+  now refuses notes from Bridge/Mailroom senders (lanes with role `bridge` in
+  `LANES.tsv`, or `bridge`/`mailroom` sender labels) that contain imperative
+  lines telling a recipient to click, tap, or press an on-screen control or to
+  approve, allow, or accept a pending native prompt, dialog, or permission, or
+  `Needs: unblock:`/`Needs: decision:` lines requesting such a click or
+  approval, before any inbox write. Factual Bridge stall/status reports and
+  non-Bridge senders remain accepted
+  ([Mailroom](docs/operations/mailroom.md#concise-canonical-notes-and-explicit-lookup)).
+
 ## 2.2.1
 
 2026-12-09 patch release. The Mailroom v1 watchdog (`ops/lib/mail_check.py`)

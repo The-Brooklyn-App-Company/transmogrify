@@ -1,15 +1,63 @@
 # Changelog
 
-## Unreleased
+## 2.2.2
 
-- Update compatible site dependencies to published patched versions.
+2026-12-10 patch release. Site security dependency updates, a cap on long
+hold reviews, Mailroom watchdog push gating, a Bridge send lint, deduplicated
+Codex grant citations and one documentation rule. No runtime, Node.js 20
+package minimum or compatibility pin changes for the package; the site now
+needs Node.js 22.23.4 or newer to build. Installing or upgrading changes no
+authority, live client settings, grant policy, hooks or schedules.
 
+- **Site security dependency updates:** Astro 7.4.14, @astrojs/sitemap
+  3.7.6, @astrojs/check 0.9.12 and linkedom 0.18.15, which resolve sharp
+  0.35.5 and smol-toml 1.9.1. This fixes the site's open advisories for
+  astro, sharp and smol-toml, and the css-what advisories on its dev path.
+  esbuild is added as a site devDependency, which the updated build needs.
+  Three moderate css-what advisories remain under svgo (fixed only by
+  css-what 8, a major version that svgo 4.1.0 doesn't accept; the site
+  doesn't load svgo). The site's Node.js minimum is now 22.23.4, as Astro 7.4
+  requires. Page JavaScript grows 194 B (brotli) from Vite's larger
+  dynamic-import preload helper; performance budgets are refreshed.
 - **14-day cap on new hold review dates** (K-07): `ops/mail hold`
   (`ops/lib/mail_cli.py`) now refuses `--review-at` dates more than 14 days
   after creation unless the caller passes a non-empty `--long-reason TEXT`
   explaining why a longer hold is required, which is stored in the hold JSON
   as `long_reason`. Existing hold files and `ops/lib/mail_check.py`
   validation are unchanged.
+- Docs: an operator active on Claude must also be top-level, never nested
+  under the session that created it. The creator sets the registry title at
+  creation and detaches the new session at once
+  ([conventions](docs/operations/conventions.md#sidebar-and-titles)).
+- **Deduplicated Codex grant citations** (K-08, K-14, K-15): `ops/lib/grants.py`
+  renders each identical date + provenance citation line
+  (`- (date; provenance)`) once per grant in first-seen source order in Codex
+  `AGENTS.md` and `.codex/config.toml` `[auto_review]` projections, without
+  altering canonical `GRANTS.md` sources, `source_sha256` invalidation, or
+  Claude/Antigravity verbatim quote rendering
+  ([Grants](docs/operations/grants.md#rendering)).
+- **Mailroom watchdog episode push gating and Resolved push** (K-28, K-37):
+  `ops/lib/mail_check.py` requires an open overdue episode to persist for at
+  least 10 minutes (`EPISODE_PUSH_SECONDS = 600`) before sending its single
+  phone push; self-clearing episodes under that threshold never push. Once an
+  alert push is accepted for an episode, clearing that episode sends a single
+  crash-safe, retry-bounded "Resolved" push (never repeated while open or after
+  clear). Hold-review behavior from `2.2.1` is unchanged.
+- **Urgent steer behind partial-fetch leftovers** (K-28, K-37):
+  `ops/lib/mail_dispatch.py` evaluates `partial-fetch-drain-grace` for a
+  pending urgent `steer` ring against the unsteered urgent note timestamps so a
+  newly arrived steer note behind a reserved queue ring is not delayed behind
+  an older leftover queue note, and adds a same-minute queue-then-steer replay
+  fixture on synthetic lane `alpha`.
+- **Bridge note send lint** (K-09, K-37): canonical mail send (`ops/lib/mail_cli.py`)
+  now refuses notes from Bridge/Mailroom senders (lanes with role `bridge` in
+  `LANES.tsv`, or `bridge`/`mailroom` sender labels) that contain imperative
+  lines telling a recipient to click, tap, or press an on-screen control or to
+  approve, allow, or accept a pending native prompt, dialog, or permission, or
+  `Needs: unblock:`/`Needs: decision:` lines requesting such a click or
+  approval, before any inbox write. Factual Bridge stall/status reports and
+  non-Bridge senders remain accepted
+  ([Mailroom](docs/operations/mailroom.md#concise-canonical-notes-and-explicit-lookup)).
 
 ## 2.2.1
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Codex grants provenance check** (K-08, K-10): `grants.sh check` and
+  its gate refuse a config provenance header that is stale, missing,
+  malformed or names another lane (actor, policy, baseline and source hashes),
+  even when the policy and managed `AGENTS.md` block still match. A Codex CLI
+  version change alone is not stale. Re-rendering restores the current header
+  without changing the rendered format.
+
 - Update compatible site dependencies to published patched versions.
 
 - **14-day cap on new hold review dates** (K-07): `ops/mail hold`

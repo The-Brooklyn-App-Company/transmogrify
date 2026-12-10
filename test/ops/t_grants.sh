@@ -132,6 +132,57 @@ test_render_codex_writes_baseline_then_clauses_per_actor() {
   assert_has "$T/out" "resolved OK (config/read: policy"
 }
 
+test_codex_header_drift_refuses_check_and_gate_until_rerender() {
+  gsetup
+  run grants.sh render-codex --actor alpha
+  assert_rc 0
+  config=$T/proj/alpha/.codex/config.toml
+  agents=$T/proj/alpha/AGENTS.md
+  cp "$config" "$T/config-before"
+  cp "$agents" "$T/agents-before"
+  for defect in stale missing malformed actor; do
+    /usr/bin/python3 -BI -c '
+import importlib.util, pathlib, re, sys
+spec = importlib.util.spec_from_file_location("grants", sys.argv[1])
+g = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(g)
+p = pathlib.Path(sys.argv[2])
+before = p.read_text()
+header = g.split_managed(before)[1].split("\n")[1]
+defect = sys.argv[3]
+if defect == "stale":
+    changed = re.sub(r"source_sha256=\S+", "source_sha256=" + "0" * 64, header)
+elif defect == "missing":
+    changed = re.sub(r" source_sha256=\S+", "", header)
+elif defect == "malformed":
+    changed = re.sub(r"source_sha256=\S+", "source_sha256=invalid", header)
+else:
+    changed = header.replace("actor=alpha", "actor=beta")
+after = before.replace(header, changed, 1)
+assert after != before
+assert g.block_policy(g.split_managed(after)[1]) == g.block_policy(g.split_managed(before)[1])
+p.write_text(after)
+' "$SCRIPTS/lib/grants.py" "$config" "$defect" || _fail "header fixture failed: $defect"
+    cmp -s "$agents" "$T/agents-before" || _fail "AGENTS changed: $defect"
+    run grants.sh check --side codex --actor alpha --no-resolve
+    assert_rc 1
+    assert_has "$T/out" "codex alpha: rendered NO (stale header"
+    run grants.sh check --gate alpha codex
+    assert_rc 1
+    assert_has "$T/out" "grants gate codex alpha: REFUSED"
+    assert_has "$T/out" "stale header"
+    run grants.sh render-codex --actor alpha
+    assert_rc 0
+    cmp -s "$config" "$T/config-before" || _fail "header not repaired: $defect"
+    cmp -s "$agents" "$T/agents-before" || _fail "repair changed AGENTS: $defect"
+    run grants.sh check --side codex --actor alpha
+    assert_rc 0
+    assert_has "$T/out" "codex alpha: rendered OK"
+    run grants.sh check --gate alpha codex
+    assert_rc 0
+  done
+}
+
 test_render_codex_refuses_an_unknown_baseline() {
   gsetup
   printf 'A different reviewer policy.\n' >"$T/other-policy"

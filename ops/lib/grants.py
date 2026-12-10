@@ -1400,11 +1400,24 @@ def split_managed(text):
     return "\n".join(lines), block
 
 
+def managed_header(key, policy, base, src):
+    return "# actor=%s policy_sha256=%s baseline_sha256=%s cli=%s source_sha256=%s" % (
+        key, sha(policy), base["sha"], base["cli"], src["sha"])
+
+
+def header_matches(line, key, policy, base, src):
+    """The provenance header names the current actor, policy, baseline and source. The CLI version is only
+    required to be present: it changes on every Codex update while the policy does not, and baseline() treats CLI
+    drift as a warning, so a CLI-only difference is not a stale grant (render still writes the current CLI)."""
+    def cli_free(text):
+        return re.sub(r" cli=\S+ ", " cli=* ", text, count=1)
+    return cli_free(line) == cli_free(managed_header(key, policy, base, src))
+
+
 def managed_block(key, policy, base, src):
     return "\n".join([
         BEGIN,
-        "# actor=%s policy_sha256=%s baseline_sha256=%s cli=%s source_sha256=%s" % (
-            key, sha(policy), base["sha"], base["cli"], src["sha"]),
+        managed_header(key, policy, base, src),
         "[auto_review]",
         "policy = " + toml_string(policy),
         END])
@@ -2140,6 +2153,8 @@ def codex_state(src, reg, key, resolve=True):
         if got != want:
             st["rendered"] = (False, "disk policy %s differs from the rendering %s (grants file or baseline changed?)" % (
                 short(sha(got)) if got else "undecodable", short(st["sha"])))
+        elif not header_matches(blk.split("\n", 2)[1], key, want, base, src):
+            st["rendered"] = (False, "stale header in %s (render again to refresh provenance)" % path)
         elif agents_disk is None or agents_blk is None:
             st["rendered"] = (False, "no managed GRANTS block in %s" % agents_path)
         elif agents_blk != want_agents_blk:

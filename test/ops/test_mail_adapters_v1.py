@@ -210,7 +210,7 @@ class Adapters(unittest.TestCase):
         self.assertFalse(A.helper_alive(self.root,row,now=now,pid_check=lambda p:True))
     def test_claude_warm_direct_only(self):
         sends=[]
-        result=A.claude_ring(self.root,LOCAL,'steer','exact',1,resolver=lambda a:{'address':a},sender=lambda r,t:sends.append((r,t)))
+        result=A.claude_ring(self.root,LOCAL,'steer','exact',1,resolver=lambda a:{'address':a},sender=lambda r,t,**k:sends.append((r,t)))
         self.assertEqual(result['path'],'claude-socket');self.assertEqual(sends,[({'address':LOCAL},'exact')])
     def ring_attempt(self,ring=9):
         """The dispatcher's existing reservation row, recorded before any adapter effect."""
@@ -246,13 +246,13 @@ class Adapters(unittest.TestCase):
         self.assertEqual(len(self.ledger('relay-commission')),2)
     def test_claude_ambiguous_write_never_falls_to_second_send(self):
         sends=[]
-        def send(r,t):sends.append(t);raise A.TransportError('socket-write-unknown')
+        def send(r,t,**k):sends.append(t);raise A.TransportError('socket-write-unknown')
         with self.assertRaisesRegex(A.TransportError,'socket-write-unknown'):
             A.claude_ring(self.root,LOCAL,'queue','exact',1,resolver=lambda a:{},sender=send)
         self.assertEqual(len(sends),1)
     def test_claude_prewrite_connect_failure_commissions_bridge_never_raw_instruction(self):
         text=self.ring_attempt();sends=[]
-        def send(r,t):
+        def send(r,t,**k):
             sends.append(t)
             if len(sends)==1:raise A.TransportError('socket-connect')
         result=A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=lambda a:{'address':a},sender=send)
@@ -342,8 +342,84 @@ class Adapters(unittest.TestCase):
         self.assertEqual(auth,{'type':'auth','token':'SYNTHETIC_TEST_TOKEN'})
         self.assertEqual(msg['priority'],'next');self.assertEqual(msg['msgV'],1)
         self.assertIn('exact approval',msg['message']['content']);self.assertTrue(ch.closed)
-        self.assertIn('from-name="Mail transport"',msg['message']['content']);self.assertNotIn('Mailroom',msg['message']['content'])
+        self.assertIn('from-name="Mail (direct)"',msg['message']['content']);self.assertNotIn('Mailroom',msg['message']['content'])
         self.assertNotIn('from',msg)
+    def framed(self,**kw):
+        sessions=self.root/'sessions';sock=str(self.root/'fixture.sock');record={'pid':123,'messagingSocketPath':sock}
+        (sessions/('123.'+hashlib.sha256(os.path.abspath(sock).encode()).hexdigest()+'.key')).write_text(json.dumps({'peerToken':'SYNTHETIC_TEST_TOKEN'}))
+        class Channel:
+            data=None
+            def settimeout(self,n):pass
+            def connect(self,p):pass
+            def sendall(self,b):self.data=b
+            def shutdown(self,n):pass
+            def close(self):pass
+        ch=Channel()
+        with patch.dict(os.environ,{},clear=True):
+            A.claude_send(record,'You have mail.',sessions=sessions,socket_factory=lambda *a:ch,sleep=lambda n:None,**kw)
+        return json.loads(ch.data.splitlines()[1])
+    def test_direct_ring_label_names_single_known_sender(self):
+        for lanes in (('alpha',),['alpha','alpha'],{'alpha'}):
+            with self.subTest(lanes=lanes):
+                msg=self.framed(from_lanes=lanes);content=msg['message']['content']
+                self.assertTrue(content.startswith('<cross-session-message from-name="Mail from alpha (direct)">\n'))
+                for word in ('Mailroom','Bridge','bridge'):self.assertNotIn(word,content)
+                self.assertEqual(msg['priority'],'next');self.assertNotIn('from',msg)
+    def test_direct_ring_label_neutral_for_several_or_unknown_senders(self):
+        # Not single, not a lane key, or not a trusted collection: never guessed.
+        for lanes in (None,(),('alpha','beta'),'alpha',('Bad Lane',),('"><x',),('alpha\n',),(None,),('state',),(1,)):
+            with self.subTest(lanes=lanes):
+                content=self.framed(from_lanes=lanes)['message']['content']
+                self.assertTrue(content.startswith('<cross-session-message from-name="Mail (direct)">\n'),content)
+                self.assertNotIn('<x',content)
+        self.assertIn('from-name="Mail (direct)"',self.framed()['message']['content'])  # default: unknown sender
+    def test_direct_ring_label_steer_queue_and_ambiguous_write_unchanged(self):
+        results=[]
+        for mode in ('steer','queue'):
+            sends=[]
+            results.append(A.claude_ring(self.root,LOCAL,mode,'exact',1,resolver=lambda a:{'address':a},
+                                         sender=lambda r,t,**k:sends.append((r,t,k)),from_lanes=('alpha',)))
+            self.assertEqual(sends,[({'address':LOCAL},'exact',{'from_lanes':('alpha',)})])
+        self.assertEqual(results,[{'path':'claude-socket','reason':'requested','fallback_count':0,'outcome':'submitted'}]*2)
+        sends=[]
+        def unknown(r,t,**k):sends.append(k);raise A.TransportError('socket-write-unknown')
+        with self.assertRaisesRegex(A.TransportError,'socket-write-unknown'):
+            A.claude_ring(self.root,LOCAL,'queue','exact',1,resolver=lambda a:{},sender=unknown,from_lanes=('alpha',))
+        self.assertEqual(sends,[{'from_lanes':('alpha',)}])  # one send, no relabelled retry
+    def test_bridge_fallback_never_stamps_a_direct_label(self):
+        # The fallback is the staged relay commission; no direct send (so no direct label) here.
+        text=self.ring_attempt();cold=lambda a:(_ for _ in ()).throw(A.TransportError('cold-target'))
+        result=A.claude_ring(self.root,LOCAL,'queue',text,1,resolver=cold,sender=self.no_effect,from_lanes=('alpha',))
+        self.assertEqual(result,{'path':'claude-bridge','reason':'cold-target','fallback_count':1,'outcome':'submitted'})
+        self.assertEqual(A.relay.publish_reserved(self.root,'alpha'),'published')
+        [note]=(self.root/'inbox/bridge-claude').iterdir();body=note.read_text()
+        self.assertIn('From: Mail transport\n',body);self.assertNotIn('(direct)',body)
+    def test_dispatched_direct_ring_is_neutral_and_keeps_ledger_and_receipt(self):
+        # The dispatcher passes no sender to the adapter (a note's From: line is note content),
+        # so its direct ring is neutral even when the only note names a sender.
+        import io
+        import mail_cli as M
+        import mail_dispatch as D
+        for p in ('inbox/alpha','inbox/sent/alpha','inbox/state'):(self.root/p).mkdir(parents=True,exist_ok=True)
+        M.send(self.root,'alpha','beta','topic','synthetic body')
+        seen=[]
+        def send(record,text,**k):seen.append((text,A.direct_label(k.get('from_lanes'))))
+        root=self.root
+        class Adapter:
+            max_ring_bytes=24*1024
+            def ring(self,address,mode,text,attempt):
+                report=A.claude_ring(root,address,mode,text,attempt,resolver=lambda a:{'address':a},sender=send)
+                return {**D.transport_report(report),'outcome':'returned-zero'}
+        lane=D.dispatch(self.root,lane='alpha',adapter_factory=lambda *a:Adapter())['lanes'][0]
+        [item]=lane['attempts']
+        self.assertEqual((item['mode'],item['ring'],item['path'],item['submission']),('queue',1,'claude-socket','submitted'))
+        self.assertEqual(len(seen),1);self.assertTrue(seen[0][0].endswith(' --ring 1'));self.assertEqual(seen[0][1],'Mail (direct)')
+        self.assertEqual([json.loads(e['detail']).get('path') for e in self.ledger('ring-outcome')],['claude-socket'])
+        self.assertEqual(len(self.ledger('ring-attempt')),1)
+        M.next_mail(self.root,'alpha',7,'claude',LOCAL,io.BytesIO(),ring=1)
+        self.assertEqual(list((self.root/'inbox/alpha').iterdir()),[])
+        self.assertEqual(len(list((self.root/'inbox/sent/alpha').iterdir())),1)  # archive receipt
+        self.assertNotIn('Mail (direct)',(self.root/'inbox/mail-ledger.tsv').read_text())
     def test_bounds_refuse_before_any_effect(self):
         with self.assertRaises(A.TransportError):A.codex_ring(self.root,ID,'queue','x'*(A.TEXT_LIMIT+1),1,runner=lambda *a,**kw:self.fail('effect'))
         for address in ('--bad','wrong',ID+';open'):

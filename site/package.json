@@ -25,12 +25,16 @@
     "verify": "npm run verify:base && npm run verify:no-analytics"
   },
   "dependencies": {
-    "@astrojs/sitemap": "3.7.4",
-    "astro": "7.2.10"
+    "@astrojs/sitemap": "3.7.6",
+    "astro": "7.4.14"
   },
   "devDependencies": {
-    "@astrojs/check": "0.9.10",
-    "linkedom": "0.18.13",
+    "@astrojs/check": "0.9.12",
+    "esbuild": "0.28.2",
+    "linkedom": "0.18.15",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "sharp": "0.35.5"
   }
 }

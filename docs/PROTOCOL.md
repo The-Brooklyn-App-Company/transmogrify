@@ -277,6 +277,21 @@ with `sandbox:"workspace-write"` and `approvalPolicy:"never"`; `lane.js` exposes
 no override. An action that requires unavailable approval must fail or return to
 the host rather than silently broadening lane authority.
 
+Every `turn/start`, including the first turn and boundary resume/recovery,
+sends an explicit seat-only `sandboxPolicy` (`v2/TurnStartParams.json`):
+`type:"workspaceWrite"`, `networkAccess:false`, `excludeTmpdirEnvVar:false`,
+and `excludeSlashTmp:false`. `writableRoots` is empty for linked worktrees and
+external seats. An identity-checked managed clone instead grants exactly
+`<seat>/.git`. Linked worktree metadata in the main repository's
+`.git/worktrees/<name>` stays read-only; the operator handles commits there.
+The temporary-directory defaults remain enabled.
+
+**Intended contract; runtime replacement behavior unverified.** Codex treats
+per-turn `writableRoots` as replacing the configured list, including when the
+per-turn list is empty. Together with the explicit seat `cwd`, this is intended
+to keep configured writable roots for other projects out of every lane turn.
+Fake-client tests verify the request fields, not runtime enforcement.
+
 ### Unreceipted spawns
 
 **Known protocol boundary.** Generated `ThreadStartParams` exposes no client

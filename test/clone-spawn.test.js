@@ -3,10 +3,10 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const test = require('node:test');
-const { spawn } = require('../scripts/lib/codex-adapter');
+const { spawn, resume, recover } = require('../scripts/lib/codex-adapter');
 const { createParentContext } = require('../scripts/lib/dispatch');
 const { exchangePreamble } = require('../scripts/lib/exchange');
-const { listLanes } = require('../scripts/lib/state');
+const { listLanes, listOperations } = require('../scripts/lib/state');
 const { verifyRecordedSeat } = require('../scripts/lib/worktree');
 const { createRepoWithSeat } = require('./helpers/repo-fixture');
 const { measuredReply } = require('./helpers/measured-codex');
@@ -87,11 +87,20 @@ test('Codex clone spawn keeps provenance, the unattributed preamble, and packet 
 
 
 for (const externalSeat of [undefined, 'clone', 'worktree']) {
-  test(`Codex ${externalSeat ? `external ${externalSeat}` : 'managed clone'} spawn and recovery apply only the authorized Git write grant`, async (t) => {
+  test(`Codex ${externalSeat ? `external ${externalSeat}` : 'managed clone'} sends exact seat-only turn params on spawn, resume, and recovery`, async (t) => {
     const { createCloneProviderFixture } = require('./helpers/clone-provider-fixture');
-    const { recover } = require('../scripts/lib/codex-adapter');
     const fixture = await createCloneProviderFixture(t, externalSeat);
+    const sandboxPolicy = {
+      type: 'workspaceWrite', writableRoots: externalSeat ? [] : [fixture.seat.gitDir], networkAccess: false,
+      excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+    };
     assert.equal(fixture.turnRequests.length, 1);
+    const spawnOperation = listOperations(fixture.repoRoot, fixture.env).find((operation) => operation.type === 'spawn');
+    assert.deepEqual(fixture.turnRequests[0], {
+      threadId: fixture.lane.providerId, cwd: fixture.seat.path, sandboxPolicy,
+      input: [{ type: 'text', text: `${exchangePreamble(fixture.seat.path, 'codex', fixture.env)}\n\n${fixture.options.input}` }],
+      clientUserMessageId: spawnOperation.operationId,
+    });
     if (!externalSeat) {
       assert.equal(fixture.seat.kind, 'clone');
       assert.equal(fixture.seat.managed, true);
@@ -99,34 +108,44 @@ for (const externalSeat of [undefined, 'clone', 'worktree']) {
       assert.equal(fixture.seat.managed, false);
       assert.equal(fixture.seat.kind, externalSeat === 'clone' ? 'clone' : undefined);
     }
-    for (let index = 0; index < 2; index += 1) {
+    for (const [index, dispatch] of [resume, recover].entries()) {
       await fixture.finishTurn();
-      const result = await recover({ ...fixture.options, laneId: fixture.lane.laneId,
-        message: `Complete recovery fixture turn ${index + 1}.`,
+      const message = `Complete fixture turn ${index + 1}.`;
+      const result = await dispatch({ ...fixture.options, laneId: fixture.lane.laneId,
+        message,
       }, fixture.env);
-      assert.equal(result.operation, 'recover');
+      assert.equal(result.operation, index === 0 ? 'resume' : 'recover');
+      assert.deepEqual(fixture.turnRequests[index + 1], {
+        threadId: fixture.lane.providerId, cwd: fixture.seat.path, sandboxPolicy,
+        input: [{ type: 'text', text: message }], clientUserMessageId: result.operationId,
+      });
     }
     assert.equal(fixture.turnRequests.length, 3);
     for (const request of fixture.turnRequests) {
-      if (externalSeat) {
-        assert.equal(Object.hasOwn(request, 'sandboxPolicy'), false);
-      } else {
-        assert.deepEqual(request.sandboxPolicy, {
-          type: 'workspaceWrite', writableRoots: [fixture.seat.gitDir], networkAccess: false,
-          excludeTmpdirEnvVar: false, excludeSlashTmp: false,
-        });
+      assert.deepEqual(request.sandboxPolicy, sandboxPolicy);
+      if (!externalSeat) {
         assert.equal(request.sandboxPolicy.writableRoots[0], `${fixture.seat.path}/.git`);
       }
     }
   });
 }
 
-test('Codex recovery of an earlier managed linked worktree sends no Git write grant', async (t) => {
+test('Codex resume and recovery of an earlier managed linked worktree send an explicit seat-only policy', async (t) => {
   const { createCloneProviderFixture } = require('./helpers/clone-provider-fixture');
-  const { recover } = require('../scripts/lib/codex-adapter');
   const fixture = await createCloneProviderFixture(t, 'legacy-worktree');
   assert.equal(verifyRecordedSeat(fixture.repoRoot, fixture.lane.seat).managed, true);
-  await recover({ ...fixture.options, laneId: fixture.lane.laneId, message: 'Recover the legacy fixture.' }, fixture.env);
-  assert.equal(fixture.turnRequests.length, 1);
-  assert.equal(Object.hasOwn(fixture.turnRequests[0], 'sandboxPolicy'), false);
+  for (const [index, dispatch] of [resume, recover].entries()) {
+    await fixture.finishTurn();
+    const message = 'Resume the legacy fixture.';
+    const result = await dispatch({ ...fixture.options, laneId: fixture.lane.laneId, message }, fixture.env);
+    assert.deepEqual(fixture.turnRequests[index], {
+      threadId: fixture.lane.providerId, cwd: fixture.seat.path,
+      sandboxPolicy: {
+        type: 'workspaceWrite', writableRoots: [], networkAccess: false,
+        excludeTmpdirEnvVar: false, excludeSlashTmp: false,
+      },
+      input: [{ type: 'text', text: message }], clientUserMessageId: result.operationId,
+    });
+  }
+  assert.equal(fixture.turnRequests.length, 2);
 });

@@ -8,8 +8,8 @@ const { normalizeExcerpt } = require('./excerpt');
 // mutation is journaled before dispatch and confirmed by an exact receipt: the
 // client message id, the provider cwd, or the archived listing row. An
 // unconfirmed outcome is projected as unknown. It never replays an input whose
-// delivery is unknown. Managed clone turns grant writes only to their own Git
-// directory; approval remains never and network access remains disabled.
+// delivery is unknown. Every turn sends an explicit seat-only sandbox policy;
+// managed clones additionally grant writes to their own Git directory.
 
 const crypto = require('node:crypto');
 const path = require('node:path');
@@ -474,16 +474,20 @@ function completionWatch(ctx, client, threadId) {
   return completion;
 }
 
-// Linked worktrees share operator metadata, and external seats have no managed
-// write grant. Only an identity-checked managed clone may write its own .git.
-function cloneTurnSandbox(seat) {
-  if (seat?.kind !== 'clone' || seat.managed !== true) return {};
-  const gitDir = path.join(seat.path, '.git');
-  if (seat.gitDir !== gitDir) {
-    throw new TransmogrifyError('SEAT_MISMATCH', 'clone Git directory does not match its seat');
+// Explicit roots replace configured roots on every turn. Linked worktrees share
+// operator metadata, and external seats have no managed write grant. Only an
+// identity-checked managed clone may write its own .git.
+function turnSandbox(seat) {
+  const writableRoots = [];
+  if (seat?.kind === 'clone' && seat.managed === true) {
+    const gitDir = path.join(seat.path, '.git');
+    if (seat.gitDir !== gitDir) {
+      throw new TransmogrifyError('SEAT_MISMATCH', 'clone Git directory does not match its seat');
+    }
+    writableRoots.push(gitDir);
   }
   return { sandboxPolicy: {
-    type: 'workspaceWrite', writableRoots: [gitDir], networkAccess: false,
+    type: 'workspaceWrite', writableRoots, networkAccess: false,
     excludeTmpdirEnvVar: false, excludeSlashTmp: false,
   } };
 }
@@ -495,7 +499,7 @@ async function startFirstTurn(ctx, client, controls, threadId) {
   const turnStarted = await client.call('turn/start', {
     threadId,
     cwd: ctx.seat.path,
-    ...cloneTurnSandbox(ctx.seat),
+    ...turnSandbox(ctx.seat),
     input: [{ type: 'text', text: options.input }],
     clientUserMessageId: operationId,
     ...(controls.model ? { model: controls.model } : {}),
@@ -1107,7 +1111,7 @@ async function dispatchResumedTurn(ctx, client, controls) {
     const started = await client.call('turn/start', {
       threadId: ctx.lane.providerId,
       cwd: ctx.lane.seat.path,
-      ...cloneTurnSandbox(ctx.lane.seat),
+      ...turnSandbox(ctx.lane.seat),
       input: [{ type: 'text', text: options.message }],
       clientUserMessageId: ctx.operation.operationId,
       ...(controls.model ? { model: controls.model } : {}),

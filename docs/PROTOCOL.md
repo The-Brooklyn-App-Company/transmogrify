@@ -277,8 +277,10 @@ with `sandbox:"workspace-write"` and `approvalPolicy:"never"`; `lane.js` exposes
 no override. An action that requires unavailable approval must fail or return to
 the host rather than silently broadening lane authority.
 
-Every `turn/start`, including the first turn and boundary resume/recovery,
-sends an explicit seat-only `sandboxPolicy` (`v2/TurnStartParams.json`):
+Every `thread/start` and `thread/resume` sends
+`config: { sandbox_workspace_write: { writable_roots: [] } }`, and every
+`turn/start`, including the first turn and boundary resume/recovery, sends an
+explicit seat-only `sandboxPolicy` (`v2/TurnStartParams.json`):
 `type:"workspaceWrite"`, `networkAccess:false`, `excludeTmpdirEnvVar:false`,
 and `excludeSlashTmp:false`. `writableRoots` is empty for linked worktrees and
 external seats. An identity-checked managed clone instead grants exactly
@@ -286,11 +288,19 @@ external seats. An identity-checked managed clone instead grants exactly
 `.git/worktrees/<name>` stays read-only; the operator handles commits there.
 The temporary-directory defaults remain enabled.
 
-**Intended contract; runtime replacement behavior unverified.** Codex treats
-per-turn `writableRoots` as replacing the configured list, including when the
-per-turn list is empty. Together with the explicit seat `cwd`, this is intended
-to keep configured writable roots for other projects out of every lane turn.
-Fake-client tests verify the request fields, not runtime enforcement.
+**Measured on Codex 0.173 (app-server).** A turn's `writableRoots` are added to
+the thread's configured `sandbox_workspace_write.writable_roots`. A turn
+cannot remove a configured root: with one configured root, turns sending `[]`
+or a different root still wrote there. The thread-level `config` override
+empties the configured list: the thread then reports no writable roots, and a
+turn's own root (a managed clone's `.git`) still applies. `command/exec` with
+the same policy shape enforces exactly the roots it is given. After an
+app-server restart, a resumed thread reports the configured roots again unless
+`thread/resume` repeats the override. On a thread that is already loaded,
+`thread/resume` does not clear roots, so a lane started by an older adapter
+keeps its configured roots until that server restarts. Fake-client tests
+verify the request fields; the runtime behavior above came from a local probe,
+not from CI.
 
 ### Unreceipted spawns
 

@@ -2,10 +2,14 @@
 
 ## Unreleased
 
-- Send an explicit seat-only sandbox policy on every Codex turn, including
-  resume and recovery. Worktree and external seats send an empty extra-root
-  list; managed clones retain only their own `.git` grant. Fake-client tests
-  cover the requests; runtime replacement of configured roots is unverified.
+- Keep configured writable roots out of dispatched Codex lanes. Codex adds a
+  turn's writable roots to the thread's configured ones, so every thread start
+  and resume now empties the configured list
+  (`config.sandbox_workspace_write.writable_roots = []`), and every turn,
+  including resume and recovery, sends an explicit seat-only policy. Worktree
+  and external seats get no extra root; managed clones keep only their own
+  `.git` grant. A lane started before this change keeps its configured roots
+  until its app-server restarts.
 
 - Update compatible site dependencies to published patched versions.
 

@@ -8,8 +8,9 @@ const { normalizeExcerpt } = require('./excerpt');
 // mutation is journaled before dispatch and confirmed by an exact receipt: the
 // client message id, the provider cwd, or the archived listing row. An
 // unconfirmed outcome is projected as unknown. It never replays an input whose
-// delivery is unknown. Every turn sends an explicit seat-only sandbox policy;
-// managed clones additionally grant writes to their own Git directory.
+// delivery is unknown. Threads start and resume with no configured writable
+// roots, and every turn sends an explicit seat-only sandbox policy; managed
+// clones additionally grant writes to their own Git directory.
 
 const crypto = require('node:crypto');
 const path = require('node:path');
@@ -392,6 +393,7 @@ async function startThread(ctx, client, initialized, controls) {
     cwd: ctx.seat.path,
     approvalPolicy: options.approvalPolicy || 'never',
     sandbox: options.sandbox || 'workspace-write',
+    config: seatOnlyConfig(),
     ...(controls.model ? { model: controls.model } : {}),
     ...(controls.tier ? { serviceTier: controls.tier } : {}),
   });
@@ -474,9 +476,17 @@ function completionWatch(ctx, client, threadId) {
   return completion;
 }
 
-// Explicit roots replace configured roots on every turn. Linked worktrees share
+// Codex adds a turn's writableRoots to the thread's configured writable roots;
+// a turn cannot remove a configured root (measured on Codex 0.173 through
+// app-server: see docs/PROTOCOL.md). So every thread/start and thread/resume
+// also sends a config override that empties the configured list, and the turn
+// policy then adds the only extra root a seat may have. Linked worktrees share
 // operator metadata, and external seats have no managed write grant. Only an
 // identity-checked managed clone may write its own .git.
+function seatOnlyConfig() {
+  return { sandbox_workspace_write: { writable_roots: [] } };
+}
+
 function turnSandbox(seat) {
   const writableRoots = [];
   if (seat?.kind === 'clone' && seat.managed === true) {
@@ -1065,6 +1075,7 @@ async function dispatchThreadResume(ctx, client, controls) {
       threadId: ctx.lane.providerId,
       cwd: ctx.lane.seat.path,
       excludeTurns: true,
+      config: seatOnlyConfig(),
       ...(controls.model ? { model: controls.model } : {}),
       ...(controls.tier ? { serviceTier: controls.tier } : {}),
     });

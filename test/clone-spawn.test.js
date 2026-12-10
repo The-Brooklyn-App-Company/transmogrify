@@ -52,6 +52,7 @@ test('Codex clone spawn keeps provenance, the unattributed preamble, and packet 
             assert.equal(fs.lstatSync(`${cwd}/.git`).isDirectory(), true);
             assert.equal(params.sandbox, 'workspace-write');
             assert.equal(params.approvalPolicy, 'never');
+            assert.deepEqual(params.config, { sandbox_workspace_write: { writable_roots: [] } });
             return { cwd, thread: { id: 'clone-thread', cwd }, model: params.model, serviceTier: 'default' };
           }
           if (method === 'turn/start') {
@@ -121,6 +122,11 @@ for (const externalSeat of [undefined, 'clone', 'worktree']) {
       });
     }
     assert.equal(fixture.turnRequests.length, 3);
+    // Codex adds turn roots to the thread's configured roots, so the thread itself must start and resume with none.
+    assert.deepEqual(fixture.threadRequests.map((request) => request.method), ['thread/start', 'thread/resume', 'thread/resume']);
+    for (const request of fixture.threadRequests) {
+      assert.deepEqual(request.params.config, { sandbox_workspace_write: { writable_roots: [] } });
+    }
     for (const request of fixture.turnRequests) {
       assert.deepEqual(request.sandboxPolicy, sandboxPolicy);
       if (!externalSeat) {
@@ -148,4 +154,9 @@ test('Codex resume and recovery of an earlier managed linked worktree send an ex
     });
   }
   assert.equal(fixture.turnRequests.length, 2);
+  const resumes = fixture.threadRequests.filter((request) => request.method === 'thread/resume');
+  assert.equal(resumes.length, 2);
+  for (const request of resumes) {
+    assert.deepEqual(request.params.config, { sandbox_workspace_write: { writable_roots: [] } });
+  }
 });

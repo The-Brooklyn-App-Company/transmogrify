@@ -365,7 +365,10 @@ Every Codex `turn/start` for a managed clone, including recovery turns, supplies
 `sandboxPolicy` with `type: "workspaceWrite"`, `writableRoots: [<seat>/.git]`,
 `networkAccess: false`, `excludeTmpdirEnvVar: false`, and `excludeSlashTmp: false`.
 No other extra writable root is granted. Linked worktrees and external seats
-send no policy override. Approval remains `never`.
+send the same policy with `writableRoots: []`. Because Codex adds turn roots to
+the thread's configured roots, every `thread/start` and `thread/resume` also
+sends a config override that empties the configured list (docs/PROTOCOL.md).
+Approval remains `never`.
 The receipt records the clone Git directory identity,
 origin, branch, base commit, and alternates path and content. Any change to the
 alternates is refused, including an added or removed entry. `git count-objects

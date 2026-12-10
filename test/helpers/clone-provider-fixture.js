@@ -21,6 +21,7 @@ async function createCloneProviderFixture(t, externalSeat) {
     requestedCwd = fixture.seat;
   }
   const turnRequests = [];
+  const threadRequests = [];
   const turns = [];
   let cwd;
   let name;
@@ -53,6 +54,7 @@ async function createCloneProviderFixture(t, externalSeat) {
             defaultReasoningEffort: 'low', serviceTiers: [], defaultServiceTier: null,
           }], nextCursor: null };
           if (method === 'thread/start') {
+            threadRequests.push({ method, params: structuredClone(params) });
             cwd = params.cwd;
             return { cwd, thread: { id: 'fixture-thread', cwd }, model: params.model, serviceTier: 'default' };
           }
@@ -67,6 +69,7 @@ async function createCloneProviderFixture(t, externalSeat) {
             return { turn: structuredClone(turn) };
           }
           if (method === 'thread/name/set') { name = params.name; return {}; }
+          if (method === 'thread/resume') threadRequests.push({ method, params: structuredClone(params) });
           if (method === 'thread/read' || method === 'thread/resume') {
             return { cwd, thread: { id: 'fixture-thread', cwd, name, status: { type: 'idle' } } };
           }
@@ -92,7 +95,7 @@ async function createCloneProviderFixture(t, externalSeat) {
     [lane] = listLanes(fixture.repoRoot, fixture.env);
   }
   return {
-    ...fixture, seat: lane.seat, lane, result, options, turnRequests,
+    ...fixture, seat: lane.seat, lane, result, options, turnRequests, threadRequests,
     async finishTurn() {
       for (const turn of turns) turn.status = 'completed';
       return adapter.status({ ...options, laneId: lane.laneId }, fixture.env);

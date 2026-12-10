@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Deduplicated Codex grant citations** (K-08, K-14, K-15): `ops/lib/grants.py`
+  renders each identical date + provenance citation line
+  (`- (date; provenance)`) once per grant in first-seen source order in Codex
+  `AGENTS.md` and `.codex/config.toml` `[auto_review]` projections, without
+  altering canonical `GRANTS.md` sources, `source_sha256` invalidation, or
+  Claude/Antigravity verbatim quote rendering
+  ([Grants](docs/operations/grants.md#rendering)).
+
 ## 2.2.1
 
 2026-12-09 patch release. The Mailroom v1 watchdog (`ops/lib/mail_check.py`)

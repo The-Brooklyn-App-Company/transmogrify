@@ -45,6 +45,38 @@ class LifecycleTests(unittest.TestCase):
                         self.assertIn(b, text)
         self.assertIn('(only actor keys beta)', g.claude_entry(src['grants'][0], src))
 
+    def test_typed_grant_dedupes_codex_citations_while_keeping_all_claude_quotes(self):
+        single = self.typed()
+        g.validate(single, self.reg)
+        triple = self.typed()
+        first = triple['grants'][0]['words'][0]
+        triple['grants'][0]['words'].extend([
+            dict(first, quote='Second synthetic quote from the same citation.'),
+            dict(first, quote='Third synthetic quote from the same citation.'),
+        ])
+        g.validate(triple, self.reg)
+
+        claude = g.claude_entry(triple['grants'][0], triple)
+        for words in triple['grants'][0]['words']:
+            self.assertIn(words['quote'], claude)
+
+        cit_line = '- (%s; %s)\n' % (first['date'], first['prov'])
+        codex_single, _ = g.codex_grants_text(single, self.reg, 'alpha')
+        codex_triple, _ = g.codex_grants_text(triple, self.reg, 'alpha')
+        self.assertEqual(codex_triple.count(cit_line.rstrip('\n')), 1)
+        self.assertEqual(len(codex_triple.encode('utf-8')), len(codex_single.encode('utf-8')))
+
+        rep_single = g.build_report(single, self.reg, state_dir=str(self.root / 'no-state'))
+        rep_triple = g.build_report(triple, self.reg, state_dir=str(self.root / 'no-state'))
+        self.assertEqual(
+            rep_triple['lanes']['alpha']['codex_grant_text_bytes'],
+            rep_single['lanes']['alpha']['codex_grant_text_bytes'],
+        )
+        self.assertGreater(
+            rep_triple['lanes']['alpha']['claude_grant_text_bytes'],
+            rep_single['lanes']['alpha']['claude_grant_text_bytes'],
+        )
+
     def test_one_off_expiry_uses_newest_words_and_fourteen_day_inclusive(self):
         src = self.typed()
         grant = src['grants'][0]

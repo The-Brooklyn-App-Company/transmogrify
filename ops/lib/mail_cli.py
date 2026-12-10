@@ -19,6 +19,7 @@ BUDGET = 24 * 1024
 READ_CHUNK = 16 * 1024
 MODES = ('queue', 'steer')
 NOTE_MAX = 1200
+HOLD_MAX_REVIEW = dt.timedelta(days=14)
 SHOW_MAX = 1024 * 1024  # Explicit single-note legacy lookup; never a bulk export.
 # Oracle header preview reads at most this prefix (envelope included) to find
 # the first three body lines; past it, metadata-only fallback. Finite and well
@@ -677,10 +678,20 @@ def record_consumed(root, lane, generation, provider, ring, now=None, *, address
         return 'unrecorded'
 
 
-def hold(root, lane, owner, reason, review_at, *, note=None):
+def hold(root, lane, owner, reason, review_at, *, note=None, long_reason=None, now=None):
     if not owner.strip() or not reason.strip():
         raise ValueError('hold requires owner and reason')
-    review_at = check.iso(check.instant(review_at))
+    if long_reason is not None and not isinstance(long_reason, str):
+        raise ValueError('hold long_reason must be a string')
+    review = check.instant(review_at)
+    review_at = check.iso(review)
+    now = dt.datetime.now(check.UTC) if now is None else now
+    if now.tzinfo is None:
+        raise ValueError('timezone required')
+    now = now.astimezone(check.UTC)
+    long_reason_given = bool(long_reason and long_reason.strip())
+    if review > now + HOLD_MAX_REVIEW and not long_reason_given:
+        raise ValueError('hold review_at exceeds the 14-day cap; pass --long-reason to record why it must be longer')
     with lane_lock(root, lane, create=True) as directory:
         if note:
             path = find(directory, note)
@@ -692,6 +703,8 @@ def hold(root, lane, owner, reason, review_at, *, note=None):
         state = folder(config.inbox(root) / 'state', create=True)
         target = state / name
         data = {'owner': owner, 'reason': reason, 'review_at': review_at}
+        if long_reason_given:
+            data['long_reason'] = long_reason
         # Explicit creation only; never overwrite or infer release from a past review.
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'w') as stream:
@@ -789,7 +802,7 @@ def main(argv=None):
     p = sub.add_parser('next', help='fetch notes (Oracle headers only), flush before archive; --ring N records cooperative fetch'); p.add_argument('--lane', required=True); p.add_argument('--gen', type=int, required=True); p.add_argument('--provider', choices=PROVIDERS, required=True); p.add_argument('--address', required=True); p.add_argument('--max-bytes', type=int, default=BUDGET); p.add_argument('--ring', type=int)
     p = sub.add_parser('show', help='explicit own-lane full note lookup, held notes refused'); p.add_argument('note'); p.add_argument('--lane', required=True); p.add_argument('--gen', type=int, required=True); p.add_argument('--provider', choices=PROVIDERS, required=True); p.add_argument('--address', required=True)
     p = sub.add_parser('status', help='file stages and recorded ledger evidence; never provider history'); p.add_argument('note', nargs='?'); p.add_argument('--lane'); p.add_argument('--summary', nargs='?', type=float, const=24)
-    p = sub.add_parser('hold', help='create hold; review date never releases it'); p.add_argument('lane'); p.add_argument('--note'); p.add_argument('--owner', required=True); p.add_argument('--reason', required=True); p.add_argument('--review-at', required=True)
+    p = sub.add_parser('hold', help='create hold; review date never releases it (14-day cap unless --long-reason is given)'); p.add_argument('lane'); p.add_argument('--note'); p.add_argument('--owner', required=True); p.add_argument('--reason', required=True); p.add_argument('--review-at', required=True); p.add_argument('--long-reason', help='why this hold needs a review date more than 14 days out')
     args = parser.parse_args(argv)
     root = args.root.absolute()
     try:
@@ -834,7 +847,7 @@ def main(argv=None):
             result = show_mail(root, args.lane, args.gen, args.provider, args.address, args.note, sys.stdout.buffer)
             return 3 if result['parked'] else 0
         elif args.command == 'hold':
-            result = hold(root, args.lane, args.owner, args.reason, args.review_at, note=args.note)
+            result = hold(root, args.lane, args.owner, args.reason, args.review_at, note=args.note, long_reason=args.long_reason)
         else:
             result = status(root, lane=args.lane, note=args.note, hours=args.summary)
         print(json.dumps(result, sort_keys=True))
@@ -844,7 +857,7 @@ def main(argv=None):
         if args.command == 'send' and args.holder_approval:
             # Typed refusal class only; never the owner's words.
             message = str(error) if str(error) in APPROVAL_ERRORS else 'approval refused'
-        elif args.command == 'send' and isinstance(error, ValueError):
+        elif args.command in ('send', 'hold') and isinstance(error, ValueError):
             message = str(error)
         print(json.dumps({'ok': False, 'error': type(error).__name__, 'message': message}), file=sys.stderr)
         return 1

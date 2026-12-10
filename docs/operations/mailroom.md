@@ -35,7 +35,10 @@ whose review date has passed opens the same Oracle note and, once per
 episode, a "Hold review due" note to the hold's owner lane (an existing lane
 inbox not under a lane-wide hold); it never pushes. An owner note left unread
 becomes an ordinary unread deadline. Invalid hold metadata is still a fault
-that can push. Holds never auto-release.
+that can push. Holds never auto-release. New holds created with `ops/mail hold`
+cap `--review-at` at 14 days from creation unless `--long-reason TEXT` is
+provided (stored in the hold JSON as `long_reason`); existing hold files are
+untouched and remain valid in `mail check` regardless of review date.
 
 For v1 the owner must review/migrate routing with the existing
 `ops/mail migrate plan --lanes FILE` and

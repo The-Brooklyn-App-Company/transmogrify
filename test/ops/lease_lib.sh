@@ -1,4 +1,4 @@
-# shellcheck shell=sh disable=SC2034
+# shellcheck shell=sh disable=SC2034,SC1091
 # lease_lib.sh - helpers for the EXPERIMENTAL lease, mail and ask tests.
 # Sourced after lib.sh. Every test calls lsetup first: it clears agent
 # environment markers inherited from whatever runs the suite, gives git a
@@ -40,8 +40,38 @@ mkhome() {
   printf '%s\t%s\t%s\t-\n' "$1" "$2" "$_h" >>"$T/home/operators/REGISTRY.tsv"
 }
 
-# lease ARG...  lease.sh in the ws home.
-lease() { run lease.sh --home "$T/ops/ws" "$@"; }
+# without_tty SCRIPT ARG...  Like run, but in a new session with no
+# controlling terminal, so a terminal-only verb takes its real no-tty refusal
+# path instead of waiting on a /dev/tty inherited from whatever runs the suite
+# (some agent sandboxes keep one even with stdin redirected; CI has none).
+without_tty() {
+  if ! (exec 4</dev/tty) 2>/dev/null; then
+    run "$@"
+    return
+  fi
+  _s=$1
+  shift
+  # The pinned interpreter from core.sh (never the macOS xcrun shim).
+  _py=${AO_PYTHON:-$(AO_SCRIPTS=$SCRIPTS; . "$SCRIPTS/lib/core.sh"; ao_python; printf '%s' "$AO_PYTHON")}
+  [ -n "$_py" ] || {
+    _fail "without_tty: an inherited /dev/tty needs Python 3 to detach $_s"
+    rc=125
+    return 0
+  }
+  "$_py" -I -c 'import subprocess, sys
+sys.exit(subprocess.call(sys.argv[1:], start_new_session=True))' \
+    "$AO_TEST_SHELL" "$SCRIPTS/$_s" "$@" </dev/null >"$T/out" 2>"$T/err"
+  rc=$?
+}
+
+# lease ARG...  lease.sh in the ws home. Terminal-only verbs run without a
+# controlling terminal; tests that want one use with_tty.
+lease() {
+  case ${1:-} in
+    unlock | takeover | settle) without_tty lease.sh --home "$T/ops/ws" "$@" ;;
+    *) run lease.sh --home "$T/ops/ws" "$@" ;;
+  esac
+}
 
 # acq PROVIDER SESSION [HOME]  Acquire; sets TOK and EP.
 acq() {

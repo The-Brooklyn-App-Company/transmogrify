@@ -240,6 +240,7 @@ test('Codex spawn persists identity, materializes, then names and verifies', asy
         cwd: fs.realpathSync(fixture.seat),
         approvalPolicy: 'never',
         sandbox: 'workspace-write',
+        config: { sandbox_workspace_write: { writable_roots: [] } },
       });
       return threadStartResult(fixture, 'thread-1');
     }

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- **Explicit inverse of an open non-primary switch** (K-07, K-28, K-36):
+  `ops/lib/mail_switch.py --inverse` turns an open `version 1` or `version 4`
+  switch back to its exact `from` route. The prior checklist is first kept
+  verbatim in a never-overwritten `switch-<key>.inversed-<gen>-<digest>.state`
+  sibling. After the route CAS, the reverse switch (`G+1` to `G+2`) runs
+  through the unchanged new-switch path and its guards (target grants,
+  committed handoff, lane hold, CAS, claim release, retirement, pins,
+  switch-in, completion); before it, the checklist is closed without a route
+  change. Primary or `version 5` switches, route drift, a mismatched target,
+  lifecycle inputs and prior commissions still in flight or `UNKNOWN` are
+  refused. No note, hold or ledger row is deleted, archived, unheld or
+  replayed. Synthetic tests only; no native or runtime activation
+  ([Mailroom lifecycle](docs/operations/mailroom-lifecycle.md#explicit-inverse-of-an-open-non-primary-switch)).
+
 ## 2.2.1
 
 2026-12-09 patch release. The Mailroom v1 watchdog (`ops/lib/mail_check.py`)

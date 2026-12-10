@@ -27,8 +27,10 @@ and native tool admission.
   checklist to `version 4` while preserving every existing field and observation.
 - Legacy keeper-last primary checklists (`version 3`) are never migrated or
   reinterpreted (`primary-legacy-checklist-not-migrated`), and no automatic
-  rollback or invented inverse is added; interrupted or failed states remain
-  under explicit owner recovery.
+  rollback is added; interrupted or failed states remain under explicit owner
+  recovery. Primary (`oracle` / `version 5`) switches refuse `--inverse`
+  (`primary-switch-inverse-refused`); an open non-primary switch can be
+  explicitly inversed ([inverse](#explicit-inverse-of-an-open-non-primary-switch)).
 
 ## Pre-CAS creation and designated executor
 
@@ -101,6 +103,56 @@ Creation readback requires exact fields `address`, `home`, `role`, `model`,
    observed. Claims by the outgoing or an unrelated identity, or from before the
    switch-in, never close the lifecycle. Legacy `version 1` checklists keep
    their original witness.
+
+### Explicit inverse of an open non-primary switch
+
+`--inverse` (`inverse=True` in `ops/lib/mail_switch.py`) turns an open
+non-primary switch (`version 1` or `version 4`) back to its recorded `from`
+route. It is never automatic: without `--inverse`, a switch back still refuses
+with `different-switch-open`. It adds no caller identity check: as for any
+switch, authority is whoever runs it with `--apply`, plus the existing guards.
+
+- **Refused cases:** a primary lane or `version 5` checklist
+  (`primary-switch-inverse-refused`, or the existing operator-only refusal when
+  no lifecycle is open); no open checklist or a completed one
+  (`no-open-switch-to-inverse`); `--create-plan`, `--executor` or
+  `--mailroom-result` with `--inverse` (`inverse-takes-no-lifecycle-input`); a
+  target other than the exact `from` provider and address
+  (`inverse-target-mismatch`; a same-provider rollover needs `--address`
+  naming `from.address`); and a live route equal to neither `from` nor `to`
+  (`inverse-route-drifted`).
+- **Prior commissions first:** while any prior Mailroom request is published
+  without a terminal result, or is `unknown` or `UNKNOWN`, the inverse refuses
+  (`inverse-prior-commission-in-flight`). Import its result through the
+  ordinary `--mailroom-result` path first.
+- **Prior checklist kept verbatim:** before the live checklist is overwritten,
+  its exact bytes are written once to
+  `inbox/logs/switch-<key>.inversed-<G+1>-<digest>.state`, where `<digest>`
+  is the first 16 hex digits of its SHA-256. The sibling is created with a
+  hard link and never replaced; an existing sibling with the same bytes (an
+  interrupted earlier inverse) is reused, and one with other bytes refuses
+  (`inverse-archive-conflict`).
+- **Post-CAS** (live route is `to` at `G+1`): the switch from `to` at `G+1`
+  back to `from` at `G+2` runs through the unchanged new-switch path: dry-run,
+  target grants gate, committed handoff, bounded `--next-action`, marks,
+  lane-hold guard (`switch-in--steer.md`), route CAS, claim release for the
+  aborted address, `retired-addresses.tsv`, `version 4` pin commissions,
+  fresh switch-in note and claim or `idle-ok` completion. The sibling is
+  written only after those guards pass, immediately before the checklist is
+  replaced. Later steps continue as an ordinary open switch **without**
+  `--inverse`; repeating `--inverse` refuses with `inverse-target-mismatch`.
+- **Pre-CAS** (live route is still `from` at `G`, including an open or
+  creation-returned `version 4` creation stage): with `--apply`, the sibling
+  is written and the checklist is closed as a completed no-op (`to` set to
+  `from`, pin marks cleared, `version 4` lifecycle emptied). `LANES.tsv`,
+  claims, retired addresses and commissions are untouched; marks refuse
+  (`inverse-close-takes-no-marks`). A created address appears only in the
+  sibling.
+- **Note custody:** the inverse never opens, deletes, archives, unholds or
+  replays a note, hold or ledger row, including a held or unknown prior
+  switch-in note, prior commission notes and unknown ring rows
+  ([K-07](../../kit/KIT.md), [K-28](../../kit/KIT.md)).
+- Synthetic unit and fixture coverage only; no native or runtime activation.
 
 ### Paired primary lifecycle (`version 5`)
 

@@ -227,6 +227,32 @@ def save_state(root, state):
     C.atomic_json(state_path(root, state['key']), state)
 
 
+def archive_state(root, key, generation):
+    """Keep an inversed checklist verbatim in a sibling that is never overwritten.
+
+    Named by generation and content digest; an existing sibling with the same bytes
+    (an interrupted earlier inverse of this same checklist) is accepted, never rewritten.
+    """
+    path = state_path(root, key)
+    raw = _read_bytes(path, limit=65536)
+    side = path.with_name('%s.inversed-%d-%s.state' % (path.stem, generation, hashlib.sha256(raw).hexdigest()[:16]))
+    fd, tmp = tempfile.mkstemp(prefix='.' + side.name + '-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(tmp, side)  # atomic create-if-absent; never replaces
+        except FileExistsError:
+            if _read_bytes(side, limit=65536) != raw:
+                raise Refused('inverse-archive-conflict') from None
+        C.sync_dir(path.parent)
+    finally:
+        os.unlink(tmp)
+    return side
+
+
 def load_state(root, key):
     path = state_path(root, key)
     if not os.path.lexists(path):
@@ -996,7 +1022,7 @@ def run_switch(root, key, target, *, address=None, apply=False, handoff=None,
                next_action=None, marks=(), now=None, tasks=task_rows, grants=gate,
                primary_evidence=None, release=None, mailrooms=False, create_plan=None,
                mailroom_result=None, verify_result=None, grant_reader=commission_grant,
-               executor=None):
+               executor=None, inverse=False):
     moment = (lambda: now) if now is not None else (lambda: dt.datetime.now(C.UTC))
     now = moment()
     table = config.lanes(root)
@@ -1016,6 +1042,41 @@ def run_switch(root, key, target, *, address=None, apply=False, handoff=None,
             raise Refused('only operator lanes switch here without mailrooms lifecycle; Oracle holder unchanged')
         if primary and key != config.oracle_key():
             raise Refused('primary-oracle-key-mismatch')
+        inversed = None
+        if inverse:
+            # Explicit inverse of an open non-primary switch: keep the prior checklist
+            # verbatim, then close it (pre-CAS) or start the reverse switch through the
+            # unchanged new-switch path and its guards (post-CAS). Notes/holds untouched.
+            if primary or (state and state['version'] == 5):
+                raise Refused('primary-switch-inverse-refused')
+            if state is None or state['done_at']:
+                raise Refused('no-open-switch-to-inverse')
+            if create_plan is not None or executor is not None or mailroom_result is not None:
+                raise Refused('inverse-takes-no-lifecycle-input')
+            if target != state['from']['provider'] or (address or route[target + '_address']) != state['from']['address']:
+                raise Refused('inverse-target-mismatch')
+            if any(r['result']['status'] == 'UNKNOWN' if r['result'] else r['publication'] in ('published', 'unknown')
+                   for r in state.get('lifecycle', {}).get('requests', [])):
+                raise Refused('inverse-prior-commission-in-flight')
+            inversed = state
+            if route_of(route) == state['from']:
+                if marks:
+                    raise Refused('inverse-close-takes-no-marks')
+                state = dict(state, to=route_of(state['from']), old_pin=None, new_pin=None,
+                             model_readback=None, done_at=C.iso(now))
+                if 'lifecycle' in state:
+                    state['lifecycle'] = {'plan': None, 'requests': [], 'executor': None}
+                if not apply:
+                    return {'complete': False, 'dry_run': True, 'checklist': state,
+                            'steps': ['keep prior checklist verbatim', 'close without route change']}
+                archive_state(root, key, inversed['to']['generation'])
+                save_state(root, state)
+                return {'complete': True, 'checklist': state, 'steps': ['done'] * 5, 'claims_released': 0,
+                        'evidence': 'pre-CAS switch closed; route, notes, holds and ledgers unchanged'}
+            if not state['to']['address'] or route_of(route) != state['to']:
+                raise Refused('inverse-route-drifted')
+            mailrooms = mailrooms or state['version'] == 4
+            state, address = None, state['from']['address']
         pending_create = bool(state and state['version'] == 4 and not state['to']['address'])
         # The creation stage is open only while starting it (no checklist) or while
         # its pre-CAS checklist has no accepted RETURNED creation. Once RETURNED, the
@@ -1222,6 +1283,8 @@ def run_switch(root, key, target, *, address=None, apply=False, handoff=None,
                 verify_handoff(route['home'], state['handoff'])
             if M.holds(root, key, 'switch-in--steer.md'):
                 raise ValueError('lane held; no routing or direct queue')
+            if inversed is not None:
+                archive_state(root, key, inversed['to']['generation'])
             save_state(root, state)
             if paired:
                 proposed = _plan_primary_route(lanes, key, target, state['to']['address'])
@@ -1335,6 +1398,8 @@ def main(argv=None):
     p.add_argument('--executor-authorization', help='bounded reference to the original human authorization')
     p.add_argument('--primary-evidence', type=Path,
                    help='bounded owner evidence JSON; never waives the primary target policy gate')
+    p.add_argument('--inverse', action='store_true',
+                   help='inverse the open non-primary switch back to its exact from route; existing guards apply')
     a = p.parse_args(argv)
     try:
         evidence = None
@@ -1355,7 +1420,7 @@ def main(argv=None):
                             create_plan=C.json_file(a.create_plan, limit=8192) if a.create_plan else None,
                             mailroom_result=C.json_file(a.mailroom_result, limit=8192) if a.mailroom_result else None,
                             verify_result=(lambda request, result: request['note']['id'] == a.attest_readback),
-                            executor=executor)
+                            executor=executor, inverse=a.inverse)
         print(json.dumps(result, sort_keys=True))
         return 0 if result.get('dry_run') or result['complete'] else 3
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:

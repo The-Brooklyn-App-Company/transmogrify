@@ -1,12 +1,5 @@
 # Changelog
 
-## Unreleased
-
-- Docs: an operator active on Claude must also be top-level, never nested
-  under the session that created it. The creator sets the registry title at
-  creation and detaches the new session at once
-  ([conventions](docs/operations/conventions.md#sidebar-and-titles)).
-
 ## 2.2.1
 
 2026-12-09 patch release. The Mailroom v1 watchdog (`ops/lib/mail_check.py`)
